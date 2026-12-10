@@ -1,0 +1,134 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+require dirname(__DIR__) . '/src/bootstrap.php';
+
+use Streaming\Control\ControlServer;
+use Streaming\Infrastructure\CleanupManager;
+use Streaming\Infrastructure\LogCleaner;
+use Streaming\Kernel\App;
+use Streaming\Kernel\ConfigLoader;
+use Streaming\Kernel\HealthEngine;
+use Streaming\Kernel\QualityEngine;
+use Streaming\Kernel\QualityProbe;
+use Streaming\Kernel\Scheduler;
+use Streaming\Kernel\Supervisor;
+
+$options = getopt('', ['once', 'skip-preflight', 'help']);
+if (isset($options['help'])) {
+    fwrite(STDOUT, "用法: transcoderd [--once] [--skip-preflight]\n");
+    exit(0);
+}
+
+$config = App::load();
+$store = App::store($config);
+$context = App::context($config);
+$owner = gethostname() . ':' . getmypid();
+$ttl = (int)($config['runtime']['lease_ttl'] ?? 5);
+$lease = $store->leaseAcquire($owner, $ttl);
+if ($lease === null) {
+    fwrite(STDERR, "另一个 transcoderd 持有租约\n");
+    exit(2);
+}
+
+$logFile = $config['paths']['logs'] . '/kernel/transcoderd.log';
+$logDir = dirname($logFile);
+if (!is_dir($logDir)) {
+    @mkdir($logDir, 0700, true);
+}
+
+$log = static function (string $level, string $message) use ($logFile): void {
+    $line = sprintf("[%s] %s %s\n", date('Y-m-d H:i:s'), strtoupper($level), $message);
+    @file_put_contents($logFile, $line, FILE_APPEND);
+};
+
+$supervisor = App::supervisor($config, $store);
+$engine = App::reconcile($config, $context, $store, isset($options['skip-preflight']), $supervisor);
+$maxSpawn = (int)($config['runtime']['max_spawn_per_cycle'] ?? 3);
+
+$once = isset($options['once']);
+$control = null;
+if (!$once) {
+    $control = new ControlServer(
+        $config['control']['listen'],
+        $store,
+        $engine,
+        $supervisor,
+        $context,
+        $config,
+        null,
+        App::extensions($config),
+    );
+    $control->open();
+}
+
+$running = true;
+if (function_exists('pcntl_async_signals') && function_exists('pcntl_signal')) {
+    pcntl_async_signals(true);
+    pcntl_signal(SIGTERM, static function () use (&$running, $log): void {
+        $log('info', '收到 SIGTERM');
+        $running = false;
+    });
+    pcntl_signal(SIGINT, static function () use (&$running, $log): void {
+        $log('info', '收到 SIGINT');
+        $running = false;
+    });
+}
+
+$scheduler = new Scheduler();
+$health = new HealthEngine($store);
+$logCleaner = new LogCleaner();
+$cleanup = new CleanupManager($store);
+$quality = new QualityEngine($store, new QualityProbe($config['ffprobe']), new ConfigLoader(), $config['paths']['tvlist']);
+$keepDays = (int)($config['runtime']['log_keep_days'] ?? 7);
+$maxLogBytes = (int)($config['runtime']['log_max_bytes_per_channel'] ?? 524288000);
+$scheduler->every('health.stall', 1, static fn () => $health->sample());
+$scheduler->every('quality.check', 30, static fn () => $quality->checkAll());
+$scheduler->every('cleanup.logs', 3600, static fn () => $logCleaner->cleanup($config['paths']['logs'], $keepDays, $maxLogBytes), true);
+$scheduler->every('cleanup.preview', 300, static fn () => $cleanup->cleanupPreviews(), true);
+$scheduler->every('cleanup.health', 3600, static fn () => $store->pruneHealthSamples(259200), true);
+$scheduler->every('cleanup.quality', 3600, static fn () => $store->pruneQualitySamples(\Streaming\Kernel\Edition::qualityRetentionSeconds()), true);
+$scheduler->every('cleanup.events', 3600, static fn () => $store->pruneEvents(\Streaming\Kernel\Edition::eventRetentionSeconds(), 5000), true);
+$scheduler->every('cleanup.aggregates', 3600, static fn () => $store->pruneHealthAggregates(7776000), true);
+$scheduler->every('cleanup.incidents', 3600, static fn () => $store->pruneIncidents(2592000, 50), true);
+$scheduler->every('storage.hot', 5, static fn () => $cleanup->storageCheck(), true);
+$tickMs = (int)($config['runtime']['tick_ms'] ?? 1000);
+
+try {
+    do {
+        if (!$store->leaseRenew($owner, $lease['token'], $ttl)) {
+            $log('error', '租约续期失败，退出');
+            break;
+        }
+
+        $summary = $engine->reconcileOnce($maxSpawn);
+        if (($summary['errors'] ?? 0) > 0 || ($summary['spawned'] ?? 0) > 0 || ($summary['stopped'] ?? 0) > 0) {
+            $log('info', json_encode($summary, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '');
+        }
+
+        if ($control !== null) {
+            for ($i = 0; $i < 20; $i++) {
+                if (!$control->accept()) {
+                    break;
+                }
+            }
+        }
+
+        foreach ($scheduler->tick() as $job) {
+            if (!$job['ok']) {
+                $log('warn', '周期任务失败: ' . $job['name'] . ' ' . ($job['error'] ?? ''));
+            }
+        }
+
+        if (!$once) {
+            usleep(max(100, $tickMs) * 1000);
+        }
+    } while ($running && !$once);
+} finally {
+    if ($control !== null) {
+        $control->close();
+    }
+    $store->leaseRelease($owner, $lease['token']);
+}

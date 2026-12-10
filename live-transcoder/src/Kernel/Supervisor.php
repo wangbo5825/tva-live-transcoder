@@ -1,0 +1,516 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Streaming\Kernel;
+
+use Streaming\Contract\ChannelConfig;
+use Streaming\Contract\ProcessSpec;
+use Streaming\Contract\TaskPlan;
+use Streaming\Infrastructure\ProcessBackend;
+use Streaming\Infrastructure\ProcessHandle;
+use Streaming\Infrastructure\ProcessIdentity;
+use Streaming\Infrastructure\StateStore;
+
+final class Supervisor
+{
+    /** @var array<string,ProcessHandle> */
+    private array $handles = [];
+
+    public function __construct(
+        private readonly StateStore $store,
+        private readonly ProcessBackend $backend,
+        private readonly ?HookRunner $hooks = null,
+    ) {}
+
+    /**
+     * @param array<string,mixed> $channel
+     * @return array{spawned:int,stopped:int,status:string}
+     */
+    public function reconcileChannel(array $channel, ChannelConfig $config, TaskPlan $plan, int &$spawnBudget): array
+    {
+        $desiredOn = ($channel['desired_state'] ?? 'off') === 'on';
+        $roles = [];
+        $spawned = 0;
+        $stopped = 0;
+        $states = [];
+        $hooks = is_array($plan->meta['hooks'] ?? null) ? $plan->meta['hooks'] : [];
+
+        // T4-39：钩子只在频道级状态切换时执行（从无存活任务到启动、从有任务到停止）。
+        $aliveBefore = 0;
+        foreach ($this->store->listTasks($config->name) as $existing) {
+            if ($this->isTaskAlive($existing)) {
+                $aliveBefore++;
+            }
+        }
+        // T4-61（C17）：fatal 钩子失败后按 5s→30s→2m→10m 退避，退避期内不重跑钩子、不重复写事件/快照；
+        // 第 4 次失败进入 QUARANTINED，等人工处理。
+        $backoffUntil = 0;
+        foreach ($plan->processes as $spec) {
+            $task = $this->store->getTask($config->name . ':' . $spec->role);
+            if ($task !== null && in_array((string)($task['state'] ?? ''), ['BACKOFF', 'QUARANTINED'], true)) {
+                $next = (int)($task['next_attempt_at'] ?? 0);
+                if ((string)$task['state'] === 'QUARANTINED') {
+                    $backoffUntil = max($backoffUntil, PHP_INT_MAX);
+                } else {
+                    $backoffUntil = max($backoffUntil, $next);
+                }
+            }
+        }
+        if ($desiredOn && $backoffUntil > time()) {
+            $states = [];
+            foreach ($plan->processes as $spec) {
+                $task = $this->store->getTask($config->name . ':' . $spec->role);
+                $states[] = $task !== null ? (string)($task['state'] ?? 'BACKOFF') : 'BACKOFF';
+            }
+            return ['spawned' => 0, 'stopped' => 0, 'status' => $this->aggregate($states)];
+        }
+
+        if (!$desiredOn && $aliveBefore > 0) {
+            $this->runHooks($hooks, 'pre_stop', $config->name);
+        }
+        if ($desiredOn && $aliveBefore === 0 && $hooks !== []) {
+            $pre = $this->runHooks($hooks, 'pre_start', $config->name);
+            if ($pre !== null && ($pre['ok'] ?? true) === false) {
+                $failed = $pre['failed'] ?? [];
+                $message = (string)($failed['error'] ?? 'pre_start 钩子失败');
+                $states = [];
+                foreach ($plan->processes as $spec) {
+                    $taskId = $config->name . ':' . $spec->role;
+                    $this->store->upsertTask($taskId, $config->name, $spec->role, 'on', $this->specHash($config, $spec));
+                    $task = $this->store->getTask($taskId);
+                    $attempts = (int)($task['attempts'] ?? 0) + 1;
+                    $quarantined = $attempts >= 4;
+                    $delay = [5, 30, 120, 600][min(3, $attempts - 1)];
+                    $state = $quarantined ? 'QUARANTINED' : 'BACKOFF';
+                    $this->store->updateTask($taskId, [
+                        'state' => $state,
+                        'attempts' => $attempts,
+                        'queued_at' => null,
+                        'next_attempt_at' => $quarantined ? null : time() + $delay,
+                    ]);
+                    $this->store->addEvent($taskId, $config->name, 'task.start_blocked', null, $state, $message);
+                    if ($attempts === 1 || $quarantined) {
+                        $task = $this->store->getTask($taskId);
+                        if ($task !== null) {
+                            (new IncidentRecorder($this->store))->capture($config->name, $task, 'hook.fatal');
+                        }
+                    }
+                    $states[] = $state;
+                }
+                return ['spawned' => 0, 'stopped' => 0, 'status' => $this->aggregate($states)];
+            }
+        }
+        $beforeLoopAlive = $aliveBefore;
+
+        foreach ($plan->processes as $spec) {
+            $roles[$spec->role] = true;
+            $taskId = $config->name . ':' . $spec->role;
+            $specHash = $this->specHash($config, $spec);
+            $this->store->upsertTask($taskId, $config->name, $spec->role, $desiredOn ? 'on' : 'off', $specHash);
+
+            if (!$desiredOn) {
+                if ($this->stopTask($config->name, $spec, $taskId)) {
+                    $stopped++;
+                }
+                $states[] = 'STOPPED';
+                continue;
+            }
+
+            $task = $this->store->getTask($taskId);
+            if ($task === null) {
+                continue;
+            }
+
+            if ($this->isTaskAlive($task)) {
+                if (($task['state'] ?? '') !== 'RUNNING') {
+                    $this->store->updateTask($taskId, ['state' => 'RUNNING']);
+                    $this->store->addEvent($taskId, $config->name, 'task.recovered', (string)$task['state'], 'RUNNING');
+                }
+                if ($this->scheduledRestartDue($task)) {
+                    $this->store->addEvent($taskId, $config->name, 'restart.scheduled', 'RUNNING', 'STOPPING', 'interval');
+                    if ($this->stopTask($config->name, $spec, $taskId)) {
+                        $stopped++;
+                    }
+                    $task = $this->store->getTask($taskId);
+                } else {
+                    $states[] = 'RUNNING';
+                    continue;
+                }
+            }
+
+            if ($task !== null && in_array((string)$task['state'], ['RUNNING', 'STARTING', 'DEGRADED'], true) && !$this->isTaskAlive($task)) {
+                $this->handleExit($config->name, $taskId, $task);
+                $task = $this->store->getTask($taskId);
+            }
+
+            if ($task === null) {
+                continue;
+            }
+
+            if (($task['state'] ?? '') === 'QUARANTINED') {
+                $states[] = 'QUARANTINED';
+                continue;
+            }
+
+            $nextAttempt = (int)($task['next_attempt_at'] ?? 0);
+            if ($nextAttempt > time()) {
+                $this->store->updateTask($taskId, ['state' => 'BACKOFF']);
+                $states[] = 'BACKOFF';
+                continue;
+            }
+
+            // 依赖门控：依赖任务未 RUNNING 或输出未就绪时先不启动，也不计失败次数。
+            if (!$this->startReady($config->name, $spec)) {
+                $this->store->updateTask($taskId, ['state' => 'PENDING', 'queued_at' => time()]);
+                $states[] = 'PENDING';
+                continue;
+            }
+
+            if ($spawnBudget <= 0) {
+                $this->store->updateTask($taskId, ['state' => 'PENDING', 'queued_at' => time()]);
+                $states[] = 'PENDING';
+                continue;
+            }
+
+            if ($this->startTask($config, $spec, $taskId, $task, $specHash)) {
+                $spawned++;
+                $spawnBudget--;
+                $states[] = 'RUNNING';
+            } else {
+                $states[] = 'FAILED';
+            }
+        }
+
+        foreach ($this->store->listTasks($config->name) as $task) {
+            if (isset($roles[(string)$task['role']])) {
+                continue;
+            }
+            // 计划里已没有这个角色（改名/删除输出等）：残留任务行不再需要保留。
+            // 已是终态且无进程/运行记录的直接删除，不再每周期判一次“该停”并写事件。
+            $taskId = (string)$task['id'];
+            $terminal = in_array((string)($task['state'] ?? ''), ['STOPPED', 'FAILED', 'QUARANTINED'], true);
+            $idle = (int)($task['pid'] ?? 0) <= 0 && empty($task['run_id']);
+            if ($terminal && $idle) {
+                $this->store->deleteTask($taskId);
+                continue;
+            }
+            if ($this->stopExistingTask($config->name, $task)) {
+                $stopped++;
+            }
+            $fresh = $this->store->getTask($taskId);
+            if ($fresh !== null && (int)($fresh['pid'] ?? 0) <= 0 && empty($fresh['run_id'])) {
+                $this->store->deleteTask($taskId);
+            }
+        }
+
+        if ($desiredOn && $beforeLoopAlive === 0 && $spawned > 0) {
+            $this->runHooks($hooks, 'post_start', $config->name);
+        }
+        if (!$desiredOn && $beforeLoopAlive > 0) {
+            $this->runHooks($hooks, 'post_stop', $config->name);
+        }
+
+        return [
+            'spawned' => $spawned,
+            'stopped' => $stopped,
+            'status' => $this->aggregate($states),
+        ];
+    }
+
+    /**
+     * @return array{spawned:int,stopped:int,status:string}
+     */
+    public function stopChannel(string $name, ?ChannelConfig $config = null): array
+    {
+        $hooks = [];
+        if ($config !== null && $this->hooks !== null) {
+            $hookErrors = [];
+            $hooks = $this->hooks->normalize($config->get('hooks', []), $hookErrors);
+            if ($hooks !== []) {
+                $this->runHooks($hooks, 'pre_stop', $name);
+            }
+        }
+        $stopped = 0;
+        foreach ($this->store->listTasks($name) as $task) {
+            if ($this->stopExistingTask($name, $task)) {
+                $stopped++;
+            }
+        }
+        if ($hooks !== []) {
+            $this->runHooks($hooks, 'post_stop', $name);
+        }
+        return ['spawned' => 0, 'stopped' => $stopped, 'status' => 'STOPPED'];
+    }
+
+    /**
+     * @param list<array<string,mixed>> $hooks
+     * @return array<string,mixed>|null
+     */
+    private function runHooks(array $hooks, string $phase, string $channel): ?array
+    {
+        if ($this->hooks === null || $hooks === []) {
+            return null;
+        }
+        return $this->hooks->run($hooks, $phase, $channel);
+    }
+
+    private function startTask(ChannelConfig $config, ProcessSpec $spec, string $taskId, array $task, string $specHash): bool
+    {
+        try {
+            $handle = $this->backend->spawn($spec, $config->name);
+            $this->handles[$taskId] = $handle;
+            $previousStart = (int)($task['last_progress_at'] ?? 0);
+            $attempt = ($previousStart > 0 && time() - $previousStart > 60)
+                ? 1
+                : ((int)($task['attempts'] ?? 0) + 1);
+            $runId = $this->store->startRun(
+                $taskId,
+                $attempt,
+                $handle->pid,
+                $handle->pgid,
+                $handle->startTicks,
+                $handle->bootId,
+                $specHash,
+                $handle->logPath,
+            );
+            $nextRestart = $this->nextRestartAt($spec);
+            $this->store->updateTask($taskId, [
+                'state' => 'RUNNING',
+                'pid' => $handle->pid,
+                'pgid' => $handle->pgid,
+                'start_ticks' => $handle->startTicks,
+                'boot_id' => $handle->bootId,
+                'attempts' => $attempt,
+                'next_attempt_at' => null,
+                'queued_at' => null,
+                'last_progress_at' => time(),
+                'stall_since' => null,
+                'next_restart_at' => $nextRestart,
+                'run_id' => $runId,
+                'output_kind' => (string)($spec->labels['outputKind'] ?? ''),
+                'output_target' => (string)($spec->labels['outputTarget'] ?? ''),
+                'segment_duration' => (int)($spec->labels['segmentDuration'] ?? 0),
+                'preview_interval' => (int)($spec->labels['previewInterval'] ?? 0),
+                'quality_state' => null,
+                'quality_metric' => null,
+                'quality_value' => null,
+                'quality_threshold' => null,
+                'quality_factor' => null,
+                'quality_updated_at' => null,
+                'quality_high' => 0,
+                'quality_low' => 0,
+                'stall_timeout' => (int)($spec->labels['stallTimeout'] ?? 10),
+                'preview_retention' => (int)($spec->labels['previewRetention'] ?? 0),
+                'storage_type' => (string)($spec->labels['storageType'] ?? 'disk'),
+                'storage_max_bytes' => (int)($spec->labels['storageMaxBytes'] ?? 0),
+            ]);
+            $this->store->addEvent($taskId, $config->name, 'task.started', (string)$task['state'], 'RUNNING', null, $spec->role);
+            return true;
+        } catch (\Throwable $e) {
+            $attempt = (int)($task['attempts'] ?? 0) + 1;
+            $state = $attempt >= $spec->restart->maxAttempts ? 'QUARANTINED' : 'BACKOFF';
+            $delay = min(60, max(1, (int)pow(2, max(0, $attempt - 1))));
+            $this->store->updateTask($taskId, [
+                'state' => $state,
+                'attempts' => $attempt,
+                'next_attempt_at' => $state === 'BACKOFF' ? time() + $delay : null,
+                'queued_at' => null,
+            ]);
+            $this->store->addEvent($taskId, $config->name, 'task.spawn_failed', null, $state, $e->getMessage());
+            (new IncidentRecorder($this->store))->capture($config->name, $task, 'spawn.failed');
+            return false;
+        }
+    }
+
+    private function handleExit(string $channel, string $taskId, array $task): void
+    {
+        $exit = ['exit_code' => null, 'exit_signal' => null];
+        if (isset($this->handles[$taskId])) {
+            $exit = $this->handles[$taskId]->exitStatus();
+            $this->handles[$taskId]->close();
+            unset($this->handles[$taskId]);
+        }
+        if (!empty($task['run_id'])) {
+            $this->store->finishRun((string)$task['run_id'], 'EXITED', $exit['exit_code'], $exit['exit_signal']);
+        }
+        $attempt = (int)($task['attempts'] ?? 0);
+        $state = $attempt >= 5 ? 'QUARANTINED' : 'BACKOFF';
+        $delay = min(60, max(1, (int)pow(2, max(0, $attempt - 1))));
+        $this->store->updateTask($taskId, [
+            'state' => $state,
+            'next_attempt_at' => $state === 'BACKOFF' ? time() + $delay : null,
+            'pid' => null,
+            'pgid' => null,
+            'run_id' => null,
+        ]);
+        $this->store->addEvent($taskId, $channel, 'task.exited', 'RUNNING', $state, null, json_encode($exit) ?: '');
+        (new IncidentRecorder($this->store))->capture($channel, $task, 'task.exited', $exit['exit_code'], $exit['exit_signal']);
+    }
+
+    private function stopTask(string $channel, ProcessSpec $spec, string $taskId): bool
+    {
+        $task = $this->store->getTask($taskId);
+        if ($task === null) {
+            return false;
+        }
+        if (!$this->isTaskAlive($task)) {
+            $this->store->updateTask($taskId, ['state' => 'STOPPED', 'pid' => null, 'pgid' => null, 'run_id' => null]);
+            return false;
+        }
+        return $this->stopExistingTask($channel, $task, $spec);
+    }
+
+    private function stopExistingTask(string $channel, array $task, ?ProcessSpec $spec = null): bool
+    {
+        $taskId = (string)$task['id'];
+        $handle = $this->handles[$taskId] ?? null;
+        // T4-53（C1）：任务已在终态且没有任何进程/运行记录时，不再重复“停止”，
+        // 否则 reconcile 每周期都会写一条 task.stopped，事件表无限膨胀。
+        $state = (string)($task['state'] ?? '');
+        $hasPid = (int)($task['pid'] ?? 0) > 0;
+        $hasRun = !empty($task['run_id']);
+        if ($handle === null && !$hasPid && !$hasRun
+            && in_array($state, ['STOPPED', 'FAILED', 'QUARANTINED'], true)) {
+            return false;
+        }
+        if ($handle === null && (int)($task['pid'] ?? 0) > 0) {
+            $handle = new ProcessHandle(
+                resource: null,
+                pid: (int)$task['pid'],
+                pgid: (int)($task['pgid'] ?? $task['pid']),
+                startTicks: isset($task['start_ticks']) ? (int)$task['start_ticks'] : null,
+                bootId: $task['boot_id'] ?? null,
+                logPath: '',
+                role: (string)$task['role'],
+                channel: $channel,
+            );
+        }
+
+        if ($handle !== null) {
+            $policy = $spec?->stop ?? new \Streaming\Contract\StopPolicy();
+            $this->backend->stop($handle, $policy);
+            unset($this->handles[$taskId]);
+        }
+
+        if (!empty($task['run_id'])) {
+            $this->store->finishRun((string)$task['run_id'], 'STOPPED', null, 15);
+        }
+        $this->store->updateTask($taskId, [
+            'state' => 'STOPPED',
+            'pid' => null,
+            'pgid' => null,
+            'run_id' => null,
+            'next_restart_at' => null,
+        ]);
+        $this->store->addEvent($taskId, $channel, 'task.stopped', (string)($task['state'] ?? null), 'STOPPED');
+        return true;
+    }
+
+    private function isTaskAlive(array $task): bool
+    {
+        $taskId = (string)$task['id'];
+        if (isset($this->handles[$taskId])) {
+            return $this->handles[$taskId]->isAlive();
+        }
+        $pid = (int)($task['pid'] ?? 0);
+        if ($pid <= 0) {
+            return false;
+        }
+        return ProcessIdentity::alive(
+            $pid,
+            isset($task['start_ticks']) ? (int)$task['start_ticks'] : null,
+            $task['boot_id'] ?? null,
+        );
+    }
+
+    private function scheduledRestartDue(array $task): bool
+    {
+        $next = (int)($task['next_restart_at'] ?? 0);
+        return $next > 0 && $next <= time();
+    }
+
+    private function nextRestartAt(ProcessSpec $spec): ?int
+    {
+        $interval = (string)($spec->labels['restartInterval'] ?? 'off');
+        $seconds = $this->durationToSeconds($interval);
+        if ($seconds <= 0) {
+            return null;
+        }
+        $jitter = $this->durationToSeconds((string)($spec->labels['restartJitter'] ?? '0s'));
+        $offset = $jitter > 0 ? random_int(-$jitter, $jitter) : 0;
+        return time() + $seconds + $offset;
+    }
+
+    private function durationToSeconds(string $value): int
+    {
+        if (preg_match('/^(\d+)([smhd])$/', $value, $m) !== 1) {
+            return 0;
+        }
+        $n = (int)$m[1];
+        return match ($m[2]) {
+            's' => $n,
+            'm' => $n * 60,
+            'h' => $n * 3600,
+            'd' => $n * 86400,
+            default => 0,
+        };
+    }
+
+    /**
+     * 启动门控：依赖任务必须处于 RUNNING；若声明了 awaitPlaylist，
+     * 还要求该 playlist 已存在且至少引用一个切片。
+     * 用于避免预览这类“读取别的任务产物”的任务在主任务刚启动时就拉起而立即失败。
+     */
+    private function startReady(string $channel, ProcessSpec $spec): bool
+    {
+        foreach ($spec->dependsOn as $role) {
+            $dep = $this->store->getTask($channel . ':' . $role);
+            if ($dep === null || (string)($dep['state'] ?? '') !== 'RUNNING') {
+                return false;
+            }
+        }
+
+        $playlist = (string)($spec->labels['awaitPlaylist'] ?? '');
+        if ($playlist !== '') {
+            $raw = @file_get_contents($playlist);
+            if ($raw === false || preg_match('/\.ts(?:\?|$)/m', $raw) !== 1) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private function specHash(ChannelConfig $config, ProcessSpec $spec): string
+    {
+        return hash('sha256', json_encode([
+            'channel' => $config->name,
+            'role' => $spec->role,
+            'binary' => $spec->binary,
+            'argv' => $spec->argv,
+            'labels' => $spec->labels,
+        ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '');
+    }
+
+    /**
+     * @param list<string> $states
+     */
+    private function aggregate(array $states): string
+    {
+        $rank = [
+            'QUARANTINED' => 9, 'FAILED' => 8, 'BACKOFF' => 7, 'DEGRADED' => 6,
+            'PENDING' => 5, 'STOPPED' => 4, 'RUNNING' => 1,
+        ];
+        $worst = 'STOPPED';
+        $worstRank = 0;
+        foreach ($states as $state) {
+            $r = $rank[$state] ?? 0;
+            if ($r > $worstRank) {
+                $worstRank = $r;
+                $worst = $state;
+            }
+        }
+        return $worst;
+    }
+}

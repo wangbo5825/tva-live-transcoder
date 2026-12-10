@@ -1,0 +1,198 @@
+#!/bin/bash
+# streaming2026 共享基础环境：systemd 服务安装（T4-08）
+#
+# 契约见 ../README.md 第 5、6 节：
+#   - unit 命名统一为 streaming2026-<subsystem>.service
+#   - 服务以 root 运行（User=root），不创建专用用户
+#   - 停止顺序：先停任务实例（TERM → 宽限 → KILL 进程组）
+#   - 幂等：内容未变则不重写、不重复 enable
+#   - 支持 --check：只检查不修改
+#   - 支持 --uninstall：停止并移除 unit（不删数据）
+#
+# 用法：
+#   ./install-service.sh --subsystem live-transcoder --prefix /opt/streaming2026/live-transcoder
+#   ./install-service.sh --subsystem live-transcoder --prefix ... --php /opt/frampp/bin/php --run-as root
+#   ./install-service.sh --subsystem live-transcoder --prefix ... --check
+#   ./install-service.sh --subsystem live-transcoder --prefix ... --uninstall
+#
+# PHP 解析顺序：TVA_PHP > --php > $FRAMPP_HOME/bin/php > /opt/frampp/bin/php > PATH 里的 php
+# unit 用解析到的 PHP 绝对路径启动 bin/transcoderd，不依赖 systemd 的 PATH
+#
+# 退出码：0 成功/满足；1 失败或不满足；2 参数错误
+
+set -uo pipefail
+
+SUBSYSTEM=""
+PREFIX=""
+EXEC_REL="bin/transcoderd"
+UNIT_DIR="/etc/systemd/system"
+CHECK=0
+UNINSTALL=0
+ENV_FILE=""
+RESTART_SEC="5"
+PHP_ARG=""
+RUN_AS="root"
+
+usage() { awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1 {exit}' "$0"; exit 2; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --subsystem) SUBSYSTEM="${2:-}"; shift 2 ;;
+    --prefix) PREFIX="${2:-}"; shift 2 ;;
+    --exec) EXEC_REL="${2:-}"; shift 2 ;;
+    --unit-dir) UNIT_DIR="${2:-}"; shift 2 ;;
+    --env-file) ENV_FILE="${2:-}"; shift 2 ;;
+    --restart-sec) RESTART_SEC="${2:-}"; shift 2 ;;
+    --php) PHP_ARG="${2:-}"; shift 2 ;;
+    --run-as) RUN_AS="${2:-}"; shift 2 ;;
+    --check) CHECK=1; shift ;;
+    --uninstall) UNINSTALL=1; shift ;;
+    -h|--help) usage ;;
+    *) echo "未知参数: $1" >&2; usage ;;
+  esac
+done
+
+[ -n "$SUBSYSTEM" ] || { echo "缺少 --subsystem" >&2; exit 2; }
+[ -n "$PREFIX" ] || { echo "缺少 --prefix" >&2; exit 2; }
+if [ "$RUN_AS" != "root" ]; then
+  echo "ERROR: 目前只支持 --run-as root（契约：服务以 root 运行）" >&2
+  exit 2
+fi
+
+# PHP 解析：TVA_PHP > --php > $FRAMPP_HOME/bin/php > /opt/frampp/bin/php > PATH
+PHP_BIN="${TVA_PHP:-}"
+if [ -z "$PHP_BIN" ] && [ -n "$PHP_ARG" ]; then
+  PHP_BIN="$PHP_ARG"
+fi
+if [ -z "$PHP_BIN" ] && [ -n "${FRAMPP_HOME:-}" ] && [ -x "$FRAMPP_HOME/bin/php" ]; then
+  PHP_BIN="$FRAMPP_HOME/bin/php"
+fi
+if [ -z "$PHP_BIN" ] && [ -x /opt/frampp/bin/php ]; then
+  PHP_BIN="/opt/frampp/bin/php"
+fi
+if [ -z "$PHP_BIN" ]; then
+  PHP_BIN="$(command -v php 2>/dev/null || true)"
+fi
+if [ -z "$PHP_BIN" ] || [ ! -x "$PHP_BIN" ]; then
+  echo "ERROR: 找不到 PHP 解释器（可用 --php / TVA_PHP / FRAMPP_HOME 指定；frampp 默认 /opt/frampp/bin/php）" >&2
+  exit 1
+fi
+
+UNIT="streaming2026-${SUBSYSTEM}.service"
+UNIT_PATH="$UNIT_DIR/$UNIT"
+EXEC_BIN="$PREFIX/$EXEC_REL"
+
+if [ "$(id -u)" -ne 0 ] && [ "$CHECK" -eq 0 ]; then
+  echo "ERROR: 需要 root 执行" >&2
+  exit 1
+fi
+
+# 判「systemd 真的可用」：命令在、且能连上 systemd 总线；容器/WSL 常只有命令没有 PID1
+systemd_available() {
+  command -v systemctl >/dev/null 2>&1 || return 1
+  systemctl show-environment >/dev/null 2>&1
+}
+
+render_unit() {
+  cat <<EOF
+[Unit]
+Description=streaming2026 ${SUBSYSTEM} (task manager)
+Documentation=file://${PREFIX}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=${PREFIX}
+Environment=STREAMING2026_SUBSYSTEM=${SUBSYSTEM}
+$( [ -n "$ENV_FILE" ] && echo "EnvironmentFile=${ENV_FILE}" )
+ExecStart=${PHP_BIN} ${EXEC_BIN} --skip-preflight
+ExecReload=/bin/kill -HUP \$MAINPID
+# 先停任务实例：TERM 后给 30s 宽限再 KILL 整个进程组
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=${RESTART_SEC}
+LimitNOFILE=65536
+# 媒体处理需要访问设备与低端口时由 root 直接获得，不加额外 capability
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+if [ "$UNINSTALL" -eq 1 ]; then
+  if systemd_available; then
+    systemctl stop "$UNIT" 2>/dev/null || true
+    systemctl disable "$UNIT" 2>/dev/null || true
+  fi
+  if [ -f "$UNIT_PATH" ]; then
+    rm -f "$UNIT_PATH" && echo "已移除 $UNIT_PATH"
+    systemd_available && systemctl daemon-reload 2>/dev/null || true
+  else
+    echo "unit 不存在：$UNIT_PATH（幂等，无需处理）"
+  fi
+  echo "注意：数据目录与配置未删除（按需手动清理）"
+  exit 0
+fi
+
+want="$(render_unit)"
+
+if [ "$CHECK" -eq 1 ]; then
+  FAIL=0
+  if [ ! -f "$UNIT_PATH" ]; then
+    echo "  [FAIL] unit 不存在: $UNIT_PATH"
+    FAIL=1
+  else
+    if [ "$(cat "$UNIT_PATH")" = "$want" ]; then
+      echo "  [OK]   unit 内容与期望一致"
+    else
+      echo "  [FAIL] unit 内容与期望不一致（请重新执行安装）"
+      FAIL=1
+    fi
+    grep -q "^User=root" "$UNIT_PATH" && echo "  [OK]   User=root" || { echo "  [FAIL] 未以 root 运行"; FAIL=1; }
+    grep -q "^TimeoutStopSec=30" "$UNIT_PATH" && echo "  [OK]   停止宽限 30s" || echo "  [WARN] 未见 TimeoutStopSec=30"
+  fi
+  if systemd_available; then
+    echo "  [OK]   systemd 可用"
+  else
+    echo "  [WARN] systemd 不可用（容器/CI 环境正常），仅校验 unit 文件"
+  fi
+  [ -x "$EXEC_BIN" ] && echo "  [OK]   ExecStart 可执行: $EXEC_BIN" || { echo "  [FAIL] ExecStart 不可执行: $EXEC_BIN"; FAIL=1; }
+  [ -x "$PHP_BIN" ] && echo "  [OK]   PHP: $PHP_BIN" || { echo "  [FAIL] PHP 不可执行: $PHP_BIN"; FAIL=1; }
+  if [ -f "$UNIT_PATH" ] && grep -q "^ExecStart=${PHP_BIN} " "$UNIT_PATH" 2>/dev/null; then
+    echo "  [OK]   ExecStart 使用显式 PHP（不依赖 systemd PATH）"
+  else
+    echo "  [FAIL] ExecStart 未使用显式 PHP（服务会找不到 php）"
+    FAIL=1
+  fi
+  [ "$FAIL" -eq 0 ] && { echo "结论：服务安装满足"; exit 0; } || { echo "结论：不满足"; exit 1; }
+fi
+
+# ---------- 安装（幂等）----------
+mkdir -p "$UNIT_DIR"
+if [ -f "$UNIT_PATH" ] && [ "$(cat "$UNIT_PATH")" = "$want" ]; then
+  echo "  [OK]   unit 已存在且内容一致，不重写"
+  CHANGED=0
+else
+  tmp="${UNIT_PATH}.tmp.$$"
+  printf '%s\n' "$want" > "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$UNIT_PATH"
+  echo "  [WRITE] $UNIT_PATH"
+  CHANGED=1
+fi
+
+if systemd_available; then
+  systemctl daemon-reload 2>/dev/null && echo "  [OK]   daemon-reload"
+  if [ "$CHANGED" -eq 1 ]; then
+    systemctl enable "$UNIT" >/dev/null 2>&1 && echo "  [OK]   已设置开机自启" || echo "  [WARN] enable 失败"
+  else
+    echo "  [OK]   内容未变，跳过 enable"
+  fi
+else
+  echo "  [WARN] systemd 不可用：unit 已写入 $UNIT_PATH，但未 enable/start"
+fi
+
+echo "完成：$UNIT"

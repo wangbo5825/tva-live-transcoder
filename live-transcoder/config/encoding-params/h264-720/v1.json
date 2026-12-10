@@ -1,0 +1,23 @@
+{
+  "name": "h264-720",
+  "version": 1,
+  "video": {
+    "codec": "libx264",
+    "preset": "veryfast",
+    "bitrate": "2500k",
+    "resolution": "1280x720",
+    "fps": 25,
+    "pixFmt": "yuv420p"
+  },
+  "audio": {
+    "codec": "aac",
+    "bitrate": "96k",
+    "samplerate": 48000,
+    "channels": 2
+  },
+  "filters": [],
+  "hwaccel": {
+    "mode": "off",
+    "vendor": "none"
+  }
+}

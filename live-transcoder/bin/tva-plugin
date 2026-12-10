@@ -1,0 +1,85 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/**
+ * 插件管理 CLI（运维/自动化通道，行为与 Web 插件页一致）。
+ *
+ * 用法：
+ *   bin/tva-plugin install <pkg>
+ *   bin/tva-plugin list [--json]
+ *   bin/tva-plugin remove <name>
+ *   bin/tva-plugin verify <pkg>
+ */
+
+require dirname(__DIR__) . '/src/bootstrap.php';
+
+use Streaming\Kernel\PluginInstaller;
+
+$root = dirname(__DIR__);
+$argv = $GLOBALS['argv'];
+array_shift($argv);
+$command = (string)array_shift($argv);
+$json = in_array('--json', $argv, true);
+$installer = new PluginInstaller($root);
+
+$out = static function (string $line) use ($json): void {
+    if (!$json) {
+        echo $line . PHP_EOL;
+    }
+};
+
+switch ($command) {
+    case 'install':
+    case 'verify':
+        $pkg = (string)($argv[0] ?? '');
+        if ($pkg === '') {
+            fwrite(STDERR, '用法: tva-plugin ' . $command . " <pkg>\n");
+            exit(2);
+        }
+        if ($command === 'verify') {
+            $tmp = sys_get_temp_dir() . '/tva-plugin-verify-' . bin2hex(random_bytes(4));
+            @mkdir($tmp . '/plugins', 0700, true);
+            $probe = new PluginInstaller($tmp);
+            $result = $probe->install($pkg);
+        } else {
+            $result = $installer->install($pkg);
+        }
+        if ($json) {
+            echo json_encode($result, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+        } elseif (($result['ok'] ?? false) === true) {
+            $out('已安装 ' . $result['name'] . ' ' . $result['version'] . '；重启站点后生效');
+        } else {
+            fwrite(STDERR, '安装失败: ' . (string)($result['code'] ?? '') . ' ' . (string)($result['message'] ?? '') . PHP_EOL);
+        }
+        exit(($result['ok'] ?? false) === true ? 0 : 1);
+
+    case 'list':
+        $plugins = $installer->listPlugins();
+        if ($json) {
+            echo json_encode($plugins, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+        } else {
+            foreach ($plugins as $plugin) {
+                $out($plugin['name'] . ' ' . $plugin['version'] . ' api=' . $plugin['apiVersion'] . ' core=' . $plugin['coreVersion']);
+            }
+            if ($plugins === []) {
+                $out('（未安装插件）');
+            }
+        }
+        exit(0);
+
+    case 'remove':
+        $name = (string)($argv[0] ?? '');
+        $result = $installer->remove($name);
+        if ($json) {
+            echo json_encode($result, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+        } else {
+            echo $result['message'] . PHP_EOL;
+        }
+        exit(($result['ok'] ?? false) === true ? 0 : 1);
+
+    default:
+        fwrite(STDERR, "用法: tva-plugin install|list|remove|verify ...\n");
+        exit(2);
+}

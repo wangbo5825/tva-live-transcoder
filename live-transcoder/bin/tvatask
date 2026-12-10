@@ -1,0 +1,464 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+require dirname(__DIR__) . '/src/bootstrap.php';
+
+use Streaming\Control\ControlClient;
+use Streaming\Control\ControlUnavailable;
+use Streaming\Kernel\App;
+use Streaming\Kernel\ConfigLoader;
+use Streaming\Kernel\PreflightException;
+use Streaming\Kernel\PreflightRunner;
+
+function out(string $message = ''): void
+{
+    fwrite(STDOUT, $message . "\n");
+}
+
+function err(string $message): void
+{
+    fwrite(STDERR, $message . "\n");
+}
+
+function printJson(mixed $data): void
+{
+    fwrite(STDOUT, json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
+}
+
+function durationToSeconds(string $value): int
+{
+    if (preg_match('/^(\d+)([smhd])$/', $value, $m) !== 1) {
+        return 86400;
+    }
+    $n = (int)$m[1];
+    return match ($m[2]) {
+        's' => $n,
+        'm' => $n * 60,
+        'h' => $n * 3600,
+        'd' => $n * 86400,
+        default => 86400,
+    };
+}
+
+function usage(): void
+{
+    out('用法: tvatask <command> [options]');
+    out('');
+    out('命令:');
+    out('  channels                          列出频道配置');
+    out('  plan <channel> [--json]           生成计划并预检');
+    out('  status [<channel>] [--json]       查看状态库');
+    out('  health <channel> [--window=24h]   查看 stall/健康样本');
+    out('  quality <channel> [--json]        查看质量检查历史');
+    out('  quality:check <channel>           立即执行一次质量检查');
+    out('  start|stop|restart <channel>      控制频道（需要 transcoderd）');
+    out('  reconcile [--local]               触发一轮对账');
+    out('  doctor [--json]                   能力与状态检查');
+    out('  capture:udp --iface=<网卡> [--seconds=30] [--json]  抓 UDP 并生成草稿');
+    out('  probe:stream <url|file> [--json]  解析节目/PID 并生成草稿');
+    out('  init-db                           初始化状态库');
+    out('  user:init <username> [password] [--force]  初始化/重设管理员账号');
+    out('  user:passwd [password]            重置当前管理员密码（旧会话随即失效）');
+    out('  （省略 password 或传 --stdin 时从标准输入读取，避免口令进入 shell 历史）');
+    out('');
+    out('通用选项: --skip-preflight  --json');
+}
+
+$args = array_slice($argv, 1);
+$command = $args === [] ? 'help' : array_shift($args);
+$options = [];
+$positional = [];
+foreach ($args as $arg) {
+    if (str_starts_with($arg, '--')) {
+        $option = substr($arg, 2);
+        if (str_contains($option, '=')) {
+            [$key, $value] = explode('=', $option, 2);
+            $options[$key] = $value;
+        } else {
+            $options[$option] = true;
+        }
+    } else {
+        $positional[] = $arg;
+    }
+}
+
+try {
+    $config = App::load();
+} catch (\Throwable $e) {
+    err('加载配置失败: ' . $e->getMessage());
+    exit(4);
+}
+
+switch ($command) {
+    case 'help':
+    case '--help':
+    case '-h':
+        usage();
+        exit(0);
+
+    case 'channels':
+        $files = glob($config['paths']['tvlist'] . '/*.tvlist') ?: [];
+        sort($files);
+        foreach ($files as $file) {
+            out(basename($file, '.tvlist'));
+        }
+        exit(0);
+
+    case 'plan':
+        $name = $positional[0] ?? '';
+        if ($name === '') {
+            err('缺少频道名');
+            exit(2);
+        }
+        try {
+            $context = App::context($config);
+            $loader = new ConfigLoader();
+            $channel = $loader->loadFile($config['paths']['tvlist'] . '/' . $name . '.tvlist');
+            $planner = App::planner($config);
+            $plan = $planner->plan($channel, $context);
+            $skip = isset($options['skip-preflight']);
+            $preflight = (new PreflightRunner())->run($plan, $context, $skip);
+
+            if (isset($options['json'])) {
+                printJson([
+                    'channel' => $name,
+                    'digest' => $channel->digest,
+                    'kind' => $plan->kind,
+                    'processes' => array_map(static fn ($p): array => [
+                        'role' => $p->role,
+                        'argv' => $p->argv,
+                        'labels' => $p->labels,
+                    ], $plan->processes),
+                    'preflight' => $preflight,
+                    'meta' => $plan->meta,
+                ]);
+                exit(0);
+            }
+
+            out("channel: {$name}");
+            out("digest:  {$channel->digest}");
+            out("kind:    {$plan->kind}  processes: " . count($plan->processes));
+            out('');
+            foreach ($preflight as $check) {
+                out(sprintf('[%s] %-14s %s', $check['ok'] ? 'ok' : 'FAIL', $check['check'], $check['target']));
+            }
+            out('');
+            foreach ($plan->processes as $process) {
+                out("[{$process->role}]");
+                out('  ' . implode(' ', array_map('escapeshellarg', $process->argv)));
+            }
+            $warnings = $plan->warnings();
+            if ($warnings !== []) {
+                out('');
+                out('warnings:');
+                foreach ($warnings as $warning) {
+                    out('  - ' . ($warning['message'] ?? json_encode($warning)));
+                }
+            }
+            $todos = $plan->todos();
+            if ($todos !== []) {
+                out('todos:');
+                foreach ($todos as $todo) {
+                    out('  - ' . ($todo['message'] ?? json_encode($todo)));
+                }
+            }
+            exit(0);
+        } catch (PreflightException $e) {
+            if (isset($options['json'])) {
+                printJson(['ok' => false, 'code' => 'preflight.failed', 'data' => $e->results]);
+            } else {
+                err($e->getMessage());
+                foreach ($e->results as $check) {
+                    err(sprintf('[%s] %-14s %s', $check['ok'] ? 'ok' : 'FAIL', $check['check'], $check['target']));
+                }
+            }
+            exit(1);
+        } catch (\Throwable $e) {
+            err($e->getMessage());
+            exit(1);
+        }
+
+    case 'status':
+        $store = App::store($config);
+        $channel = $positional[0] ?? null;
+        $channels = $channel === null ? $store->listChannels() : array_filter($store->listChannels(), static fn ($c) => $c['name'] === $channel);
+        $tasks = $store->listTasks($channel);
+        if (isset($options['json'])) {
+            printJson(['channels' => array_values($channels), 'tasks' => $tasks]);
+            exit(0);
+        }
+        out('CHANNEL              DESIRED  OBSERVED    TASKS');
+        foreach ($channels as $row) {
+            $count = count(array_filter($tasks, static fn ($t) => $t['channel'] === $row['name']));
+            out(sprintf('%-20s %-8s %-10s %d', $row['name'], $row['desired_state'], $row['observed_state'], $count));
+        }
+        if ($tasks !== []) {
+            out('');
+            out('TASK                          STATE        ATTEMPTS  PID      NEXT');
+            foreach ($tasks as $task) {
+                out(sprintf(
+                    '%-29s %-12s %-9d %-8s %s',
+                    $task['id'],
+                    $task['state'],
+                    $task['attempts'],
+                    $task['pid'] ?? '-',
+                    $task['next_attempt_at'] ?? $task['next_restart_at'] ?? '-',
+                ));
+            }
+        }
+        exit(0);
+
+    case 'health':
+        $name = $positional[0] ?? '';
+        if ($name === '') {
+            err('缺少频道名');
+            exit(2);
+        }
+        $store = App::store($config);
+        $window = is_string($options['window'] ?? null) ? $options['window'] : '24h';
+        $since = time() - durationToSeconds($window);
+        $samples = $store->healthSeries($name, $since);
+        $latest = $store->latestHealth($name);
+        if (isset($options['json'])) {
+            printJson(['channel' => $name, 'window' => $window, 'latest' => $latest, 'samples' => $samples]);
+            exit(0);
+        }
+        out("channel: {$name}  window: {$window}  samples: " . count($samples));
+        if ($latest !== null) {
+            out(sprintf(
+                'latest: stall=%dms state=%s at=%s',
+                (int)$latest['stall_ms'],
+                (string)($latest['state'] ?? '-'),
+                date('Y-m-d H:i:s', (int)$latest['at']),
+            ));
+        } else {
+            out('latest: 暂无健康样本');
+        }
+        $max = 0;
+        foreach ($samples as $sample) {
+            $max = max($max, (int)$sample['stall_ms']);
+        }
+        out('max stall: ' . $max . 'ms');
+        exit(0);
+
+    case 'quality':
+        $name = $positional[0] ?? '';
+        if ($name === '') {
+            err('缺少频道名');
+            exit(2);
+        }
+        $store = App::store($config);
+        $latest = $store->latestQuality($name);
+        $samples = $store->qualitySeries($name, time() - 86400);
+        if (isset($options['json'])) {
+            printJson(['channel' => $name, 'latest' => $latest, 'samples' => $samples]);
+            exit(0);
+        }
+        out("channel: {$name}  samples: " . count($samples));
+        if ($latest !== null) {
+            out(sprintf('latest: %s at=%s detail=%s', ((int)$latest['ok'] === 1 ? 'ok' : 'fail'), date('Y-m-d H:i:s', (int)$latest['at']), (string)$latest['detail']));
+        } else {
+            out('latest: 暂无质量样本');
+        }
+        exit(0);
+
+    case 'quality:check':
+        $name = $positional[0] ?? '';
+        if ($name === '') {
+            err('缺少频道名');
+            exit(2);
+        }
+        try {
+            $store = App::store($config);
+            $probe = new \Streaming\Kernel\QualityProbe($config['ffprobe']);
+            $engine = new \Streaming\Kernel\QualityEngine($store, $probe, new ConfigLoader(), $config['paths']['tvlist']);
+            printJson($engine->checkChannel($name));
+            exit(0);
+        } catch (\Throwable $e) {
+            err($e->getMessage());
+            exit(1);
+        }
+
+    case 'start':
+    case 'stop':
+    case 'restart':
+        $name = $positional[0] ?? '';
+        if ($name === '') {
+            err('缺少频道名');
+            exit(2);
+        }
+        try {
+            $client = new ControlClient($config['control']['listen']);
+            $response = $client->request($command, ['channel' => $name]);
+        } catch (ControlUnavailable $e) {
+            err('transcoderd 未运行: ' . $e->getMessage());
+            exit(3);
+        }
+        printJson($response);
+        exit(($response['ok'] ?? false) ? 0 : 1);
+
+    case 'reconcile':
+        if (isset($options['local'])) {
+            $store = App::store($config);
+            $owner = 'cli:' . getmypid();
+            $lease = $store->leaseAcquire($owner, 5);
+            if ($lease === null) {
+                err('无法获得租约：另一个 transcoderd 正在运行');
+                exit(3);
+            }
+            try {
+                $context = App::context($config);
+                $engine = App::reconcile($config, $context, $store, isset($options['skip-preflight']));
+                $summary = $engine->reconcileOnce((int)($config['runtime']['max_spawn_per_cycle'] ?? 3));
+                printJson($summary);
+            } finally {
+                $store->leaseRelease($owner, $lease['token']);
+            }
+            exit(0);
+        }
+        try {
+            $client = new ControlClient($config['control']['listen']);
+            $response = $client->request('reconcile');
+        } catch (ControlUnavailable $e) {
+            err('transcoderd 未运行，可使用 --local: ' . $e->getMessage());
+            exit(3);
+        }
+        printJson($response);
+        exit(($response['ok'] ?? false) ? 0 : 1);
+
+    case 'doctor':
+        $context = App::context($config);
+        $store = App::store($config);
+        $extensions = App::extensions($config);
+        $data = [
+            'ffmpeg' => $config['ffmpeg'],
+            'ffprobe' => $config['ffprobe'],
+            'socket' => $config['control']['listen'],
+            'capabilities' => $context->capabilities?->summary() ?? ['available' => false],
+            'state' => $store->healthCheck(),
+            'extensions' => $extensions->loaded(),
+        ];
+        if (isset($options['json'])) {
+            printJson($data);
+        } else {
+            out('ffmpeg: ' . $data['ffmpeg']);
+            out('ffprobe: ' . $data['ffprobe']);
+            out('socket: ' . $data['socket']);
+            foreach ($extensions->doctorLines() as $line) {
+                out($line);
+            }
+            out('capabilities: ' . json_encode($data['capabilities'], JSON_UNESCAPED_SLASHES));
+            out('state: ' . json_encode($data['state'], JSON_UNESCAPED_SLASHES));
+        }        exit(0);
+
+    case 'init-db':
+        $store = App::store($config);
+        out('state: ' . $store->path());
+        exit(0);
+
+    case 'capture:udp':
+        $iface = (string)($options['iface'] ?? ($positional[0] ?? ''));
+        if ($iface === '') {
+            err('用法: tvatask capture:udp --iface=<网卡> [--seconds=30] [--json]');
+            exit(2);
+        }
+        $seconds = (int)($options['seconds'] ?? 30);
+        try {
+            $result = App::streamTools($config)->captureUdp($iface, $seconds);
+        } catch (\Throwable $e) {
+            err('抓包失败: ' . $e->getMessage());
+            exit(1);
+        }
+        if (isset($options['json'])) {
+            printJson($result);
+            exit(0);
+        }
+        out('抓包文件: ' . (string)($result['pcap'] ?? ''));
+        if (!empty($result['note'])) {
+            out('提示: ' . $result['note']);
+        }
+        foreach (($result['sessions'] ?? []) as $session) {
+            out(sprintf('  %s:%d -> %s:%d  %d 包  %s', $session['src'], $session['src_port'], $session['dst'], $session['dst_port'], $session['packets'], $session['url']));
+        }
+        if (($result['suggested_name'] ?? '') !== '') {
+            out('建议频道名: ' . $result['suggested_name']);
+        }
+        if (($result['draft'] ?? '') !== '') {
+            out('草稿（默认停用，需预检后启用）:');
+            out($result['draft']);
+        }
+        exit(0);
+
+    case 'probe:stream':
+        $target = (string)($positional[0] ?? '');
+        if ($target === '') {
+            err('用法: tvatask probe:stream <url|file> [--json]');
+            exit(2);
+        }
+        try {
+            $result = App::streamTools($config)->probeStream($target);
+        } catch (\Throwable $e) {
+            err('解析失败: ' . $e->getMessage());
+            exit(1);
+        }
+        if (isset($options['json'])) {
+            printJson($result);
+            exit(0);
+        }
+        out('格式: ' . (string)($result['format'] ?? ''));
+        foreach (($result['programs'] ?? []) as $program) {
+            out(sprintf('  节目 %d  服务名 %s', $program['program_id'], $program['service_name'] !== '' ? $program['service_name'] : '—'));
+        }
+        foreach (($result['streams'] ?? []) as $stream) {
+            out(sprintf('  流 #%d  PID %s  %s/%s  语言 %s', $stream['index'], $stream['pid'] ?? '—', $stream['type'], $stream['codec'], $stream['language'] !== '' ? $stream['language'] : '—'));
+        }
+        if (($result['draft'] ?? '') !== '') {
+            out('草稿（默认停用，需预检后启用）:');
+            out($result['draft']);
+        }
+        exit(0);
+
+    case 'user:init':
+        $username = (string)($positional[0] ?? '');
+        $password = isset($options['stdin']) ? rtrim((string)fgets(STDIN), "\r\n") : (string)($positional[1] ?? '');
+        if ($username === '' || $password === '') {
+            err('用法: tvatask user:init <用户名> [密码] [--force] [--stdin]');
+            exit(2);
+        }
+        try {
+            $users = new \Streaming\Http\AdminUserStore(
+                \Streaming\Http\HttpKernel::adminUserPath($config)
+            );
+            $created = $users->init($username, $password, isset($options['force']));
+            out($created ? '管理员账号已写入: ' . $users->path() : '管理员账号已存在，未改动（使用 --force 覆盖）');
+            exit(0);
+        } catch (\Throwable $e) {
+            err('初始化失败: ' . $e->getMessage());
+            exit(1);
+        }
+
+    case 'user:passwd':
+        $password = isset($options['stdin']) ? rtrim((string)fgets(STDIN), "\r\n") : (string)($positional[0] ?? '');
+        if ($password === '') {
+            err('用法: tvatask user:passwd [新密码] [--stdin]');
+            exit(2);
+        }
+        try {
+            $users = new \Streaming\Http\AdminUserStore(
+                \Streaming\Http\HttpKernel::adminUserPath($config)
+            );
+            $version = $users->changePassword($password);
+            out('密码已重置，auth_version=' . $version . '（旧会话已失效）');
+            exit(0);
+        } catch (\Throwable $e) {
+            err('重置失败: ' . $e->getMessage());
+            exit(1);
+        }
+
+    default:
+        err("未知命令: {$command}");
+        usage();
+        exit(2);
+}

@@ -1,0 +1,1375 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Streaming\Control;
+
+use Streaming\Contract\RuntimeContext;
+use Streaming\Kernel\ConfigException;
+use Streaming\Kernel\ConfigLoader;
+use Streaming\Kernel\ExtensionRegistry;
+use Streaming\Kernel\PreflightException;
+use Streaming\Kernel\QualityEngine;
+use Streaming\Kernel\QualityProbe;
+use Streaming\Kernel\ReconcileEngine;
+use Streaming\Kernel\Supervisor;
+use Streaming\Infrastructure\ProfileRegistry;
+use Streaming\Infrastructure\StateStore;
+
+final class ControlError extends \RuntimeException
+{
+    public function __construct(
+        public readonly string $errorCode,
+        string $message,
+        public readonly int $status = 400,
+    ) {
+        parent::__construct($message);
+    }
+}
+
+final class ControlServer
+{
+    private mixed $server = null;
+    private ?string $unixPath = null;
+
+    public function __construct(
+        private readonly string $listen,
+        private readonly StateStore $store,
+        private readonly ReconcileEngine $reconcile,
+        private readonly Supervisor $supervisor,
+        private readonly RuntimeContext $context,
+        private readonly array $config,
+        /**
+         * 测试注入点：fn(list<array>, bool $selfTest): array；为空时用真实 PublishAccessSync。
+         *
+         * @var \Closure|null
+         */
+        private readonly ?\Closure $publishSync = null,
+        private readonly ?ExtensionRegistry $extensions = null,
+    ) {}
+
+    public function open(): void
+    {
+        if (str_starts_with($this->listen, 'unix://')) {
+            $this->unixPath = substr($this->listen, 7);
+            $dir = dirname($this->unixPath);
+            if (!is_dir($dir)) {
+                @mkdir($dir, 0700, true);
+            }
+            // 注意：unix socket 是特殊文件，is_file() 对它返回 false，必须用 file_exists() 才能清掉残留。
+            if (file_exists($this->unixPath) || is_link($this->unixPath)) {
+                @unlink($this->unixPath);
+            }
+        }
+
+        $server = @stream_socket_server($this->listen, $errno, $errstr);
+        if (!is_resource($server)) {
+            throw new \RuntimeException("无法监听控制 socket: {$errstr} ({$errno})");
+        }
+        stream_set_blocking($server, false);
+        if ($this->unixPath !== null) {
+            @chmod($this->unixPath, 0600);
+        }
+        $this->server = $server;
+    }
+
+    public function accept(): bool
+    {
+        if (!is_resource($this->server)) {
+            return false;
+        }
+        $client = @stream_socket_accept($this->server, 0);
+        if (!is_resource($client)) {
+            return false;
+        }
+        stream_set_timeout($client, 3);
+        $line = fgets($client, 1048576);
+        if ($line === false || trim($line) === '') {
+            fclose($client);
+            return true;
+        }
+
+        $request = json_decode(trim($line), true);
+        if (!is_array($request)) {
+            $this->write($client, ['ok' => false, 'code' => 'bad_request', 'message' => 'JSON 无效']);
+            fclose($client);
+            return true;
+        }
+
+        $response = $this->handle($request);
+        $this->write($client, $response);
+        fclose($client);
+        return true;
+    }
+
+    public function close(): void
+    {
+        if (is_resource($this->server)) {
+            fclose($this->server);
+        }
+        if ($this->unixPath !== null && is_file($this->unixPath)) {
+            @unlink($this->unixPath);
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $request
+     * @return array<string,mixed>
+     */
+    public function handle(array $request): array
+    {
+        $requestId = (string)($request['request_id'] ?? ('req_' . bin2hex(random_bytes(6))));
+        $actor = (string)($request['actor'] ?? 'unknown');
+        $action = (string)($request['action'] ?? '');
+        $payload = is_array($request['payload'] ?? null) ? $request['payload'] : [];
+
+        $duplicate = $this->store->pdo()->prepare('SELECT result, code FROM control_audit WHERE request_id = :id');
+        $duplicate->execute([':id' => $requestId]);
+        $existing = $duplicate->fetch();
+        if ($existing !== false) {
+            return [
+                'ok' => true,
+                'request_id' => $requestId,
+                'code' => 'duplicate',
+                'message' => '请求已处理',
+                'data' => ['result' => $existing['result'], 'code' => $existing['code']],
+            ];
+        }
+
+        try {
+            $data = $this->dispatch($action, $payload);
+            $this->store->audit($requestId, $actor, $action, $payload['channel'] ?? null, 'ok', 'ok');
+            return ['ok' => true, 'request_id' => $requestId, 'code' => 'ok', 'data' => $data];
+        } catch (ConfigException $e) {
+            $errors = [];
+            foreach ($e->errors as $error) {
+                $errors[] = ['field' => $error->field, 'message' => $error->message];
+            }
+            $this->store->audit($requestId, $actor, $action, $payload['channel'] ?? null, 'error', 'config.invalid', $e->getMessage());
+            return ['ok' => false, 'request_id' => $requestId, 'code' => 'config.invalid', 'message' => $e->getMessage(), 'errors' => $errors];
+        } catch (PreflightException $e) {
+            $this->store->audit($requestId, $actor, $action, $payload['channel'] ?? null, 'error', 'preflight.failed', $e->getMessage());
+            return ['ok' => false, 'request_id' => $requestId, 'code' => 'preflight.failed', 'message' => $e->getMessage(), 'data' => $e->results];
+        } catch (ControlError $e) {
+            $this->store->audit($requestId, $actor, $action, $payload['channel'] ?? null, 'error', $e->errorCode, $e->getMessage());
+            return ['ok' => false, 'request_id' => $requestId, 'code' => $e->errorCode, 'message' => $e->getMessage(), 'status' => $e->status];
+        } catch (\Throwable $e) {
+            $this->store->audit($requestId, $actor, $action, $payload['channel'] ?? null, 'error', 'internal', $e->getMessage());
+            return ['ok' => false, 'request_id' => $requestId, 'code' => 'internal', 'message' => $e->getMessage()];
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function dispatch(string $action, array $payload): array
+    {
+        $channelName = isset($payload['channel']) ? (string)$payload['channel'] : '';
+
+        // 插件动作中间件（门禁等）：返回结果即拒绝。
+        foreach ($this->extensions?->actionMiddlewares() ?? [] as $middleware) {
+            $reply = $middleware->beforeAction($action, $payload);
+            if ($reply !== null) {
+                return $reply;
+            }
+        }
+        $pluginActions = $this->extensions?->actions() ?? [];
+        if (isset($pluginActions[$action])) {
+            return (array)($pluginActions[$action])($payload);
+        }
+
+        return match ($action) {
+            'ping' => ['time' => time(), 'pid' => getmypid()],
+            'channels' => ['channels' => $this->store->listChannels(), 'tasks' => $this->store->listTasks()],
+            'status' => ['channels' => $this->store->listChannels(), 'tasks' => $channelName !== '' ? $this->store->listTasks($channelName) : $this->store->listTasks()],
+            'plan' => $this->plan($channelName),
+            'health' => $this->health($channelName, (string)($payload['window'] ?? '24h')),
+            'start' => $this->start($channelName),
+            'stop' => $this->stop($channelName),
+            'restart' => $this->restart($channelName),
+            'config.save' => $this->saveConfig($payload),
+            'config.delete' => $this->deleteConfig($payload),
+            'profile.create' => $this->createProfile($payload),
+            'profile.version' => $this->newProfileVersion($payload),
+            'profile.delete' => $this->deleteProfile($payload),
+            'profile.assign' => $this->assignProfile($payload),
+            'settings.save' => $this->saveSettings($payload),
+            'publish.save' => $this->savePublish($payload),
+            'publish.delete' => $this->deletePublish($payload),
+            'publish.test' => $this->testPublish($payload),
+            'publish.apply' => $this->applyPublish($payload),
+            'user.passwd' => $this->userPasswd($payload),
+            'quality.check' => $this->qualityCheck($channelName),
+            'tools.status' => $this->toolsStatus(),
+            'tools.capture' => $this->toolsCapture($payload),
+            'tools.probe' => $this->toolsProbe($payload),
+            'reconcile' => $this->reconcile->reconcileOnce((int)($this->config['runtime']['max_spawn_per_cycle'] ?? 3)),
+            'doctor' => [
+                'capabilities' => $this->context->capabilities?->summary() ?? ['available' => false],
+                'state' => $this->store->healthCheck(),
+                'paths' => $this->config['paths'],
+            ],
+            default => throw new ControlError('unknown_action', "未知 action: {$action}"),
+        };
+    }
+
+
+    private function plan(string $channelName): array
+    {
+        if ($channelName === '') {
+            throw new \RuntimeException('缺少 channel');
+        }
+        $result = $this->reconcile->planChannel($channelName);
+        $plan = $result['plan'];
+        return [
+            'channel' => $channelName,
+            'digest' => $result['config']->digest,
+            'kind' => $plan->kind,
+            'processes' => array_map(static fn ($process): array => [
+                'role' => $process->role,
+                'argv' => $process->argv,
+                'labels' => $process->labels,
+            ], $plan->processes),
+            'preflight' => $result['preflight'],
+            'meta' => $plan->meta,
+        ];
+    }
+
+    private function start(string $channelName): array
+    {
+        $this->requireChannel($channelName);
+        $this->store->setDesiredState($channelName, 'on');
+        $summary = $this->reconcile->reconcileOnce((int)($this->config['runtime']['max_spawn_per_cycle'] ?? 3));
+        return ['summary' => $summary, 'channel' => $this->store->getChannel($channelName)];
+    }
+
+    private function health(string $channelName, string $window): array
+    {
+        $this->requireChannel($channelName);
+        $seconds = preg_match('/^(\d+)([smhd])$/', $window, $m) === 1
+            ? ((int)$m[1] * match ($m[2]) {
+                's' => 1,
+                'm' => 60,
+                'h' => 3600,
+                'd' => 86400,
+                default => 3600,
+            })
+            : 86400;
+        return [
+            'channel' => $channelName,
+            'window' => $window,
+            'latest' => $this->store->latestHealth($channelName),
+            'samples' => $this->store->healthSeries($channelName, time() - $seconds),
+        ];
+    }
+
+    private function stop(string $channelName): array
+    {
+        $this->requireChannel($channelName);
+        $this->store->setDesiredState($channelName, 'off');
+        $result = $this->supervisor->stopChannel($channelName, $this->channelConfig($channelName));
+        $this->store->setObservedState($channelName, 'STOPPED');
+        return ['stopped' => $result['stopped'], 'channel' => $this->store->getChannel($channelName)];
+    }
+
+    private function restart(string $channelName): array
+    {
+        $this->requireChannel($channelName);
+        $this->supervisor->stopChannel($channelName, $this->channelConfig($channelName));
+        $this->store->setDesiredState($channelName, 'on');
+        $summary = $this->reconcile->reconcileOnce((int)($this->config['runtime']['max_spawn_per_cycle'] ?? 3));
+        return ['summary' => $summary, 'channel' => $this->store->getChannel($channelName)];
+    }
+
+    /**
+     * 读取频道配置；不存在时返回 null（用于停止前执行 pre_stop/post_stop 钩子）。
+     */
+    private function channelConfig(string $channelName): ?\Streaming\Contract\ChannelConfig
+    {
+        $path = $this->tvlistPath($channelName);
+        if (!is_file($path)) {
+            return null;
+        }
+        try {
+            return (new ConfigLoader())->loadFile($path);
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    /**
+     * 保存频道配置：校验 -> .staging -> 原子替换 -> 对账。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function saveConfig(array $payload): array
+    {
+        $channel = $this->safeChannelName((string)($payload['channel'] ?? ''));
+        $raw = (string)($payload['raw'] ?? '');
+        $ifDigest = trim((string)($payload['if_digest'] ?? ''));
+        $force = (bool)($payload['force'] ?? false);
+        $maxBytes = (int)($this->config['api']['max_config_bytes'] ?? 1048576);
+
+        if (trim($raw) === '') {
+            throw new ControlError('config.empty', '配置内容为空', 422);
+        }
+        if (strlen($raw) > $maxBytes) {
+            throw new ControlError('config.too_large', "配置超过 {$maxBytes} 字节限制", 422);
+        }
+
+        $path = $this->tvlistPath($channel);
+        $previousDigest = null;
+        if (is_file($path)) {
+            $currentRaw = @file_get_contents($path);
+            if ($currentRaw === false) {
+                throw new ControlError('config.read_failed', '无法读取当前配置', 500);
+            }
+            $previousDigest = (new ConfigLoader())->loadString($currentRaw, $channel, $path)->digest;
+        }
+
+        if ($previousDigest !== null && $ifDigest !== '' && !hash_equals($previousDigest, $ifDigest) && !$force) {
+            throw new ControlError('config.conflict', '配置已被外部修改，请刷新后再保存', 409);
+        }
+
+        // 落盘前完成解析与计划预演；解析失败或缺少 #type 直接拒绝。
+        if ((new ConfigLoader())->loadString($raw, $channel)->type === '') {
+            throw new ControlError('config.invalid', '缺少 #type', 422);
+        }
+        try {
+            $validation = $this->reconcile->planRaw($channel, $raw, false);
+        } catch (ConfigException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            throw new ControlError('config.invalid', $e->getMessage(), 422);
+        }
+
+        $dir = dirname($path);
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0700, true);
+        }
+        $tmp = $path . '.staging-' . bin2hex(random_bytes(4));
+        if (@file_put_contents($tmp, $raw) === false) {
+            throw new ControlError('config.write_failed', '写入 .staging 失败', 500);
+        }
+        $renamed = @rename($tmp, $path);
+        if (!$renamed) {
+            // Windows 下目标存在时 rename 可能失败，退化为先删后改名。
+            @unlink($path);
+            $renamed = @rename($tmp, $path);
+        }
+        if (!$renamed) {
+            @unlink($tmp);
+            throw new ControlError('config.write_failed', '替换配置文件失败', 500);
+        }
+
+        $this->store->addEvent(null, $channel, 'config.saved', null, null, 'control', 'digest=' . $validation['config']->digest);
+
+        // #enabled 显式变化时同步期望状态；其余情况保持管理员手工 start/stop 的意图。
+        $current = $this->store->getChannel($channel);
+        if (is_array($current) && $validation['config']->enabled() !== (bool)($current['enabled'] ?? false)) {
+            $this->store->setDesiredState($channel, $validation['config']->enabled() ? 'on' : 'off');
+            $current = $this->store->getChannel($channel);
+        }
+
+        // 运行中的频道在语义变化时重启，确保新配置立即生效。
+        $restarted = $previousDigest !== null
+            && $previousDigest !== $validation['config']->digest
+            && is_array($current)
+            && ($current['desired_state'] ?? 'off') === 'on';
+        if ($restarted) {
+            $this->supervisor->stopChannel($channel, $validation['config']);
+            $this->store->setObservedState($channel, 'STOPPED');
+            $this->store->addEvent(null, $channel, 'config.applied', null, 'STOPPED', 'control', 'restart with new digest');
+        }
+
+        $summary = $this->reconcile->reconcileOnce((int)($this->config['runtime']['max_spawn_per_cycle'] ?? 3));
+
+        return [
+            'channel' => $channel,
+            'digest' => $validation['config']->digest,
+            'previous_digest' => $previousDigest,
+            'kind' => $validation['plan']->kind,
+            'processes' => count($validation['plan']->processes),
+            'warnings' => $validation['plan']->warnings(),
+            'restarted' => $restarted,
+            'reconcile' => $summary,
+            'channel_state' => $this->store->getChannel($channel),
+        ];
+    }
+
+    /**
+     * 删除频道配置：归档到 tvlist/.archive，随后对账停止任务。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function deleteConfig(array $payload): array
+    {
+        $channel = $this->safeChannelName((string)($payload['channel'] ?? ''));
+        $path = $this->tvlistPath($channel);
+        if (!is_file($path)) {
+            throw new ControlError('config.not_found', "配置不存在: {$channel}", 404);
+        }
+
+        $archiveDir = dirname($path) . DIRECTORY_SEPARATOR . '.archive';
+        if (!is_dir($archiveDir) && !@mkdir($archiveDir, 0700, true) && !is_dir($archiveDir)) {
+            throw new ControlError('config.archive_failed', '无法创建归档目录', 500);
+        }
+        $target = $archiveDir . DIRECTORY_SEPARATOR . $channel . '.' . date('YmdHis') . '.tvlist';
+        if (!@rename($path, $target)) {
+            throw new ControlError('config.archive_failed', '归档配置文件失败', 500);
+        }
+
+        $this->store->setDesiredState($channel, 'off');
+        $this->supervisor->stopChannel($channel);
+        $this->store->setObservedState($channel, 'STOPPED');
+        $this->store->addEvent(null, $channel, 'config.deleted', null, 'STOPPED', 'control', 'archive=' . basename($target));
+        $summary = $this->reconcile->reconcileOnce((int)($this->config['runtime']['max_spawn_per_cycle'] ?? 3));
+
+        return [
+            'channel' => $channel,
+            'archived_to' => $target,
+            'reconcile' => $summary,
+            'channel_state' => $this->store->getChannel($channel),
+        ];
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    private function qualityCheck(string $channelName): array
+    {
+        $this->requireChannel($channelName);
+        $engine = new QualityEngine(
+            $this->store,
+            new QualityProbe((string)($this->config['ffprobe'] ?? 'ffprobe')),
+            new ConfigLoader(),
+            (string)$this->config['paths']['tvlist'],
+        );
+
+        try {
+            $result = $engine->checkChannel($channelName);
+        } catch (\RuntimeException $e) {
+            throw new ControlError('quality.unavailable', $e->getMessage(), 422);
+        }
+
+        return ['channel' => $channelName, 'result' => $result];
+    }
+
+    private function streamTools(): \Streaming\Kernel\StreamTools
+    {
+        return \Streaming\Kernel\App::streamTools($this->config);
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    private function toolsStatus(): array
+    {
+        return ['tools' => $this->streamTools()->status()];
+    }
+
+    /**
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function toolsCapture(array $payload): array
+    {
+        $iface = (string)($payload['iface'] ?? '');
+        $seconds = (int)($payload['seconds'] ?? 30);
+        try {
+            return $this->streamTools()->captureUdp($iface, $seconds);
+        } catch (\RuntimeException $e) {
+            throw new ControlError('tools.unavailable', $e->getMessage(), 422);
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function toolsProbe(array $payload): array
+    {
+        $target = trim((string)($payload['target'] ?? ''));
+        if ($target === '') {
+            throw new ControlError('tools.invalid', '解析目标不能为空', 422);
+        }
+        try {
+            return $this->streamTools()->probeStream($target);
+        } catch (\RuntimeException $e) {
+            throw new ControlError('tools.unavailable', $e->getMessage(), 422);
+        }
+    }
+
+    /**
+     * 新建编码参数 v1（名称已存在则拒绝）。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function createProfile(array $payload): array
+    {
+        $name = $this->safeProfileName((string)($payload['name'] ?? ''));
+        $data = $payload['profile'] ?? null;
+        if (!is_array($data)) {
+            throw new ControlError('profile.invalid', 'profile 必须是对象', 422);
+        }
+        if ($this->profileRegistry()->versions($name) !== []) {
+            throw new ControlError('profile.exists', "编码参数已存在: {$name}", 409);
+        }
+        $data['name'] = $name;
+        $data['version'] = 1;
+        $this->writeProfile($name, 1, $data);
+        return ['name' => $name, 'version' => 1, 'reference' => "{$name}@1"];
+    }
+
+    /**
+     * 生成新版本 v<N+1>（版本不可变，只追加）。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function newProfileVersion(array $payload): array
+    {
+        $name = $this->safeProfileName((string)($payload['name'] ?? ''));
+        $data = $payload['profile'] ?? null;
+        if (!is_array($data)) {
+            throw new ControlError('profile.invalid', 'profile 必须是对象', 422);
+        }
+        $versions = $this->profileRegistry()->versions($name);
+        if ($versions === []) {
+            throw new ControlError('profile.not_found', "编码参数不存在: {$name}", 404);
+        }
+        $next = max($versions) + 1;
+        $data['name'] = $name;
+        $data['version'] = $next;
+        $this->writeProfile($name, $next, $data);
+        return ['name' => $name, 'version' => $next, 'reference' => "{$name}@{$next}"];
+    }
+
+    /**
+     * 删除编码参数版本或整个名称；被引用时拒绝。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function deleteProfile(array $payload): array
+    {
+        $name = $this->safeProfileName((string)($payload['name'] ?? ''));
+        $version = isset($payload['version']) ? (int)$payload['version'] : null;
+        $refs = $this->profileReferences()[$name] ?? [];
+
+        if ($version !== null) {
+            $pinned = "{$name}@{$version}";
+            $blocking = array_values(array_filter($refs, static fn (string $r): bool => $r === $pinned || $r === $name));
+            if ($blocking !== []) {
+                throw new ControlError('profile.in_use', "版本 {$pinned} 仍被引用", 409);
+            }
+            $file = $this->profileDir($name) . '/v' . $version . '.json';
+            if (!is_file($file)) {
+                throw new ControlError('profile.not_found', "版本不存在: {$pinned}", 404);
+            }
+            @unlink($file);
+            return ['name' => $name, 'version' => $version, 'deleted' => true];
+        }
+
+        if ($refs !== []) {
+            throw new ControlError('profile.in_use', "编码参数 {$name} 仍被引用", 409);
+        }
+        $dir = $this->profileDir($name);
+        foreach (glob($dir . '/v*.json') ?: [] as $file) {
+            @unlink($file);
+        }
+        @rmdir($dir);
+        return ['name' => $name, 'deleted' => true];
+    }
+
+    /**
+     * 把某频道某个输出切换/钉到指定编码参数版本，复用配置保存管线（校验 + 原子写 + 对账）。
+     * channel=all / all=true 时（T4-42）遍历所有引用该参数的频道输出，逐频道更新并滚动重启；
+     * 返回每频道结果，部分失败不回滚已完成项。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function assignProfile(array $payload): array
+    {
+        $channel = trim((string)($payload['channel'] ?? ''));
+        $output = trim((string)($payload['output'] ?? ''));
+        $profile = trim((string)($payload['profile'] ?? ($payload['to'] ?? '')));
+        $all = (bool)($payload['all'] ?? false) || strtolower($channel) === 'all';
+        if ($profile === '' || (!$all && $output === '')) {
+            throw new ControlError('profile.invalid', '需要频道与输出（或选择全部频道）', 422);
+        }
+        try {
+            $resolved = $this->profileRegistry()->resolve($profile);
+        } catch (\Throwable $e) {
+            throw new ControlError('profile.not_found', $e->getMessage(), 404);
+        }
+        $reference = (string)($resolved['reference'] ?? $profile);
+
+        if (!$all) {
+            $saved = $this->assignChannelOutputs($this->safeChannelName($channel), [$output], $reference, (string)($payload['if_digest'] ?? ''));
+            return ['channel' => $channel, 'output' => $output, 'profile' => $reference, 'save' => $saved];
+        }
+
+        $name = preg_replace('/@\d+$/', '', $reference) ?? $reference;
+        $groups = [];
+        foreach ($this->profileAssignments($name) as $row) {
+            $groups[$row['channel']][] = $row['output'];
+        }
+        $results = [];
+        $updated = 0;
+        $failed = 0;
+        foreach ($groups as $targetChannel => $targetOutputs) {
+            try {
+                $saved = $this->assignChannelOutputs((string)$targetChannel, $targetOutputs, $reference, (string)($payload['if_digest'] ?? ''));
+                $updated += count($targetOutputs);
+                $results[] = [
+                    'channel' => $targetChannel,
+                    'outputs' => $targetOutputs,
+                    'ok' => true,
+                    'digest' => (string)($saved['digest'] ?? ''),
+                ];
+            } catch (\Throwable $e) {
+                $failed++;
+                $results[] = [
+                    'channel' => $targetChannel,
+                    'outputs' => $targetOutputs,
+                    'ok' => false,
+                    'code' => $e instanceof ControlError ? $e->errorCode : 'internal',
+                    'message' => $e->getMessage(),
+                ];
+            }
+        }
+        return [
+            'channel' => 'all',
+            'profile' => $reference,
+            'updated' => $updated,
+            'failed' => $failed,
+            'results' => $results,
+        ];
+    }
+
+    /**
+     * 同一频道内批量替换输出引用，只落盘一次；输出可用名称或数字索引指定。
+     *
+     * @param list<string> $outputs
+     * @return array<string,mixed>
+     */
+    private function assignChannelOutputs(string $channel, array $outputs, string $reference, string $ifDigest = ''): array
+    {
+        $path = $this->tvlistPath($channel);
+        if (!is_file($path)) {
+            throw new ControlError('config.not_found', "配置不存在: {$channel}", 404);
+        }
+        $raw = (string)file_get_contents($path);
+        $lines = preg_split('/\R/', $raw) ?: [];
+
+        $indexes = [];
+        foreach ($outputs as $output) {
+            $index = ctype_digit((string)$output) ? (int)$output : null;
+            if ($index === null) {
+                foreach ($lines as $line) {
+                    if (preg_match('/^#outputs\.(\d+)\.name\s+(.+)$/', trim($line), $m) === 1 && trim($m[2]) === (string)$output) {
+                        $index = (int)$m[1];
+                        break;
+                    }
+                }
+            }
+            if ($index === null) {
+                throw new ControlError('output.not_found', "输出不存在: {$output}", 404);
+            }
+            $indexes[] = $index;
+        }
+
+        foreach (array_values(array_unique($indexes)) as $index) {
+            $changed = false;
+            foreach ($lines as $i => $line) {
+                if (preg_match('/^#outputs\.' . $index . '\.profile\s+/', trim($line)) === 1) {
+                    $lines[$i] = '#outputs.' . $index . '.profile ' . $reference;
+                    $changed = true;
+                    break;
+                }
+            }
+            if (!$changed) {
+                $lines[] = '#outputs.' . $index . '.profile ' . $reference;
+            }
+        }
+        $newRaw = implode("\n", $lines) . "\n";
+
+        return $this->saveConfig([
+            'channel' => $channel,
+            'raw' => $newRaw,
+            'if_digest' => $ifDigest,
+            'force' => false,
+        ]);
+    }
+
+    /**
+     * 列出引用某编码参数（按名称）的频道输出，供「全部频道」切换使用。
+     *
+     * @return list<array{channel:string,output:string,reference:string}>
+     */
+    private function profileAssignments(string $name): array
+    {
+        $rows = [];
+        foreach (glob(rtrim((string)$this->config['paths']['tvlist'], '/\\') . '/*.tvlist') ?: [] as $file) {
+            $channel = basename($file, '.tvlist');
+            $names = [];
+            $profiles = [];
+            foreach (file($file, FILE_IGNORE_NEW_LINES) ?: [] as $line) {
+                $trimmed = trim($line);
+                if (preg_match('/^#outputs\.(\d+)\.name\s+(.+)$/', $trimmed, $m) === 1) {
+                    $names[(int)$m[1]] = trim($m[2]);
+                }
+                if (preg_match('/^#outputs\.(\d+)\.profile\s+(.+)$/', $trimmed, $m) === 1) {
+                    $profiles[(int)$m[1]] = trim($m[2]);
+                }
+            }
+            foreach ($profiles as $index => $reference) {
+                if ((preg_replace('/@\d+$/', '', $reference) ?? $reference) !== $name) {
+                    continue;
+                }
+                $rows[] = [
+                    'channel' => $channel,
+                    'output' => (string)($names[$index] ?? $index),
+                    'reference' => $reference,
+                ];
+            }
+        }
+        return $rows;
+    }
+
+    /**
+     * 保存运行设置到 config/runtime.json（白名单 + 范围校验 + 原子写）。
+     * 守护进程在下次启动时经 App::load() 合并生效；当前进程不热更新。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function saveSettings(array $payload): array
+    {
+        $incoming = $payload['runtime'] ?? null;
+        if (!is_array($incoming) || $incoming === []) {
+            throw new ControlError('settings.invalid', '缺少 runtime 设置', 422);
+        }
+        $ranges = [
+            'tick_ms' => [100, 60000],
+            'max_spawn_per_cycle' => [0, 64],
+            'log_keep_days' => [1, 365],
+            'log_max_bytes_per_channel' => [1048576, 1099511627776],
+        ];
+        $runtime = is_array($this->config['runtime'] ?? null) ? $this->config['runtime'] : [];
+        foreach ($incoming as $key => $value) {
+            if (!isset($ranges[$key])) {
+                throw new ControlError('settings.invalid', "不允许修改: {$key}", 422);
+            }
+            if (!is_numeric($value)) {
+                throw new ControlError('settings.invalid', "{$key} 必须是数字", 422);
+            }
+            $int = (int)$value;
+            [$min, $max] = $ranges[$key];
+            if ($int < $min || $int > $max) {
+                throw new ControlError('settings.invalid', "{$key} 超出范围 {$min}-{$max}", 422);
+            }
+            $runtime[$key] = $int;
+        }
+
+        $dir = (string)($this->config['paths']['config'] ?? '');
+        if ($dir === '') {
+            throw new ControlError('settings.write_failed', '未配置 config 目录', 500);
+        }
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0700, true);
+        }
+        $path = rtrim($dir, '/\\') . '/runtime.json';
+        $json = json_encode(['runtime' => $runtime, 'updated_at' => time()], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        $tmp = $path . '.staging-' . bin2hex(random_bytes(4));
+        if (@file_put_contents($tmp, (string)$json) === false) {
+            throw new ControlError('settings.write_failed', '写入设置暂存文件失败', 500);
+        }
+        $ok = @rename($tmp, $path);
+        if (!$ok) {
+            @unlink($path);
+            $ok = @rename($tmp, $path);
+        }
+        if (!$ok) {
+            @unlink($tmp);
+            throw new ControlError('settings.write_failed', '替换设置文件失败', 500);
+        }
+        return ['runtime' => $runtime, 'path' => $path, 'note' => '下次启动 transcoderd 后生效'];
+    }
+
+    /**
+     * 保存/更新服务访问入口（config/publish.json）。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function savePublish(array $payload): array
+    {
+        $channel = $this->safeChannelName((string)($payload['channel'] ?? ''));
+        if (!is_file($this->tvlistPath($channel))) {
+            throw new ControlError('channel.not_found', "频道配置不存在: {$channel}", 404);
+        }
+        $kind = strtoupper(trim((string)($payload['kind'] ?? 'HLS')));
+        if (!in_array($kind, ['HLS', 'DASH'], true)) {
+            throw new ControlError('publish.invalid', '媒体类型必须是 HLS 或 DASH', 422);
+        }
+        $mode = (string)($payload['mode'] ?? 'frampp-subpath');
+        if (!in_array($mode, ['frampp-subpath', 'dedicated-port', 'none'], true)) {
+            throw new ControlError('publish.invalid', '发布模式无效', 422);
+        }
+        $access = strtolower((string)($payload['access'] ?? 'intranet'));
+        if (!in_array($access, ['public', 'intranet', 'custom'], true)) {
+            throw new ControlError('publish.invalid', '访问策略无效', 422);
+        }
+        $allow = \Streaming\Kernel\AccessRule::normalizeList($payload['allow'] ?? []);
+        $deny = \Streaming\Kernel\AccessRule::normalizeList($payload['deny'] ?? []);
+        foreach (array_merge($allow, $deny) as $cidr) {
+            if (\Streaming\Kernel\AccessRule::inCidr('127.0.0.1', (string)$cidr) === false
+                && filter_var($cidr, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false
+                && preg_match('#^[0-9.]+/\d{1,2}$#', (string)$cidr) !== 1) {
+                throw new ControlError('publish.invalid', "IP/CIDR 无效: {$cidr}", 422);
+            }
+        }
+
+        $channel = (string)$channel;
+        $id = trim((string)($payload['id'] ?? ''));
+        $registry = $this->publishRegistry();
+        $others = array_values(array_filter(
+            $registry->all(),
+            static fn (array $e): bool => (string)($e['id'] ?? '') !== $id
+        ));
+
+        $path = trim((string)($payload['path'] ?? ''));
+        $port = (int)($payload['port'] ?? 0);
+        $channelId = '';
+        $targetInfo = ['target' => '', 'segment' => ''];
+        if ($mode === 'frampp-subpath') {
+            // T4-45：发布 URL 一律用频道 ID（/live/<channel_id>/），不拿可读名裸拼。
+            $channelId = $this->channelIdFor($channel);
+            if (!\Streaming\Kernel\ChannelId::isValid($channelId)) {
+                throw new ControlError('publish.invalid', "频道 ID 不可用于发布: {$channelId}", 422);
+            }
+            $canonical = '/live/' . $channelId;
+            if ($path !== '' && rtrim($path, '/') !== $canonical) {
+                throw new ControlError('publish.invalid', "发布路径必须为 {$canonical}（URL 使用频道 ID）", 422);
+            }
+            $path = $canonical;
+            foreach ($others as $entry) {
+                if ((string)($entry['mode'] ?? '') === 'frampp-subpath' && rtrim((string)($entry['path'] ?? ''), '/') === $path) {
+                    throw new ControlError('publish.invalid', "子路径已被占用: {$path}", 409);
+                }
+            }
+            $targetInfo = $this->publishTargetInfo($channel, trim((string)($payload['output'] ?? '')));
+            if (($targetInfo['target'] ?? '') === '') {
+                throw new ControlError('publish.invalid', '找不到该入口对应的 HLS/DASH 输出目录', 422);
+            }
+        } elseif ($mode === 'dedicated-port') {
+            if ($port < 1024 || $port > 65535) {
+                throw new ControlError('publish.invalid', '端口需在 1024-65535', 422);
+            }
+            foreach ($others as $entry) {
+                if ((int)($entry['port'] ?? 0) === $port) {
+                    throw new ControlError('publish.invalid', "端口已被占用: {$port}", 409);
+                }
+            }
+        }
+
+        $suffix = $kind === 'DASH' ? 'manifest.mpd' : 'playlist.m3u8';
+        $output = trim((string)($payload['output'] ?? ''));
+        $url = '';
+        if ($mode === 'frampp-subpath') {
+            $url = $path . '/' . $suffix;
+        } elseif ($mode === 'dedicated-port') {
+            $url = 'http://127.0.0.1:' . $port . '/' . $channel . '/' . $suffix;
+        }
+        if ($id === '') {
+            $id = 'svc-' . $channel . '-' . strtolower($kind) . '-' . bin2hex(random_bytes(3));
+        }
+
+        $entry = [
+            'id' => $id,
+            'channel' => $channel,
+            'channel_id' => $channelId,
+            'output' => $output,
+            'kind' => $kind,
+            'mode' => $mode,
+            'path' => $path,
+            'port' => $mode === 'dedicated-port' ? $port : 0,
+            'url' => $url,
+            'target' => (string)($targetInfo['target'] ?? ''),
+            'segment' => (string)($targetInfo['segment'] ?? ''),
+            'access' => $access,
+            'allow' => $allow,
+            'deny' => $deny,
+            'status' => $mode === 'none' ? 'disabled' : 'pending',
+            'updated_at' => time(),
+        ];
+        $previous = $registry->find($id);
+        $registry->upsert($entry);
+        // 生成/更新入口后同步站点片段与规则；失败则回滚入口，避免「配置说改了、Caddy 没改」。
+        // mode=none 只登记不发布，不需要动站点片段。
+        if ($mode === 'none') {
+            $registry->upsert($entry);
+            return ['entry' => $entry, 'apply' => ['applied' => false, 'pending' => false, 'mode' => 'none', 'groups' => 0]];
+        }
+        try {
+            $synced = $this->syncPublish($registry->all(), true, true);
+        } catch (ControlError $e) {
+            if ($previous !== null) {
+                $registry->upsert($previous);
+            } else {
+                $registry->delete($id);
+            }
+            throw $e;
+        }
+        $entry['applied_at'] = time();
+        $entry['apply_mode'] = (string)($synced['mode'] ?? '');
+        $entry['apply_state'] = ($synced['pending'] ?? false) === true ? 'applying' : 'applied';
+        $registry->upsert($entry);
+        if (($synced['pending'] ?? false) === true) {
+            $pid = $this->spawnFinalizer($this->enrichPublishEntries($registry->all()), true, (string)($synced['backup'] ?? ''), $id);
+            if ($pid === '') {
+                $entry['apply_state'] = 'pending';
+                $registry->upsert($entry);
+            }
+            $synced['finalizer_pid'] = $pid;
+        }
+        $this->store->addEvent(
+            null,
+            $channel,
+            'publish.saved',
+            null,
+            (string)$entry['apply_state'],
+            'control',
+            'id=' . $id . ' mode=' . (string)($synced['mode'] ?? '') . ' groups=' . (int)($synced['groups'] ?? 0)
+        );
+        return ['entry' => $entry, 'apply' => $synced];
+    }
+
+    /**
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function deletePublish(array $payload): array
+    {
+        $id = trim((string)($payload['id'] ?? ''));
+        $registry = $this->publishRegistry();
+        $entry = $id !== '' ? $registry->find($id) : null;
+        if ($entry === null) {
+            throw new ControlError('publish.not_found', "服务入口不存在: {$id}", 404);
+        }
+        $registry->delete($id);
+        $remaining = $registry->all();
+        try {
+            $synced = $this->syncPublish($remaining, $remaining !== [], true);
+        } catch (ControlError $e) {
+            // 片段清理失败：把入口放回去，保持配置与 Caddy 一致。
+            $registry->upsert($entry);
+            throw $e;
+        }
+        if (($synced['pending'] ?? false) === true) {
+            $synced['finalizer_pid'] = $this->spawnFinalizer($this->enrichPublishEntries($remaining), $remaining !== [], (string)($synced['backup'] ?? ''), $id);
+        }
+        $this->store->addEvent(
+            null,
+            (string)$entry['channel'],
+            'publish.deleted',
+            null,
+            'REMOVED',
+            'control',
+            'id=' . $id
+        );
+        return ['id' => $id, 'deleted' => true, 'apply' => $synced];
+    }
+
+    /**
+     * 用给定 IP 测试访问规则（deny 优先）。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function testPublish(array $payload): array
+    {
+        $ip = trim((string)($payload['ip'] ?? ''));
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
+            throw new ControlError('publish.invalid', 'IP 无效', 422);
+        }
+        $policy = strtolower((string)($payload['policy'] ?? 'custom'));
+        $allow = \Streaming\Kernel\AccessRule::normalizeList($payload['allow'] ?? []);
+        $deny = \Streaming\Kernel\AccessRule::normalizeList($payload['deny'] ?? []);
+        $allowed = \Streaming\Kernel\AccessRule::allows($ip, $policy, $allow, $deny);
+        return ['ip' => $ip, 'policy' => $policy, 'allowed' => $allowed, 'allow' => $allow, 'deny' => $deny];
+    }
+
+    /**
+     * 下发发布入口：生成站点片段与访问规则 → validate → 重启 → 自测，失败自动回滚。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function applyPublish(array $payload): array
+    {
+        $id = trim((string)($payload['id'] ?? ''));
+        $registry = $this->publishRegistry();
+        $entry = $id !== '' ? $registry->find($id) : null;
+        if ($entry === null) {
+            throw new ControlError('publish.not_found', "服务入口不存在: {$id}", 404);
+        }
+        if ((string)($entry['mode'] ?? '') !== 'frampp-subpath') {
+            throw new ControlError('publish.invalid', '当前仅支持 frampp-subpath 入口下发（独立端口见 T4-51）', 422);
+        }
+        if (\Streaming\Kernel\PublishFragment::entryPathsFor($entry) === []) {
+            throw new ControlError('publish.invalid', '入口子路径无效，无法生成站点片段', 422);
+        }
+
+        $synced = $this->syncPublish($registry->all(), true, true);
+        $entry['applied_at'] = time();
+        $entry['apply_mode'] = (string)($synced['mode'] ?? '');
+        $entry['apply_state'] = ($synced['pending'] ?? false) === true ? 'applying' : 'applied';
+        $registry->upsert($entry);
+        if (($synced['pending'] ?? false) === true) {
+            $pid = $this->spawnFinalizer($this->enrichPublishEntries($registry->all()), true, (string)($synced['backup'] ?? ''), $id);
+            if ($pid === '') {
+                $entry['apply_state'] = 'pending';
+                $registry->upsert($entry);
+            }
+            $synced['finalizer_pid'] = $pid;
+        }
+        $this->store->addEvent(
+            null,
+            (string)$entry['channel'],
+            'publish.applied',
+            null,
+            (string)$entry['apply_state'],
+            'control',
+            'id=' . $id . ' mode=' . (string)($synced['mode'] ?? '') . ' groups=' . (int)($synced['groups'] ?? 0) . ' port=' . (int)($entry['port'] ?? 0)
+        );
+        return ['entry' => $entry] + $synced;
+    }
+
+    /**
+     * 同步发布片段：校验所有入口路径、调用 PublishAccessSync，并把异常转成控制面错误码。
+     *
+     * @param list<array<string,mixed>> $entries
+     * @return array<string,mixed>
+     */
+    private function syncPublish(array $entries, bool $selfTest, bool $defer = false): array
+    {
+        $entries = $this->enrichPublishEntries($entries);
+        $this->validatePublishEntries($entries);
+        try {
+            if ($this->publishSync !== null) {
+                return ($this->publishSync)($entries, $selfTest);
+            }
+            return (new \Streaming\Kernel\PublishAccessSync($this->config))->sync($entries, $selfTest, $defer);
+        } catch (\Streaming\Kernel\PublishAccessException $e) {
+            throw new ControlError($e->errorCode, $e->getMessage(), $e->status);
+        } catch (\RuntimeException $e) {
+            throw new ControlError('publish.apply_failed', $e->getMessage(), 500);
+        }
+    }
+
+    /**
+     * 延迟应用：管理台请求由即将被重启的 frankenphp 进程处理，同步重启会掐断响应，
+     * 所以这里只写好片段并校验，重启+自测交给 detach 的 bin/tva-publish-finalize。
+     *
+     * @param list<array<string,mixed>> $entries
+     */
+    private function spawnFinalizer(array $entries, bool $selfTest, string $backup, string $id): string
+    {
+        $publish = is_array($this->config['publish'] ?? null) ? $this->config['publish'] : [];
+        $frankenphp = (string)($publish['caddy_bin'] ?? '');
+        $root = rtrim((string)($this->config['paths']['root'] ?? ''), '/\\');
+        $script = $root . '/bin/tva-publish-finalize';
+        if ($backup === '' || !is_file($frankenphp) || !is_file($script)) {
+            return '';
+        }
+        $payload = (string)json_encode(
+            ['id' => $id, 'entries' => $entries, 'self_test' => $selfTest, 'backup' => $backup],
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
+        );
+        $log = $root . '/var/log/publish-finalize.log';
+        @mkdir(dirname($log), 0700, true);
+        $descriptors = [0 => ['pipe', 'r'], 1 => ['file', $log, 'a'], 2 => ['file', $log, 'a']];
+        $process = @proc_open(
+            [$frankenphp, 'php-cli', $script, $payload],
+            $descriptors,
+            $pipes,
+            $root,
+            getenv()
+        );
+        if (!is_resource($process)) {
+            return '';
+        }
+        if (isset($pipes[0]) && is_resource($pipes[0])) {
+            fclose($pipes[0]);
+        }
+        return (string)(proc_get_status($process)['pid'] ?? '');
+    }
+
+    /**
+     * 修改管理员密码：校验旧密码 → 写入 AdminUserStore → 递增 auth_version。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function userPasswd(array $payload): array
+    {
+        $username = trim((string)($payload['username'] ?? ''));
+        $current = (string)($payload['current'] ?? '');
+        $password = (string)($payload['password'] ?? '');
+        $users = new \Streaming\Http\AdminUserStore(\Streaming\Http\HttpKernel::adminUserPath($this->config));
+        if (!$users->exists()) {
+            throw new ControlError('auth.invalid', 'No administrator account initialized', 401);
+        }
+        $account = $username !== '' ? $username : $users->username();
+        if ($current === '' || !$users->verify($account, $current)) {
+            throw new ControlError('auth.invalid', 'Current password is incorrect', 401);
+        }
+        if (strlen($password) < 8) {
+            throw new ControlError('auth.weak', 'New password must be at least 8 characters', 422);
+        }
+        $version = $users->changePassword($password);
+        return ['username' => $users->username(), 'auth_version' => $version];
+    }
+
+    private function publishRegistry(): \Streaming\Kernel\PublishRegistry
+    {
+        $dir = (string)($this->config['paths']['config'] ?? '');
+        return new \Streaming\Kernel\PublishRegistry(rtrim($dir, '/\\') . '/publish.json');
+    }
+
+    /**
+     * 频道发布 ID：优先用状态库里的 channel_id，非法/缺失时按规则派生。
+     */
+    private function channelIdFor(string $channel): string
+    {
+        $row = $this->store->getChannel($channel);
+        $id = (string)($row['channel_id'] ?? '');
+        if ($id !== '' && \Streaming\Kernel\ChannelId::isValid($id)) {
+            return $id;
+        }
+        $taken = [];
+        foreach ($this->store->listChannels() as $existing) {
+            $existingId = (string)($existing['channel_id'] ?? '');
+            if ($existingId !== '') {
+                $taken[$existingId] = true;
+            }
+        }
+        return \Streaming\Kernel\ChannelId::derive($channel, static fn (string $candidate): bool => isset($taken[$candidate]));
+    }
+
+    /**
+     * 从 tvlist 找到入口对应的 HLS/DASH 输出目录（T4-45 映射目标）。
+     *
+     * @return array{target:string,segment:string}
+     */
+    private function publishTargetInfo(string $channel, string $outputName): array
+    {
+        $path = $this->tvlistPath($channel);
+        if (!is_file($path)) {
+            return ['target' => '', 'segment' => ''];
+        }
+        $outputs = [];
+        foreach (file($path, FILE_IGNORE_NEW_LINES) ?: [] as $line) {
+            if (preg_match('/^#outputs\.(\d+)\.([A-Za-z0-9_.]+)\s+(.+)$/', $line, $m) === 1) {
+                $outputs[(int)$m[1]][$m[2]] = trim($m[3]);
+            }
+        }
+        foreach ($outputs as $output) {
+            $type = strtolower((string)($output['type'] ?? ''));
+            if (!in_array($type, ['hls', 'dash'], true)) {
+                continue;
+            }
+            $name = (string)($output['name'] ?? $type);
+            if ($outputName !== '' && $name !== $outputName) {
+                continue;
+            }
+            return [
+                'target' => (string)($output['path'] ?? ''),
+                'segment' => (string)($output['segment'] ?? ''),
+            ];
+        }
+        return ['target' => '', 'segment' => ''];
+    }
+
+    /**
+     * 补齐发布入口的 channel_id / target / 规范 URL（T4-45），兼容历史条目。
+     *
+     * @param list<array<string,mixed>> $entries
+     * @return list<array<string,mixed>>
+     */
+    private function enrichPublishEntries(array $entries): array
+    {
+        $result = [];
+        foreach ($entries as $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            $channel = (string)($entry['channel'] ?? '');
+            if ($channel !== '') {
+                if (!\Streaming\Kernel\ChannelId::isValid((string)($entry['channel_id'] ?? ''))) {
+                    $entry['channel_id'] = $this->channelIdFor($channel);
+                }
+                $info = $this->publishTargetInfo($channel, (string)($entry['output'] ?? ''));
+                if ((string)($entry['target'] ?? '') === '') {
+                    $entry['target'] = $info['target'];
+                }
+                if ((string)($entry['segment'] ?? '') === '') {
+                    $entry['segment'] = $info['segment'];
+                }
+                if ((string)($entry['mode'] ?? '') === 'frampp-subpath') {
+                    $base = '/live/' . (string)$entry['channel_id'];
+                    $entry['path'] = $base;
+                    $suffix = strtoupper((string)($entry['kind'] ?? 'HLS')) === 'DASH' ? 'manifest.mpd' : 'playlist.m3u8';
+                    $entry['url'] = $base . '/' . $suffix;
+                }
+            }
+            $result[] = $entry;
+        }
+        return $result;
+    }
+
+    /**
+     * 发布入口安全校验：ID 合法（含保留名）、目标目录在媒体根内、不含符号链接。
+     *
+     * @param list<array<string,mixed>> $entries
+     */
+    private function validatePublishEntries(array $entries): void
+    {
+        $mediaRoot = (string)($this->config['paths']['media'] ?? '');
+        foreach ($entries as $entry) {
+            if ((string)($entry['mode'] ?? '') !== 'frampp-subpath') {
+                continue;
+            }
+            $id = (string)($entry['channel_id'] ?? '');
+            if (!\Streaming\Kernel\ChannelId::isValid($id)) {
+                throw new ControlError('publish.invalid', "频道 ID 不可用于发布: {$id}", 422);
+            }
+            $target = (string)($entry['target'] ?? '');
+            if ($target === '' || str_contains($target, '..')
+                || preg_match('#^(?:[A-Za-z]:[\\\\/]|/)#', $target) !== 1) {
+                throw new ControlError('publish.invalid', "发布输出目录无效: {$target}", 422);
+            }
+            if ($mediaRoot !== '' && !\Streaming\Kernel\PublishFragment::withinRoot($target, $mediaRoot)) {
+                throw new ControlError('publish.invalid', "发布输出目录必须位于媒体根目录内: {$target}", 422);
+            }
+            if (\Streaming\Kernel\PublishFragment::containsSymlink($target)) {
+                throw new ControlError('publish.invalid', "发布输出目录包含符号链接: {$target}", 422);
+            }
+        }
+    }
+
+    private function profileRegistry(): ProfileRegistry
+    {
+        return new ProfileRegistry((string)($this->config['paths']['encoding_params'] ?? ''));
+    }
+
+    private function profileDir(string $name): string
+    {
+        return rtrim((string)($this->config['paths']['encoding_params'] ?? ''), '/\\') . '/' . $name;
+    }
+
+    /**
+     * 原子写入编码参数版本文件。
+     *
+     * @param array<string,mixed> $data
+     */
+    private function writeProfile(string $name, int $version, array $data): void
+    {
+        $dir = $this->profileDir($name);
+        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+            throw new ControlError('profile.write_failed', '无法创建参数目录', 500);
+        }
+        $path = $dir . '/v' . $version . '.json';
+        $json = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if ($json === false) {
+            throw new ControlError('profile.invalid', '参数无法序列化', 422);
+        }
+        $tmp = $path . '.staging-' . bin2hex(random_bytes(4));
+        if (@file_put_contents($tmp, $json) === false) {
+            throw new ControlError('profile.write_failed', '写入参数暂存文件失败', 500);
+        }
+        $ok = @rename($tmp, $path);
+        if (!$ok) {
+            @unlink($path);
+            $ok = @rename($tmp, $path);
+        }
+        if (!$ok) {
+            @unlink($tmp);
+            throw new ControlError('profile.write_failed', '替换参数文件失败', 500);
+        }
+        @chmod($path, 0640);
+    }
+
+    /**
+     * 扫描所有 tvlist，返回 <参数名> => list<引用字符串>（name 或 name@N）。
+     *
+     * @return array<string,list<string>>
+     */
+    private function profileReferences(): array
+    {
+        $refs = [];
+        foreach (glob(rtrim((string)$this->config['paths']['tvlist'], '/\\') . '/*.tvlist') ?: [] as $file) {
+            foreach (file($file, FILE_IGNORE_NEW_LINES) ?: [] as $line) {
+                if (preg_match('/^#outputs\.\d+\.profile\s+(.+)$/', trim($line), $m) !== 1) {
+                    continue;
+                }
+                $reference = trim($m[1]);
+                $name = preg_replace('/@\d+$/', '', $reference) ?? $reference;
+                $refs[$name][] = $reference;
+            }
+        }
+        return $refs;
+    }
+
+    private function safeProfileName(string $name): string
+    {
+        $name = trim($name);
+        if ($name === '' || preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/', $name) !== 1) {
+            throw new ControlError('profile.invalid', '参数名只能包含字母、数字、点、下划线和短横线', 422);
+        }
+        return $name;
+    }
+
+    private function safeChannelName(string $channel): string
+    {
+        $channel = trim($channel);
+        if ($channel === '' || preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/', $channel) !== 1) {
+            throw new ControlError('channel.invalid', '频道名只能包含字母、数字、点、下划线和短横线', 422);
+        }
+        return $channel;
+    }
+
+    private function tvlistPath(string $channel): string
+    {
+        return rtrim((string)$this->config['paths']['tvlist'], '/\\') . DIRECTORY_SEPARATOR . $channel . '.tvlist';
+    }
+
+    private function requireChannel(string $channelName): void
+    {
+        if ($channelName !== '' && $this->store->getChannel($channelName) !== null) {
+            return;
+        }
+        // 首次控制前先做一轮对账，把 tvlist 同步进状态库。
+        $this->reconcile->reconcileOnce(0);
+        if ($channelName === '' || $this->store->getChannel($channelName) === null) {
+            throw new ControlError('channel.not_found', "频道不存在: {$channelName}", 404);
+        }
+    }
+
+    /**
+     * @param resource $client
+     * @param array<string,mixed> $response
+     */
+    private function write($client, array $response): void
+    {
+        @fwrite($client, json_encode($response, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
+    }
+}

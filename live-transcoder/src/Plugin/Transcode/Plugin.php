@@ -1,0 +1,2317 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Streaming\Plugin\Transcode;
+
+use Streaming\Contract\ChannelConfig;
+use Streaming\Contract\ConfigSchema;
+use Streaming\Contract\HealthProbe;
+use Streaming\Contract\LogPolicy;
+use Streaming\Contract\PluginInterface;
+use Streaming\Contract\PluginManifest;
+use Streaming\Contract\PreflightCheck;
+use Streaming\Contract\ProcessSpec;
+use Streaming\Contract\ResourceLimits;
+use Streaming\Contract\RestartPolicy;
+use Streaming\Contract\RuntimeContext;
+use Streaming\Contract\StopPolicy;
+use Streaming\Contract\TaskPlan;
+use Streaming\Infrastructure\ProfileRegistry;
+use Streaming\Kernel\EncoderCatalog;
+use Streaming\Kernel\HookRunner;
+
+final class Plugin implements PluginInterface
+{
+    /** 测试信号可用的 lavfi 源滤镜。 */
+    private const TEST_PATTERNS = ['smptebars', 'testsrc2', 'testsrc', 'color'];
+    /** 输入协议（与 ffmpeg 能力清单交叉校验）。 */
+    private const INPUT_PROTOCOLS = ['rtsp', 'rtmp', 'rtmps', 'srt', 'http', 'https', 'udp', 'rtp', 'file', 'lavfi'];
+
+    public static function key(): string
+    {
+        return 'transcode';
+    }
+
+    public function manifest(): PluginManifest
+    {
+        return new PluginManifest(
+            key: 'transcode',
+            displayName: '直播转码',
+            version: '1.0.0',
+            description: '统一直播转码插件：多输入、多输出、ABR、GPU、水印与预览',
+            taskKinds: ['service', 'periodic'],
+            inputs: ['rtsp', 'rtmp', 'srt', 'http-ts', 'http-flv', 'hls', 'udp', 'file'],
+            outputs: ['hls', 'dash', 'flv', 'rtmp', 'srt', 'udp-ts', 'file'],
+            videoCodecs: ['copy', 'libx264', 'libx265', 'libsvtav1', 'libvpx-vp9', 'h264_nvenc', 'hevc_nvenc', 'h264_qsv', 'hevc_qsv'],
+            audioCodecs: ['copy', 'aac', 'mp3', 'mp2', 'opus', 'ac3'],
+            containers: ['hls', 'dash', 'mpegts', 'flv', 'mp4', 'matroska', 'image2'],
+            hwaccel: ['none', 'nvidia', 'qsv', 'vaapi', 'videotoolbox'],
+            features: ['multi-input', 'multi-output', 'abr', 'watermark', 'preview', 'health'],
+            requires: [
+                ['name' => 'ffmpeg', 'binary' => 'ffmpeg'],
+            ],
+        );
+    }
+
+    public function schema(): ConfigSchema
+    {
+        return Schema::build();
+    }
+
+    public function plan(ChannelConfig $config, RuntimeContext $context): TaskPlan
+    {
+        $warnings = [];
+        $todos = [];
+        $errors = [];
+
+        $rawInputs = $config->get('inputs', []);
+        // failover 是频道级默认（#failover.mode），输入级可覆盖；off/failover/sequential 都识别。
+        $channelModeErrors = [];
+        $channelMode = $this->normalizeFailoverMode(
+            $config->get('failover.mode', 'none'),
+            'failover.mode',
+            $channelModeErrors
+        ) ?? 'none';
+        foreach ($channelModeErrors as $channelModeError) {
+            $errors[] = $channelModeError;
+        }
+        $inputs = $this->normalizeInputs($rawInputs, $channelMode, $errors);
+        // 只有“确实没写输入源”时才补泛化错误；输入源写了但校验失败，不要再报“缺少输入源”造成误导。
+        if ($inputs === [] && (!is_array($rawInputs) || $rawInputs === [])) {
+            $errors[] = '至少需要一个输入源（#inputs.0.url 或裸 URL）';
+        }
+        usort($inputs, static function (array $a, array $b): int {
+            $priority = ((int)$b['priority']) <=> ((int)$a['priority']);
+            return $priority !== 0 ? $priority : ($a['ordinal'] <=> $b['ordinal']);
+        });
+        $activeInput = $inputs[0] ?? null;
+
+        // 多输入默认都是 video：若两路都是视频，map 会冲突，提示显式写 role audio/data。
+        $videoRoleCount = count(array_filter($inputs, static fn (array $i): bool => (string)($i['role'] ?? 'video') === 'video'));
+        if ($videoRoleCount > 1) {
+            $warnings[] = [
+                'code' => 'inputs.role.multiple_video',
+                'field' => 'inputs.role',
+                'message' => '检测到 ' . $videoRoleCount . ' 个 video 角色输入；若其中一路是音频源，请显式写 role audio，否则多路视频 map 会冲突',
+            ];
+        }
+
+        $rawOutputs = $config->get('outputs', []);
+        $outputs = $this->normalizeOutputs($rawOutputs, $errors);
+        if ($outputs === [] && (!is_array($rawOutputs) || $rawOutputs === [])) {
+            $errors[] = '至少需要一个输出（#outputs.0.type hls 等）';
+        }
+
+        // T4-35：文件型输出默认落到发布根目录，目录名用频道 ID；T4-36 极简模式补默认切片参数。
+        $mediaRoot = rtrim((string)($context->paths['media'] ?? ''), '/\\');
+        $defaultId = $mediaRoot !== ''
+            ? \Streaming\Kernel\ChannelId::derive($config->name, static fn (string $c): bool => false)
+            : '';
+        $simple = filter_var($config->get('hls.simple', false), FILTER_VALIDATE_BOOLEAN);
+        foreach ($outputs as $index => $output) {
+            if (in_array($output['type'], ['hls', 'dash', 'image2'], true) && (string)$output['path'] === '') {
+                if ($mediaRoot === '') {
+                    $errors[] = "outputs.{$index}.path 不能为空（未配置媒体根目录）";
+                    continue;
+                }
+                $outputs[$index]['path'] = $mediaRoot . '/' . $defaultId;
+                $outputs[$index]['target'] = $outputs[$index]['path'];
+            }
+            if ($simple && $output['type'] === 'hls') {
+                if ((string)($output['segment'] ?? '') === '') {
+                    $outputs[$index]['segment'] = 2;
+                }
+                if ((string)($output['list'] ?? '') === '') {
+                    $outputs[$index]['list'] = 6;
+                }
+            }
+        }
+        if ($simple && count($outputs) > 1) {
+            $warnings[] = ['code' => 'hls.simple.multi_output', 'field' => 'outputs', 'message' => '极简模式建议只保留一个 HLS 输出'];
+        }
+
+        $profileRegistry = new ProfileRegistry((string)($context->paths['encoding_params'] ?? ''));
+        $preflight = [];
+        $processes = [];
+        $mergeUnits = [];
+
+        $executionMode = (string)$config->get('execution.mode', 'encode-unit');
+        if (!in_array($executionMode, ['per-output', 'encode-unit', 'single-process'], true)) {
+            $executionMode = 'encode-unit';
+        }
+
+        $gpuMode = (string)$config->get('gpu.mode', 'auto');
+        $gpuVendor = (string)$config->get('gpu.vendor', 'none');
+        if ($gpuMode === 'force' && ($gpuVendor === 'none' || $gpuVendor === '')) {
+            $errors[] = 'gpu.mode=force 时必须指定 gpu.vendor';
+        }
+
+        // T4-39：运行期钩子属于计划的一部分（dry-run/计划快照可见，越界脚本直接拒绝）。
+        $hooksDir = (string)($context->paths['hooks'] ?? (rtrim((string)($context->paths['config'] ?? ''), '/\\') . '/hooks'));
+        $hookErrors = [];
+        $hooks = (new HookRunner(null, $hooksDir))->normalize($config->get('hooks', []), $hookErrors);
+        foreach ($hookErrors as $hookError) {
+            $errors[] = $hookError;
+        }
+
+        $prepared = [];
+        if ($activeInput !== null) {
+            foreach ($outputs as $index => $output) {
+                if ($this->isAbrEnabled($output)) {
+                    // 档位校验失败时不再用输出级 profile 继续拼 argv，避免叠加空 profile 的二次报错。
+                    if (!$this->prepareAbrOutput($outputs[$index], $index, $profileRegistry, $context, $errors, $warnings)) {
+                        continue;
+                    }
+                    $output = $outputs[$index];
+                }
+                try {
+                    $profile = $profileRegistry->resolve((string)$output['profile']);
+                } catch (\RuntimeException $e) {
+                    $errors[] = sprintf('outputs.%d.profile: %s', $index, $e->getMessage());
+                    continue;
+                }
+
+                if ($profile['latest'] !== null && $profile['version'] < $profile['latest']) {
+                    $warnings[] = [
+                        'code' => 'profile.outdated',
+                        'field' => "outputs.{$index}.profile",
+                        'message' => sprintf('%s 落后最新 v%d', $profile['reference'], $profile['latest']),
+                    ];
+                }
+
+                $this->validateProfile($profile, $output, $index, $context, $errors, $warnings);
+                $watermark = $this->resolveWatermark($profile, $context, $index, $errors, $warnings);
+                if ($watermark !== null && trim((string)$output['map']) !== '') {
+                    $errors[] = "outputs.{$index}: 水印模式不支持自定义 map";
+                }
+                $preflight = array_merge($preflight, $this->buildPreflight($context, $output, $profile, $errors));
+
+                $prepared[] = [
+                    'index' => $index,
+                    'output' => $output,
+                    'profile' => $profile,
+                    'watermark' => $watermark,
+                    'mergeKey' => substr(hash('sha256', $activeInput['url'] . '|' . $profile['digest'] . '|' . (string)$output['map']), 0, 16),
+                ];
+            }
+        }
+
+        $groups = [];
+        if ($executionMode === 'per-output') {
+            foreach ($prepared as $item) {
+                $groups['solo-' . $item['index']] = [$item];
+            }
+        } else {
+            $dashSeparated = false;
+            $abrSeparated = false;
+            foreach ($prepared as $item) {
+                // ABR 的 -var_stream_map 只能作用于一个 HLS 输出，不能和别的输出进 tee，必须独立进程。
+                if ($item['output']['type'] === 'dash' || $this->isAbrEnabled($item['output'])) {
+                    $groups['solo-' . $item['index']] = [$item];
+                    if ($item['output']['type'] === 'dash') {
+                        $dashSeparated = true;
+                    } else {
+                        $abrSeparated = true;
+                    }
+                    continue;
+                }
+                $groups[$item['mergeKey']][] = $item;
+            }
+            if ($dashSeparated) {
+                $warnings[] = [
+                    'code' => 'execution.dash_separate',
+                    'field' => 'execution.mode',
+                    'message' => 'DASH 输出不进入 tee 合并，使用独立进程',
+                ];
+            }
+            if ($abrSeparated && count($groups) > 1) {
+                $warnings[] = [
+                    'code' => 'execution.abr_separate',
+                    'field' => 'execution.mode',
+                    'message' => 'ABR 输出不进入 tee 合并，使用独立进程',
+                ];
+            }
+        }
+
+        $groupCount = count($groups);
+        if ($executionMode === 'single-process' && $groupCount > 1) {
+            $warnings[] = [
+                'code' => 'execution.single_process_split',
+                'field' => 'execution.mode',
+                'message' => '不同编码参数无法合并到同一进程，已按参数拆分为多个单元',
+            ];
+        }
+        $unitNo = 0;
+        // T4-34：顺序重试模式下只有当前活动输入参与本次进程；否则多输入按角色同时使用。
+        // 顺序重试/主备/只用第一路时，其余输入都是备用源，不参与本次多输入 map。
+        $failoverMode = (string)($activeInput['failover'] ?? 'none');
+        $singleActiveInput = in_array($failoverMode, ['sequential', 'failover', 'off'], true);
+        $extraInputs = $singleActiveInput ? [] : array_values(array_filter(
+            $inputs,
+            static fn (array $candidate): bool => (string)($candidate['ordinal'] ?? '') !== (string)($activeInput['ordinal'] ?? '')
+        ));
+        // ABR 的 -var_stream_map 只基于主输入；额外输入不参与多档编码，明确提示而不是静默丢弃。
+        if ($extraInputs !== [] && array_filter($prepared, fn (array $item): bool => $this->isAbrEnabled($item['output'])) !== []) {
+            $warnings[] = [
+                'code' => 'abr.extra_inputs_ignored',
+                'field' => 'outputs',
+                'message' => 'ABR 输出只使用主输入的音视频，额外输入不参与多档编码',
+            ];
+        }
+        foreach ($groups as $items) {
+            $unitNo++;
+            $role = $groupCount === 1 ? 'main' : 'unit-' . $unitNo;
+            $mergeKey = (string)$items[0]['mergeKey'];
+            $mergeUnits[$mergeKey] = ($mergeUnits[$mergeKey] ?? 0) + count($items);
+            $processes[] = $this->buildProcess(
+                $config,
+                $context,
+                $activeInput,
+                array_map(static fn (array $item): array => $item['output'], $items),
+                $items[0]['profile'],
+                $items[0]['watermark'],
+                $role,
+                $mergeKey,
+                $gpuMode,
+                $gpuVendor,
+                $extraInputs,
+            );
+        }
+
+        if ((bool)$config->get('preview.enabled', false)) {
+            $previewProcess = $this->buildPreviewProcess($config, $context, $outputs, $warnings, $todos);
+            if ($previewProcess !== null) {
+                $processes[] = $previewProcess;
+            }
+        }
+
+        if ((bool)$config->get('quality.enabled', false)) {
+            $todos[] = ['code' => 'todo.quality', 'field' => 'quality.enabled', 'message' => '深度质量检查将在后续里程碑实现'];
+        }
+
+        // T4-24：测试信号需要 lavfi 解复用器、源滤镜与 drawtext（时间码）；字体文件缺失已在归一阶段报错。
+        if ($activeInput !== null && ($activeInput['kind'] ?? 'url') === 'test') {            $test = is_array($activeInput['test'] ?? null) ? $activeInput['test'] : [];
+            $preflight[] = new PreflightCheck('demuxer', 'lavfi', true, '测试信号组件不可用');
+            $preflight[] = new PreflightCheck('filter', (string)($test['pattern'] ?? ''), true, '测试信号滤镜不可用');
+            if (!empty($test['timecode'])) {
+                $preflight[] = new PreflightCheck('filter', 'drawtext', true, '时间码滤镜不可用');
+            }
+            if (($test['audio'] ?? 'none') !== 'none') {
+                $preflight[] = new PreflightCheck('filter', 'sine', true, '测试音频滤镜不可用');
+            }
+            $font = trim((string)($test['fontFile'] ?? ''));
+            if ($font !== '') {
+                $preflight[] = new PreflightCheck('file', $font, true, '字体文件不可读');
+            }
+        }
+
+        if ($errors !== []) {
+            throw new \RuntimeException(implode('；', array_values(array_unique($errors))));
+        }
+
+        // T4-33：网络输入协议要与 ffmpeg 能力清单对齐。
+        foreach ($inputs as $input) {
+            $protocol = (string)($input['protocol'] ?? '');
+            if ($protocol !== '' && !in_array($protocol, ['file', 'lavfi'], true)) {
+                $preflight[] = new PreflightCheck('protocol', $protocol, true, '输入协议不可用');
+            }
+        }
+
+        $preflight[] = new PreflightCheck('binary', $context->ffmpeg, true, '转码组件不可用');
+
+        return new TaskPlan(
+            kind: 'service',
+            processes: $processes,
+            preflight: $preflight,
+            meta: [
+                'channel' => $config->name,
+                'active_input' => $activeInput['url'] ?? '',
+                'source_pool' => array_map(static fn (array $i): array => [
+                    'url' => $i['url'],
+                    'kind' => $i['kind'] ?? 'url',
+                    'loop' => !empty($i['loop']),
+                    'protocol' => $i['protocol'] ?? '',
+                    'role' => $i['role'] ?? 'video',
+                    'failover' => $i['failover'] ?? 'none',
+                    'test' => is_array($i['test'] ?? null) ? $i['test'] : null,
+                    'priority' => $i['priority'],
+                    'ordinal' => $i['ordinal'],
+                ], $inputs),
+                'outputs' => count($outputs),
+                'processes' => count($processes),
+                'execution_mode' => $executionMode,
+                'merge_units' => array_map(static fn (string $key, int $count): array => ['key' => $key, 'outputs' => $count], array_keys($mergeUnits), $mergeUnits),
+                'warnings' => $warnings,
+                'todos' => $todos,
+                'hooks' => $hooks,
+            ],
+        );
+    }
+
+    public function cleanupPlan(ChannelConfig $config, RuntimeContext $context): ?array
+    {
+        return [
+            ['kind' => 'retain-dir', 'target' => (string)$config->get('outputs.0.path', '')],
+        ];
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    private function normalizeInputs(mixed $raw, string $channelMode, array &$errors): array
+    {
+        if (!is_array($raw)) {
+            $errors[] = 'inputs 必须是数组';
+            return [];
+        }
+
+        $inputs = [];
+        $ordinal = 0;
+        foreach ($raw as $index => $item) {
+            if (is_string($item)) {
+                $item = ['url' => $item];
+            }
+            if (!is_array($item)) {
+                $errors[] = "inputs.{$index} 必须是字符串或对象";
+                continue;
+            }
+            $this->rejectUnknownKeys($item, [
+                'kind', 'url', 'path', 'priority', 'role', 'format', 'loop',
+                'rtspTransport', 'bufferSize', 'timeout', 'failover', 'failoverMode', 'test', 'streams',
+            ], "inputs.{$index}", $errors);
+            $kind = strtolower(trim((string)($item['kind'] ?? 'url')));
+            if (!in_array($kind, ['url', 'test'], true)) {
+                $errors[] = "inputs.{$index}.kind 只能是 url 或 test";
+                continue;
+            }
+            if ($kind === 'test') {
+                $test = $this->normalizeTestInput($item, $index, $errors);
+                if ($test === null) {
+                    continue;
+                }
+                $inputs[] = [
+                    'kind' => 'test',
+                    'url' => 'lavfi:' . $test['pattern'],
+                    'priority' => (int)($item['priority'] ?? 0),
+                    'ordinal' => $ordinal++,
+                    'protocol' => 'lavfi',
+                    'role' => 'video',
+                    'rtspTransport' => 'tcp',
+                    'bufferSize' => 0,
+                    'timeout' => 0,
+                    'failover' => $channelMode,
+                    'test' => $test,
+                ];
+                continue;
+            }
+
+            $url = trim((string)($item['url'] ?? ($item['path'] ?? '')));
+            if ($url === '') {
+                $errors[] = "inputs.{$index}.url 不能为空";
+                continue;
+            }
+            $loop = filter_var($item['loop'] ?? false, FILTER_VALIDATE_BOOLEAN);
+            $detected = $this->detectProtocol($url);
+            $format = strtolower(trim((string)($item['format'] ?? '')));
+            $protocol = $format !== '' && $format !== 'auto' ? $format : $detected;
+            if (!in_array($protocol, self::INPUT_PROTOCOLS, true)) {
+                $errors[] = "inputs.{$index}.format 不支持的协议: {$protocol}（可用: " . implode('/', self::INPUT_PROTOCOLS) . '）';
+                continue;
+            }
+            if ($protocol === 'file') {
+                $path = str_starts_with($url, 'file://') ? substr($url, 7) : $url;
+                if (!is_file($path)) {
+                    $errors[] = "inputs.{$index}.url 本地文件不存在: {$path}";
+                } elseif (!is_readable($path)) {
+                    $errors[] = "inputs.{$index}.url 本地文件不可读: {$path}";
+                }
+            }
+            $role = strtolower(trim((string)($item['role'] ?? 'video')));
+            if (!in_array($role, ['video', 'audio', 'data'], true)) {
+                $errors[] = "inputs.{$index}.role 只能是 video/audio/data";
+                continue;
+            }
+            $rtspTransport = strtolower(trim((string)($item['rtspTransport'] ?? 'tcp')));
+            if (!in_array($rtspTransport, ['tcp', 'udp'], true)) {
+                $errors[] = "inputs.{$index}.rtspTransport 只能是 tcp 或 udp";
+                continue;
+            }
+            $bufferSize = (int)($item['bufferSize'] ?? 0);
+            if ($bufferSize < 0 || $bufferSize > 1024 * 1024 * 1024) {
+                $errors[] = "inputs.{$index}.bufferSize 超出范围";
+                continue;
+            }
+            $readTimeout = (int)($item['timeout'] ?? 0);
+            if ($readTimeout < 0 || $readTimeout > 600) {
+                $errors[] = "inputs.{$index}.timeout 需在 0-600 秒";
+                continue;
+            }
+            $failoverRaw = $item['failover'] ?? null;
+            if (is_array($failoverRaw)) {
+                $inputFailoverRaw = $failoverRaw['mode'] ?? 'none';
+            } else {
+                $inputFailoverRaw = $item['failoverMode'] ?? 'none';
+            }
+            $inputMode = $this->normalizeFailoverMode(
+                $inputFailoverRaw,
+                "inputs.{$index}.failover.mode",
+                $errors
+            );
+            if ($inputMode === null) {
+                continue;
+            }
+            // 输入级设置优先；未设置（none）时继承频道级 #failover.mode。
+            $failover = $inputMode !== 'none' ? $inputMode : $channelMode;
+            $streams = $this->normalizeStreams($item['streams'] ?? [], $index, $errors);
+            $inputs[] = [
+                'kind' => 'url',
+                'url' => $url,
+                'loop' => $loop && $protocol === 'file',
+                'priority' => (int)($item['priority'] ?? 0),
+                'ordinal' => $ordinal++,
+                'protocol' => $protocol,
+                'role' => $role,
+                'rtspTransport' => $rtspTransport,
+                'bufferSize' => $bufferSize,
+                'timeout' => $readTimeout,
+                'failover' => $failover,
+                'streams' => $streams,
+            ];
+        }
+        return $inputs;
+    }
+
+    /**
+     * 未支持的字段必须拒绝，不能静默忽略（C11）。
+     *
+     * @param array<string,mixed> $item
+     * @param list<string> $allowed
+     */
+    private function rejectUnknownKeys(array $item, array $allowed, string $prefix, array &$errors): void
+    {
+        foreach (array_keys($item) as $key) {
+            $key = (string)$key;
+            if (in_array($key, $allowed, true)) {
+                continue;
+            }
+            if ($key === 'options') {
+                $errors[] = "{$prefix}.options 不是支持的字段：请改用 {$prefix}.rtspTransport / format / bufferSize / timeout / loop / role / priority";
+                continue;
+            }
+            $errors[] = "{$prefix}.{$key} 不是支持的字段；可用字段: " . implode('/', $allowed);
+        }
+    }
+
+    /**
+     * failover.mode：频道级默认（#failover.mode），输入级可覆盖；off/failover/sequential 都接受。
+     */
+    private function normalizeFailoverMode(mixed $value, string $prefix, array &$errors): ?string
+    {
+        // 配置解析会把 off/on 转成 bool(false/true)，这里做等价映射。
+        if (is_bool($value)) {
+            return $value ? 'failover' : 'off';
+        }
+        $mode = strtolower(trim((string)$value));
+        if ($mode === '' || $mode === 'none') {
+            return 'none';
+        }
+        if (in_array($mode, ['off', 'failover', 'sequential'], true)) {
+            return $mode;
+        }
+        $errors[] = "{$prefix} 只能是 none/off/failover/sequential";
+        return null;
+    }
+
+    /**
+     * TS/流 PID 选择（T4-38）：存 pid 与解析时的流索引 index；index 缺失直接报错，不猜。
+     *
+     * @return list<array{index:int,pid:?int,type:string,codec:string,language:string}>
+     */
+    private function normalizeStreams(mixed $raw, int|string $index, array &$errors): array
+    {
+        if ($raw === null || $raw === []) {
+            return [];
+        }
+        if (!is_array($raw)) {
+            $errors[] = "inputs.{$index}.streams 必须是数组";
+            return [];
+        }
+        $streams = [];
+        foreach ($raw as $n => $item) {
+            if (!is_array($item)) {
+                $errors[] = "inputs.{$index}.streams.{$n} 必须是对象";
+                continue;
+            }
+            $streamIndex = $item['index'] ?? null;
+            if ($streamIndex === null || !ctype_digit((string)$streamIndex)) {
+                $errors[] = "inputs.{$index}.streams.{$n}.index 缺失（先用“解析流”取得流索引）";
+                continue;
+            }
+            $type = strtolower(trim((string)($item['type'] ?? 'video')));
+            if (!in_array($type, ['video', 'audio', 'data'], true)) {
+                $errors[] = "inputs.{$index}.streams.{$n}.type 只能是 video/audio/data";
+                continue;
+            }
+            $pid = $item['pid'] ?? null;
+            $streams[] = [
+                'index' => (int)$streamIndex,
+                'pid' => $pid !== null && ctype_digit((string)$pid) ? (int)$pid : null,
+                'type' => $type,
+                'codec' => (string)($item['codec'] ?? ''),
+                'language' => (string)($item['language'] ?? ''),
+            ];
+        }
+        if (count($streams) > 64) {
+            $errors[] = "inputs.{$index}.streams 最多 64 条";
+            return [];
+        }
+        return $streams;
+    }
+
+    /**
+     * 测试信号字段归一与校验；失败返回 null（错误已写入 $errors）。
+     *
+     * @param array<string,mixed> $item
+     * @return array<string,mixed>|null
+     */
+    private function normalizeTestInput(array $item, int|string $index, array &$errors): ?array
+    {
+        $test = is_array($item['test'] ?? null) ? $item['test'] : [];
+        $pattern = strtolower(trim((string)($test['pattern'] ?? 'smptebars')));
+        if (!in_array($pattern, self::TEST_PATTERNS, true)) {
+            $errors[] = "inputs.{$index}.test.pattern 只能是 " . implode('/', self::TEST_PATTERNS) . ' 之一';
+            return null;
+        }
+        $size = trim((string)($test['size'] ?? '1280x720'));
+        if (preg_match('/^\d{2,5}x\d{2,5}$/', $size) !== 1) {
+            $errors[] = "inputs.{$index}.test.size 需形如 1280x720";
+            return null;
+        }
+        $rate = trim((string)($test['rate'] ?? '25'));
+        if (preg_match('/^\d{1,3}$/', $rate) !== 1 || (int)$rate < 1 || (int)$rate > 120) {
+            $errors[] = "inputs.{$index}.test.rate 需在 1-120 之间";
+            return null;
+        }
+        $duration = trim((string)($test['duration'] ?? ''));
+        if ($duration !== '' && (preg_match('/^\d+(\.\d+)?$/', $duration) !== 1 || (float)$duration <= 0)) {
+            $errors[] = "inputs.{$index}.test.duration 需为秒数";
+            return null;
+        }
+        $audio = strtolower(trim((string)($test['audio'] ?? 'sine')));
+        if (!in_array($audio, ['none', 'sine'], true)) {
+            $errors[] = "inputs.{$index}.test.audio 只能是 none 或 sine";
+            return null;
+        }
+        $frequency = (int)($test['frequency'] ?? 1000);
+        if ($frequency < 20 || $frequency > 20000) {
+            $errors[] = "inputs.{$index}.test.frequency 需在 20-20000 之间";
+            return null;
+        }
+        $font = trim((string)($test['fontFile'] ?? ''));
+        if ($font !== '' && (!is_file($font) || !is_readable($font))) {
+            $errors[] = "inputs.{$index}.test.fontFile 字体文件不存在或不可读: {$font}";
+            return null;
+        }
+        return [
+            'pattern' => $pattern,
+            'size' => $size,
+            'rate' => (int)$rate,
+            'duration' => $duration,
+            'audio' => $audio,
+            'frequency' => $frequency,
+            'timecode' => filter_var($test['timecode'] ?? true, FILTER_VALIDATE_BOOLEAN),
+            'fontFile' => $font,
+        ];
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    private function normalizeOutputs(mixed $raw, array &$errors): array
+    {
+        if (!is_array($raw)) {
+            $errors[] = 'outputs 必须是数组';
+            return [];
+        }
+
+        $allowed = ['hls', 'dash', 'flv', 'rtmp', 'srt', 'udp', 'file', 'image2'];
+        $outputs = [];
+        foreach ($raw as $index => $item) {
+            if (!is_array($item)) {
+                $errors[] = "outputs.{$index} 必须是对象";
+                continue;
+            }
+            // C14：水印只能在编码参数里配置；tvlist 水印字段不生效，必须明确拒绝并给迁移提示。
+            $watermarkFields = [];
+            if (array_key_exists('watermark', $item)) {
+                $watermarkFields[] = "outputs.{$index}.watermark";
+            }
+            if (is_array($item['overlay'] ?? null) && array_key_exists('watermark', (array)$item['overlay'])) {
+                $watermarkFields[] = "outputs.{$index}.overlay.watermark";
+            }
+            if ($watermarkFields !== []) {
+                $errors[] = implode('/', $watermarkFields)
+                    . ': 水印只能在编码参数中配置，请迁移到编码参数 watermark.items（tvlist 水印字段不生效）';
+                continue;
+            }
+            $this->rejectUnknownKeys($item, [
+                'name', 'type', 'profile', 'path', 'url', 'target', 'segment', 'list', 'map', 'abr',
+            ], "outputs.{$index}", $errors);
+            $type = strtolower((string)($item['type'] ?? ''));
+            if (!in_array($type, $allowed, true)) {
+                $errors[] = "outputs.{$index}.type 必须是 " . implode('/', $allowed) . ' 之一';
+                continue;
+            }
+            $name = trim((string)($item['name'] ?? ''));
+            if ($name === '') {
+                $name = 'out' . ($index + 1);
+            }
+            $abr = $this->normalizeAbr($item['abr'] ?? null, $index, $errors);
+            $profile = trim((string)($item['profile'] ?? ''));
+            // ABR 的各档编码参数在 abr.renditions.M.profile 里；输出级 profile 可省略，默认取第一档。
+            if ($profile === '' && $abr['enabled'] && isset($abr['renditions'][0]['profile'])) {
+                $profile = (string)$abr['renditions'][0]['profile'];
+            }
+            if ($profile === '' && !$abr['enabled']) {
+                $errors[] = "outputs.{$index}.profile 不能为空";
+                continue;
+            }
+            $target = trim((string)($item['url'] ?? $item['path'] ?? ''));
+            $isFileType = in_array($type, ['hls', 'dash', 'image2'], true);
+            if ($target === '' && !$isFileType) {
+                $errors[] = "outputs.{$index} 必须提供 url 或 path";
+                continue;
+            }
+            $segment = max(1, (int)($item['segment'] ?? 2));
+            $list = max(1, (int)($item['list'] ?? 6));
+            $outputs[] = [
+                'name' => $name,
+                'type' => $type,
+                'profile' => $profile,
+                'path' => trim((string)($item['path'] ?? '')),
+                'url' => trim((string)($item['url'] ?? '')),
+                'target' => $target,
+                'segment' => $segment,
+                'list' => $list,
+                'map' => trim((string)($item['map'] ?? '')),
+                'options' => is_array($item['options'] ?? null) ? $item['options'] : [],
+                'abr' => $abr,
+            ];
+        }
+        return $outputs;
+    }
+
+    /**
+     * ABR 主从配置（T4-35 第二步）：只做字段级归一/校验，档位 profile 的解析放到 plan 阶段。
+     *
+     * @return array{enabled:bool,renditions:list<array{profile:string,name:string,bandwidth:?int}>}
+     */
+    private function normalizeAbr(mixed $raw, int|string $index, array &$errors): array
+    {
+        $result = ['enabled' => false, 'renditions' => []];
+        if ($raw === null || $raw === []) {
+            return $result;
+        }
+        $prefix = "outputs.{$index}.abr";
+        if (!is_array($raw)) {
+            $errors[] = "{$prefix} 必须是对象";
+            return $result;
+        }
+        // 未知子键必须拒绝（和 options.* 口径一致），不能静默忽略。
+        $this->rejectUnknownKeys($raw, ['enabled', 'renditions'], $prefix, $errors);
+        $enabled = filter_var($raw['enabled'] ?? false, FILTER_VALIDATE_BOOLEAN);
+        $result['enabled'] = $enabled;
+
+        $rawRenditions = $raw['renditions'] ?? [];
+        if (!is_array($rawRenditions)) {
+            $errors[] = "{$prefix}.renditions 必须是对象（键为 0、1 …）";
+            return $result;
+        }
+        if ($rawRenditions !== [] && !$enabled) {
+            $errors[] = "{$prefix}.enabled 必须为 true 才能配置 renditions";
+            return $result;
+        }
+        $usedNames = [];
+        foreach ($rawRenditions as $m => $rawRendition) {
+            $rPrefix = "{$prefix}.renditions.{$m}";
+            if (!is_array($rawRendition)) {
+                $errors[] = "{$rPrefix} 必须是对象";
+                continue;
+            }
+            $this->rejectUnknownKeys($rawRendition, ['profile', 'name', 'bandwidth'], $rPrefix, $errors);
+            $profile = trim((string)($rawRendition['profile'] ?? ''));
+            if ($profile === '') {
+                $errors[] = "{$rPrefix}.profile 不能为空";
+                continue;
+            }
+            // name 会替换 %v 写进文件名，只允许安全字符且不能与其他档位重名。
+            $name = trim((string)($rawRendition['name'] ?? ''));
+            if ($name !== '' && preg_match('/^[A-Za-z0-9._-]+$/', $name) !== 1) {
+                $errors[] = "{$rPrefix}.name 只能包含字母、数字、点、下划线、短横线（会用作 %v 文件名）";
+                $name = '';
+            } elseif ($name !== '' && isset($usedNames[$name])) {
+                $errors[] = "{$rPrefix}.name 与其他档位重复（会写同一组 %v 文件）";
+                $name = '';
+            }
+            if ($name !== '') {
+                $usedNames[$name] = true;
+            }
+            $bandwidth = null;
+            $rawBandwidth = $rawRendition['bandwidth'] ?? null;
+            if ($rawBandwidth !== null && $rawBandwidth !== '') {
+                $value = is_int($rawBandwidth) ? (string)$rawBandwidth : trim((string)$rawBandwidth);
+                if (ctype_digit($value) !== true || (int)$value < 1) {
+                    $errors[] = "{$rPrefix}.bandwidth 需为正整数（kbps）";
+                } else {
+                    $bandwidth = (int)$value;
+                }
+            }
+            $result['renditions'][] = [
+                'profile' => $profile,
+                'name' => $name,
+                'bandwidth' => $bandwidth,
+            ];
+        }
+        return $result;
+    }
+
+    /**
+     * @param array<string,mixed> $output
+     */
+    private function isAbrEnabled(array $output): bool
+    {
+        return (bool)($output['abr']['enabled'] ?? false);
+    }
+
+    /**
+     * ABR 档位校验（T4-35 第二步）：类型、数量、profile 存在性、分辨率差异；通过后把解析结果写回 output。
+     *
+     * @param array<string,mixed> $output 引用传入，成功时写入 abr.renditions[*].resolved
+     * @return bool 是否通过；false 时调用方跳过该输出，已收集的错误随后统一抛出
+     */
+    private function prepareAbrOutput(array &$output, int|string $index, ProfileRegistry $profiles, RuntimeContext $context, array &$errors, array &$warnings): bool
+    {
+        $prefix = "outputs.{$index}.abr";
+        $ok = true;
+        if ((string)($output['type'] ?? '') !== 'hls') {
+            $errors[] = "{$prefix}.enabled 只支持 HLS 输出（outputs.{$index}.type 必须为 hls）";
+            $ok = false;
+        }
+        if (trim((string)($output['map'] ?? '')) !== '') {
+            $errors[] = "outputs.{$index}.map 不能与 abr 同用（视频分支由 split 生成）";
+            $ok = false;
+        }
+        $renditions = is_array($output['abr']['renditions'] ?? null) ? $output['abr']['renditions'] : [];
+        if (count($renditions) === 0) {
+            $errors[] = "{$prefix}.renditions 不能为空（ABR 至少需要两个码率）";
+            return false;
+        }
+        if (count($renditions) < 2) {
+            $errors[] = "{$prefix}.renditions 至少需要 2 个码率（当前 " . count($renditions) . ' 个）';
+            $ok = false;
+        }
+
+        $resolutions = [];
+        foreach ($renditions as $m => $rendition) {
+            $rPrefix = "{$prefix}.renditions.{$m}";
+            try {
+                $profile = $profiles->resolve((string)($rendition['profile'] ?? ''));
+            } catch (\RuntimeException $e) {
+                $errors[] = "{$rPrefix}.profile: " . $e->getMessage();
+                $ok = false;
+                continue;
+            }
+            $output['abr']['renditions'][$m]['resolved'] = $profile;
+            $video = is_array($profile['video'] ?? null) ? $profile['video'] : [];
+            if ((string)($video['codec'] ?? 'copy') === 'copy') {
+                $errors[] = "{$rPrefix}.profile: ABR 档位不能用 video.codec=copy（需要按档位重新编码）";
+                $ok = false;
+            }
+            // 复用单码率的编码参数校验（preset/level/码控/能力），错误定位到具体档位。
+            $this->validateProfile($profile, $output, (int)$index, $context, $errors, $warnings, $rPrefix . '.profile');
+            $resolution = trim((string)($video['resolution'] ?? ''));
+            if ($resolution === '') {
+                $errors[] = "{$rPrefix}.profile: 编码参数缺少 video.resolution（ABR 档位必须指定分辨率）";
+                $ok = false;
+                continue;
+            }
+            $resolutions[$m] = strtolower(str_replace([' ', 'X'], ['', 'x'], $resolution));
+        }
+        if (count($resolutions) === count($renditions) && count(array_unique($resolutions)) < 2) {
+            $errors[] = "{$prefix}.renditions 各档分辨率不能相同（需要至少两种不同分辨率才能码率自适应）";
+            $ok = false;
+        }
+        return $ok;
+    }
+
+    private function validateProfile(array $profile, array $output, int $index, RuntimeContext $context, array &$errors, array &$warnings, ?string $fieldPrefix = null): void
+    {
+        // ABR 档位校验时把错误定位到 outputs.N.abr.renditions.M.profile，而不是 outputs.N。
+        $field = $fieldPrefix ?? "outputs.{$index}";
+        $video = is_array($profile['video'] ?? null) ? $profile['video'] : [];
+        $videoCodec = (string)($video['codec'] ?? 'copy');
+        $audioCodec = (string)($profile['audio']['codec'] ?? 'copy');
+        $filters = is_array($profile['filters'] ?? null) ? $profile['filters'] : [];
+
+        if ($videoCodec === 'copy' && $filters !== []) {
+            $errors[] = "{$field}: video.codec=copy 时不能叠加滤镜";
+        }
+
+        // T4-40：preset/profile/level/GOP/码控在保存前校验，避免拼出 ffmpeg 不认的参数。
+        $preset = trim((string)($video['preset'] ?? ''));
+        if ($preset !== '') {
+            $allowed = EncoderCatalog::presetsFor($videoCodec);
+            if ($allowed === []) {
+                $errors[] = "{$field}: 编码器 {$videoCodec} 不支持 preset";
+            } elseif (EncoderCatalog::presetValid($videoCodec, $preset) === false) {
+                $errors[] = "{$field}: {$videoCodec} 的 preset 只能是 " . implode('/', $allowed);
+            }
+        }
+        $videoProfile = trim((string)($video['profile'] ?? ''));
+        if ($videoProfile !== '' && !EncoderCatalog::profileValid($videoProfile)) {
+            $errors[] = "{$field}: profile 无效（{$videoProfile}）";
+        }
+        $level = trim((string)($video['level'] ?? ''));
+        if ($level !== '' && !EncoderCatalog::levelValid($level)) {
+            $errors[] = "{$field}: level 需要形如 4.1";
+        }
+        if ((int)($video['gop'] ?? 0) < 0) {
+            $errors[] = "{$field}: gop 不能为负数";
+        }
+        $rateControl = strtolower(trim((string)($video['rateControl'] ?? '')));
+        if ($rateControl !== '' && !in_array($rateControl, ['bitrate', 'cbr', 'vbr', 'crf', 'cq'], true)) {
+            $errors[] = "{$field}: rateControl 只能是 bitrate/cbr/vbr/crf/cq";
+        }
+        foreach (['crf' => 51, 'cq' => 51] as $key => $max) {
+            $value = trim((string)($video[$key] ?? ''));
+            if ($value !== '' && (!ctype_digit($value) || (int)$value > $max)) {
+                $errors[] = "{$field}: {$key} 必须是 0-{$max} 的整数";
+            }
+        }
+        $x264Params = (string)($video['x264Params'] ?? '');
+        if ($x264Params !== '' && preg_match('/[\r\n\0]/', $x264Params) === 1) {
+            $errors[] = "{$field}: x264/x265 参数不能包含换行";
+        }
+
+        $capabilities = $context->capabilities;
+        if ($capabilities === null || !$capabilities->available) {
+            $warnings[] = ['code' => 'capability.unavailable', 'field' => 'system', 'message' => '转码能力检测不可用，已跳过能力校验'];
+            return;
+        }
+
+        if ($videoCodec !== 'copy' && !$capabilities->hasEncoder($videoCodec)) {
+            $errors[] = "{$field}: 编码器不可用: {$videoCodec}";
+        }
+        if ($audioCodec !== 'copy' && !$capabilities->hasEncoder($audioCodec)) {
+            $errors[] = "{$field}: 音频编码器不可用: {$audioCodec}";
+        }
+
+        $muxer = match ($output['type']) {
+            'hls' => 'hls',
+            'dash' => 'dash',
+            'flv', 'rtmp' => 'flv',
+            'udp' => 'mpegts',
+            'file' => 'matroska',
+            'srt' => 'mpegts',
+            default => '',
+        };
+        if ($muxer !== '' && !$capabilities->hasMuxer($muxer)) {
+            $errors[] = "{$field}: 复用器不可用: {$muxer}";
+        }
+
+        foreach ($filters as $filter) {
+            $name = is_string($filter) ? preg_split('/[=,]/', $filter, 2)[0] : '';
+            if ($name !== '' && !$capabilities->hasFilter($name)) {
+                $errors[] = "{$field}: 滤镜不可用: {$name}";
+            }
+        }
+    }
+
+    /**
+     * @param list<array<string,mixed>> $outputs
+     */
+    private function buildProcess(
+        ChannelConfig $config,
+        RuntimeContext $context,
+        array $input,
+        array $outputs,
+        array $profile,
+        ?array $watermark,
+        string $role,
+        string $mergeKey,
+        string $gpuMode,
+        string $gpuVendor,
+        array $extraInputs = [],
+    ): ProcessSpec {
+        $argv = $this->buildArgv($context, $input, $outputs, $profile, $watermark, $gpuMode, $gpuVendor, $extraInputs);
+        $prepare = [];
+        $outputSpecs = [];
+        $primary = null;
+        $names = [];
+
+        foreach ($outputs as $output) {
+            $target = (string)$output['target'];
+            $isFileOutput = in_array($output['type'], ['hls', 'dash', 'file', 'image2'], true);
+            if ($isFileOutput) {
+                $dir = $output['path'] !== '' ? rtrim($output['path'], '/') : dirname($target);
+                $prepare[] = ['kind' => 'mkdir', 'target' => $dir];
+                if ($output['type'] === 'hls') {
+                    // 单码率真实播放列表是 playlist.m3u8；同目录建 master.m3u8 兼容别名，保证旧链接可播。
+                    // ABR（abr.enabled=true）由 ffmpeg 直接生成真实 master.m3u8，这里不加别名。
+                    if (!$this->isAbrEnabled($output)) {
+                        $prepare[] = ['kind' => 'alias', 'target' => 'playlist.m3u8', 'link' => $dir . '/master.m3u8'];
+                    }
+                }
+                if ($primary === null) {
+                    $primary = $output;
+                }
+            }
+            $outputSpecs[] = ['kind' => (string)$output['type'], 'target' => $target];
+            $names[] = (string)$output['name'];
+        }
+
+        $health = [new HealthProbe('process', 1000, 1000, 3)];
+        if ($primary !== null) {
+            // ABR 的唯一入口是 ffmpeg 生成的真实 master.m3u8；单码率仍看 playlist.m3u8。
+            $primaryPath = $primary['type'] === 'hls'
+                ? rtrim((string)$primary['path'], '/') . ($this->isAbrEnabled($primary) ? '/master.m3u8' : '/playlist.m3u8')
+                : ($primary['type'] === 'dash' ? rtrim((string)$primary['path'], '/') . '/manifest.mpd' : (string)$primary['target']);
+            $health[] = new HealthProbe('file-fresh', 2000, 1500, 3, [
+                'path' => $primaryPath,
+                'maxAgeMs' => 10000,
+            ]);
+        }
+
+        $primaryTarget = $primary !== null
+            ? ($primary['path'] !== '' ? rtrim((string)$primary['path'], '/') : (string)$primary['target'])
+            : '';
+
+        return new ProcessSpec(
+            role: $role,
+            binary: $context->ffmpeg,
+            argv: $argv,
+            cwd: null,
+            env: [],
+            prepare: array_values(array_unique($prepare, SORT_REGULAR)),
+            health: $health,
+            restart: new RestartPolicy('on-failure', 1000, 60000, 5, 600000, 900000),
+            stop: new StopPolicy(15, 5000, 9, 2000),
+            resources: new ResourceLimits(null, null, null, null, 50),
+            log: new LogPolicy(),
+            outputs: $outputSpecs,
+            singletonKey: $config->name . ':' . $role,
+            dependsOn: [],
+            labels: [
+                'channel' => $config->name,
+                'role' => $role,
+                'protocol' => (string)($input['protocol'] ?? $this->detectProtocol($input['url'])),
+                'roles' => implode(',', array_map(static fn (array $i): string => (string)($i['role'] ?? 'video'), array_merge([$input], $extraInputs))),
+                'failoverMode' => (string)($input['failover'] ?? 'none'),
+                'output' => implode(',', $names),
+                'profile' => (string)$profile['reference'],
+                'sourceId' => '0',
+                'mergeUnit' => $mergeKey,
+                'gpuMode' => $gpuMode,
+                'gpuVendor' => $gpuVendor,
+                'restartInterval' => (string)$config->get('lifecycle.restartInterval', 'off'),
+                'restartJitter' => (string)$config->get('lifecycle.restartJitter', '5m'),
+                'outputKind' => $primary !== null ? (string)$primary['type'] : '',
+                'outputTarget' => $primaryTarget,
+                'segmentDuration' => (string)($outputs[0]['segment'] ?? 2),
+                'stallTimeout' => (string)$config->get('health.stallTimeout', 10),
+                'storageType' => (string)$config->get('storage.type', 'disk'),
+                'storageMaxBytes' => (string)$config->get('storage.maxBytes', 0),
+            ],
+        );
+    }
+
+    /**
+     * @param list<array<string,mixed>> $outputs
+     * @param list<array<string,mixed>> $extraInputs 多输入（角色 video/audio/data）
+     * @return list<string>
+     */
+    private function buildArgv(RuntimeContext $context, array $input, array $outputs, array $profile, ?array $watermark, string $gpuMode, string $gpuVendor, array $extraInputs = []): array
+    {
+        $argv = [$context->ffmpeg, '-hide_banner', '-loglevel', 'warning'];
+        $audioIndex = $this->appendInputArgs($argv, $input);
+        $extraIndexes = [];
+        // T4-41：水印图片作为额外输入追加在业务输入之后，索引按真实输入个数顺延。
+        $nextInputIndex = $this->inputCount($input);
+        foreach ($extraInputs as $extra) {
+            $index = $nextInputIndex;
+            $this->appendInputArgs($argv, $extra);
+            $extraIndexes[] = ['index' => $index, 'role' => (string)($extra['role'] ?? 'video')];
+            $nextInputIndex += $this->inputCount($extra);
+        }
+
+        if ($watermark !== null) {
+            $imageNo = 0;
+            foreach ($watermark['items'] as $itemKey => $item) {
+                if (($item['type'] ?? '') !== 'image') {
+                    continue;
+                }
+                $indexes = [];
+                foreach ($item['files'] as $file) {
+                    $argv[] = '-loop';
+                    $argv[] = '1';
+                    $argv[] = '-i';
+                    $argv[] = $file;
+                    $indexes[] = $nextInputIndex + $imageNo;
+                    $imageNo++;
+                }
+                $watermark['items'][$itemKey]['inputIndexes'] = $indexes;
+            }
+        }
+
+        $map = trim((string)($outputs[0]['map'] ?? ''));
+        $streams = is_array($input['streams'] ?? null) ? $input['streams'] : [];
+        $videoOnly = count(array_filter($outputs, static fn (array $o): bool => $o['type'] === 'image2')) === count($outputs);
+        $videoSelector = '0:v';
+        $audioSelector = null;
+        foreach ($streams as $stream) {
+            if ($videoSelector === '0:v' && ($stream['type'] ?? '') === 'video') {
+                $videoSelector = '0:' . (int)$stream['index'];
+            }
+            if ($audioSelector === null && ($stream['type'] ?? '') === 'audio') {
+                $audioSelector = '0:' . (int)$stream['index'];
+            }
+        }
+        // ABR（T4-35 第二步）：一个 ffmpeg 进程、一组 -var_stream_map 出多档，不走 tee/普通 map 流程。
+        if (count($outputs) === 1 && $this->isAbrEnabled($outputs[0])) {
+            return $this->appendAbrOutputArgs(
+                $argv,
+                $input,
+                $outputs[0],
+                $profile,
+                $watermark,
+                $audioIndex,
+                $videoSelector,
+                $audioSelector,
+            );
+        }
+        if ($watermark !== null) {
+            // 图的最终输出标签由生成器返回，-map 用同一个值，避免两边写死字符串导致引用错位。
+            [$graph, $graphLabel] = $this->buildWatermarkGraph($profile, $watermark, $videoSelector);
+            $argv[] = '-filter_complex';
+            $argv[] = $graph;
+            $argv[] = '-map';
+            $argv[] = '[' . $graphLabel . ']';
+            if (!$videoOnly) {
+                $argv[] = '-map';
+                $argv[] = $audioSelector ?? ($audioIndex . ':a:0?');
+            }
+        } elseif ($streams !== []) {
+            // T4-38：显式 PID/流选择，按解析得到的流索引映射。
+            foreach ($streams as $stream) {
+                if ($videoOnly && ($stream['type'] ?? '') !== 'video') {
+                    continue;
+                }
+                $argv[] = '-map';
+                $argv[] = '0:' . (int)$stream['index'];
+            }
+        } elseif ($map !== '') {
+            foreach (preg_split('/[\s,]+/', $map) ?: [] as $spec) {
+                if ($spec !== '') {
+                    $argv[] = '-map';
+                    $argv[] = $spec;
+                }
+            }
+        } else {
+            $argv[] = '-map';
+            $argv[] = '0:v:0?';
+            $videoOnly = count(array_filter($outputs, static fn (array $o): bool => $o['type'] === 'image2')) === count($outputs);
+            if (!$videoOnly) {
+                $argv[] = '-map';
+                $argv[] = $audioIndex . ':a:0?';
+            }
+            foreach ($extraIndexes as $extra) {
+                $stream = match ($extra['role']) {
+                    'audio' => 'a',
+                    'data' => 'd',
+                    default => 'v',
+                };
+                $argv[] = '-map';
+                $argv[] = $extra['index'] . ':' . $stream . ':0?';
+            }
+        }
+
+        $video = is_array($profile['video'] ?? null) ? $profile['video'] : [];
+        $audio = is_array($profile['audio'] ?? null) ? $profile['audio'] : [];
+        $filters = is_array($profile['filters'] ?? null) ? $profile['filters'] : [];
+        $allImage2 = count(array_filter($outputs, static fn (array $o): bool => $o['type'] === 'image2')) === count($outputs);
+
+        $argv = array_merge($argv, $allImage2 ? $this->imageArgs($video) : $this->videoArgs($video));
+        if (!$allImage2) {
+            $argv = array_merge($argv, $this->gopArgs($video, $outputs));
+        }
+        if (!$allImage2) {
+            $argv = array_merge($argv, $this->audioArgs($audio));
+        }
+        if ($watermark === null && $filters !== []) {
+            $argv[] = '-vf';
+            $argv[] = implode(',', array_map('strval', $filters));
+        }
+
+        if (count($outputs) === 1) {
+            return $this->appendOutputArgs($argv, $outputs[0]);
+        }
+
+        $slaves = [];
+        foreach ($outputs as $output) {
+            $slaves[] = $this->teeSlave($output);
+        }
+        $argv[] = '-f';
+        $argv[] = 'tee';
+        $argv[] = implode('|', $slaves);
+        return $argv;
+    }
+
+    /**
+     * ABR 输出（T4-35 第二步）：filter split 出多路视频 + -var_stream_map，一个 ffmpeg 进程直接产出
+     * 多档 playlist 与真实 master.m3u8；分段与 variant 列表都用 %v 模板。
+     *
+     * @param list<string> $argv
+     * @param array<string,mixed> $input
+     * @param array<string,mixed> $output
+     * @param array<string,mixed> $profile 输出级编码参数（公共滤镜/水印）
+     * @param array<string,mixed>|null $watermark
+     * @return list<string>
+     */
+    private function appendAbrOutputArgs(
+        array $argv,
+        array $input,
+        array $output,
+        array $profile,
+        ?array $watermark,
+        int $audioIndex,
+        string $videoSelector,
+        ?string $audioSelector,
+    ): array {
+        $renditions = is_array($output['abr']['renditions'] ?? null) ? $output['abr']['renditions'] : [];
+        $count = count($renditions);
+        if ($count < 2) {
+            // 校验阶段已经拒绝；这里兜底，避免拼出没有 -var_stream_map 的残缺 ABR 输出。
+            return $argv;
+        }
+
+        $filters = is_array($profile['filters'] ?? null) ? $profile['filters'] : [];
+        $graph = [];
+        $base = $videoSelector;
+        if ($watermark !== null) {
+            [$wmGraph, $wmLabel] = $this->buildWatermarkGraph($profile, $watermark, $videoSelector);
+            $graph[] = $wmGraph;
+            $base = $wmLabel;
+        } elseif ($filters !== []) {
+            $graph[] = '[' . $videoSelector . ']' . implode(',', array_map('strval', $filters)) . '[vbase]';
+            $base = 'vbase';
+        }
+
+        // split=N：只解码一路视频再分发，避免多个 -map 引用同一个输入流。
+        $splitLabels = [];
+        for ($i = 0; $i < $count; $i++) {
+            $splitLabels[] = 'v' . $i . 'in';
+        }
+        $graph[] = '[' . $base . ']split=' . $count . '[' . implode('][', $splitLabels) . ']';
+
+        // 每个档位的独立滤镜（如果有）也放在 filter_complex 里，输出标签供 -map 使用。
+        $branchLabels = [];
+        foreach (array_values($renditions) as $i => $rendition) {
+            $resolved = is_array($rendition['resolved'] ?? null) ? $rendition['resolved'] : [];
+            $renditionFilters = is_array($resolved['filters'] ?? null) ? $resolved['filters'] : [];
+            if ($renditionFilters === []) {
+                $branchLabels[] = $splitLabels[$i];
+                continue;
+            }
+            $out = 'v' . $i . 'out';
+            $graph[] = '[' . $splitLabels[$i] . ']' . implode(',', array_map('strval', $renditionFilters)) . '[' . $out . ']';
+            $branchLabels[] = $out;
+        }
+
+        $hasAudio = $this->inputHasAudio($input, $audioSelector);
+        // 音频不做 asplit：audio.codec=copy 时同一输入流可被多个输出复用，每档仍各自编码。
+        $audioSource = $audioSelector ?? ($audioIndex . ':a:0');
+        $argv[] = '-filter_complex';
+        $argv[] = implode(';', $graph);
+        foreach ($branchLabels as $i => $label) {
+            $argv[] = '-map';
+            $argv[] = '[' . $label . ']';
+            if ($hasAudio) {
+                $argv[] = '-map';
+                $argv[] = $audioSource;
+            }
+        }
+
+        $variants = [];
+        foreach (array_values($renditions) as $i => $rendition) {
+            $resolved = is_array($rendition['resolved'] ?? null) ? $rendition['resolved'] : [];
+            $video = is_array($resolved['video'] ?? null) ? $resolved['video'] : ['codec' => 'copy'];
+            $audio = is_array($resolved['audio'] ?? null) ? $resolved['audio'] : ['codec' => 'copy'];
+            // bandwidth 是可选的码率覆盖（kbps）；显式 rateControl=crf/cq 时仍以编码参数为准。
+            if (($rendition['bandwidth'] ?? null) !== null) {
+                $video['bitrate'] = (string)(int)$rendition['bandwidth'] . 'k';
+            }
+            $argv = array_merge($argv, $this->withStreamSpecifier($this->videoArgs($video), 'v', $i));
+            $argv = array_merge($argv, $this->withStreamSpecifier($this->gopArgs($video, [$output]), 'v', $i));
+            if ($hasAudio) {
+                $argv = array_merge($argv, $this->withStreamSpecifier($this->audioArgs($audio), 'a', $i));
+            }
+
+            $variant = 'v:' . $i;
+            if ($hasAudio) {
+                $variant .= ',a:' . $i;
+            }
+            $name = trim((string)($rendition['name'] ?? ''));
+            if ($name !== '') {
+                // var_stream_map 的 name 会替换 %v，让文件名带上可读档位名。
+                $variant .= ',name:' . $name;
+            }
+            $variants[] = $variant;
+        }
+
+        $dir = rtrim((string)$output['path'], '/\\');
+        $argv[] = '-f';
+        $argv[] = 'hls';
+        $argv[] = '-hls_time';
+        $argv[] = (string)$output['segment'];
+        $argv[] = '-hls_list_size';
+        $argv[] = (string)$output['list'];
+        $argv[] = '-hls_flags';
+        $argv[] = 'append_list+omit_endlist';
+        $argv[] = '-hls_start_number_source';
+        $argv[] = 'epoch';
+        $argv[] = '-hls_segment_filename';
+        $argv[] = $dir . '/rendition_%v/seg_%06d.ts';
+        $argv[] = '-master_pl_name';
+        $argv[] = 'master.m3u8';
+        $argv[] = '-var_stream_map';
+        $argv[] = implode(' ', $variants);
+        $argv[] = $dir . '/rendition_%v.m3u8';
+        return $argv;
+    }
+
+    /**
+     * 给编码选项加流索引：-b:v → -b:v:0，-preset → -preset:v:0，-af → -filter:a:0。
+     *
+     * @param list<string> $args
+     * @return list<string>
+     */
+    private function withStreamSpecifier(array $args, string $type, int $stream): array
+    {
+        $result = [];
+        foreach ($args as $arg) {
+            $arg = (string)$arg;
+            if ($arg === '' || $arg[0] !== '-' || $arg === '-') {
+                $result[] = $arg;
+                continue;
+            }
+            $result[] = $this->addStreamSpecifier($arg, $type, $stream);
+        }
+        return $result;
+    }
+
+    private function addStreamSpecifier(string $option, string $type, int $stream): string
+    {
+        // -c:v / -b:a / -profile:v / -level:v 本身已指定类型，只需补索引。
+        if (preg_match('/^-(?:c|b|profile|level):(v|a)$/', $option) === 1) {
+            return $option . ':' . $stream;
+        }
+        // -vf/-af 是 -filter:v/-filter:a 的简写；按流过滤必须用完整写法。
+        if ($option === '-vf' || $option === '-af') {
+            return '-filter:' . $option[1] . ':' . $stream;
+        }
+        return $option . ':' . $type . ':' . $stream;
+    }
+
+    /**
+     * ABR 是否带音频：显式流列表按解析结果判断；测试信号按 test.audio；
+     * 直接写 URL 且未解析流时默认有音频（纯视频源需用 streams 显式声明，否则 a:N 会引用不存在的流）。
+     *
+     * @param array<string,mixed> $input
+     */
+    private function inputHasAudio(array $input, ?string $audioSelector): bool
+    {
+        if ($audioSelector !== null) {
+            return true;
+        }
+        if (($input['kind'] ?? 'url') === 'test') {
+            return (string)($input['test']['audio'] ?? 'none') !== 'none';
+        }
+        $streams = is_array($input['streams'] ?? null) ? $input['streams'] : [];
+        return $streams === [];
+    }
+
+    /**
+     * 追加一个输入及其协议参数（T4-33）：返回该输入的音频流索引口径（0 或 lavfi sine 的 1）。
+     *
+     * @param list<string> $argv
+     * @param array<string,mixed> $input
+     */
+    private function appendInputArgs(array &$argv, array $input): int
+    {
+        if (($input['kind'] ?? 'url') === 'test') {
+            $test = is_array($input['test'] ?? null) ? $input['test'] : [];
+            $argv[] = '-re';
+            $argv[] = '-f';
+            $argv[] = 'lavfi';
+            $argv[] = '-i';
+            $argv[] = $this->buildTestSource($test);
+            if (($test['audio'] ?? 'none') !== 'none') {
+                $argv[] = '-f';
+                $argv[] = 'lavfi';
+                $argv[] = '-i';
+                $argv[] = 'sine=frequency=' . (int)($test['frequency'] ?? 1000) . ':sample_rate=48000';
+                return 1;
+            }
+            return 0;
+        }
+
+        $protocol = (string)($input['protocol'] ?? $this->detectProtocol($input['url']));
+        if ($protocol === 'rtsp') {
+            $argv[] = '-rtsp_transport';
+            $argv[] = (string)($input['rtspTransport'] ?? 'tcp');
+        }
+        if ($protocol === 'file' || $protocol === 'lavfi') {
+            if (!empty($input['loop'])) {
+                $argv[] = '-stream_loop';
+                $argv[] = '-1';
+            }
+            $argv[] = '-re';
+        }
+        if ((int)($input['bufferSize'] ?? 0) > 0 && in_array($protocol, ['udp', 'rtp'], true)) {
+            $argv[] = '-buffer_size';
+            $argv[] = (string)(int)$input['bufferSize'];
+        }
+        if ((int)($input['timeout'] ?? 0) > 0 && !in_array($protocol, ['file', 'lavfi'], true)) {
+            $argv[] = '-rw_timeout';
+            $argv[] = (string)((int)$input['timeout'] * 1000000);
+        }
+        $argv[] = '-i';
+        $argv[] = (string)$input['url'];
+        return 0;
+    }
+
+    /**
+     * 一个输入实际占用的 ffmpeg 输入个数（测试信号带音频时会多一个 lavfi 输入）。
+     *
+     * @param array<string,mixed> $input
+     */
+    private function inputCount(array $input): int
+    {
+        if (($input['kind'] ?? 'url') === 'test') {
+            $test = is_array($input['test'] ?? null) ? $input['test'] : [];
+            return ($test['audio'] ?? 'none') !== 'none' ? 2 : 1;
+        }
+        return 1;
+    }
+
+    /**
+     * @param list<string> $argv
+     * @param array<string,mixed> $output
+     * @return list<string>
+     */
+    private function appendOutputArgs(array $argv, array $output): array
+    {
+        $type = $output['type'];
+        if ($type === 'hls') {
+            $dir = rtrim($output['path'], '/');
+            $argv[] = '-f';
+            $argv[] = 'hls';
+            $argv[] = '-hls_time';
+            $argv[] = (string)$output['segment'];
+            $argv[] = '-hls_list_size';
+            $argv[] = (string)$output['list'];
+            $argv[] = '-hls_flags';
+            $argv[] = 'append_list+omit_endlist';
+            $argv[] = '-hls_start_number_source';
+            $argv[] = 'epoch';
+            $argv[] = '-hls_segment_filename';
+            $argv[] = $dir . '/%06d.ts';
+            $argv[] = $dir . '/playlist.m3u8';
+        } elseif ($type === 'dash') {
+            $dir = rtrim($output['path'], '/');
+            $argv[] = '-f';
+            $argv[] = 'dash';
+            $argv[] = '-seg_duration';
+            $argv[] = (string)$output['segment'];
+            $argv[] = $dir . '/manifest.mpd';
+        } elseif ($type === 'image2') {
+            $dir = rtrim($output['path'], '/');
+            $argv[] = '-f';
+            $argv[] = 'image2';
+            $argv[] = '-strftime';
+            $argv[] = '1';
+            // 图片序列必须是图片编码；前面按 profile 下发的 -c:v libx264 要覆盖掉。
+            $argv[] = '-c:v';
+            $argv[] = 'mjpeg';
+            $argv[] = '-q:v';
+            $argv[] = '3';
+            $argv[] = $dir . '/%Y%m%d%H%M%S.jpg';
+        } elseif ($type === 'flv' || $type === 'rtmp') {
+            $argv[] = '-f';
+            $argv[] = 'flv';
+            $argv[] = $output['url'] !== '' ? $output['url'] : $output['target'];
+        } elseif ($type === 'udp' || $type === 'srt') {
+            $argv[] = '-f';
+            $argv[] = 'mpegts';
+            $argv[] = $output['url'] !== '' ? $output['url'] : $output['target'];
+        } else {
+            $argv[] = '-f';
+            $argv[] = 'matroska';
+            $argv[] = $output['target'];
+        }
+        return $argv;
+    }
+
+    private function teeSlave(array $output): string
+    {
+        $type = (string)$output['type'];
+        $target = (string)($output['url'] !== '' ? $output['url'] : $output['target']);
+        if ($type === 'hls') {
+            $dir = rtrim((string)$output['path'], '/');
+            $options = [
+                'f=hls',
+                'hls_time=' . (int)$output['segment'],
+                'hls_list_size=' . (int)$output['list'],
+                'hls_flags=append_list+omit_endlist',
+                'hls_start_number_source=epoch',
+                'hls_segment_filename=' . $dir . '/%06d.ts',
+            ];
+            return '[' . implode(':', $options) . ']' . $dir . '/playlist.m3u8';
+        }
+        if ($type === 'dash') {
+            return '[f=dash]' . rtrim((string)$output['path'], '/') . '/manifest.mpd';
+        }
+        if ($type === 'flv' || $type === 'rtmp') {
+            return '[f=flv]' . $this->teeEscape($target);
+        }
+        if ($type === 'udp' || $type === 'srt') {
+            return '[f=mpegts]' . $this->teeEscape($target);
+        }
+        return '[f=matroska]' . $this->teeEscape($target);
+    }
+
+    private function teeEscape(string $value): string
+    {
+        return str_replace('|', '\\|', $value);
+    }
+
+    /**
+     * 解析水印：支持 items[] 图片/文字混排（T4-41），并兼容旧的单组 files 写法。
+     * 图片项按顺序占用额外输入；文字项用 drawtext 直接叠加。
+     *
+     * @return array{items:list<array<string,mixed>>,files:list<string>}|null
+     */
+    private function resolveWatermark(array $profile, RuntimeContext $context, int $index, array &$errors, array &$warnings): ?array
+    {
+        $watermark = $profile['watermark'] ?? null;
+        if (!is_array($watermark) || !(bool)($watermark['enabled'] ?? false)) {
+            return null;
+        }
+
+        $videoCodec = (string)($profile['video']['codec'] ?? 'copy');
+        if ($videoCodec === 'copy') {
+            $errors[] = "outputs.{$index}: 水印模式不能使用视频 copy";
+            return null;
+        }
+
+        $rawItems = $watermark['items'] ?? null;
+        if (!is_array($rawItems) || $rawItems === []) {
+            $legacy = $this->legacyWatermarkItem($watermark);
+            $rawItems = $legacy === null ? [] : [$legacy];
+        }
+        if ($rawItems === []) {
+            $errors[] = "outputs.{$index}: watermark.items 不能为空";
+            return null;
+        }
+
+        $capabilities = $context->capabilities;
+        $hasCaps = $capabilities !== null && $capabilities->available;
+        $items = [];
+        $images = [];
+        foreach ($rawItems as $itemIndex => $raw) {
+            if (!is_array($raw)) {
+                $errors[] = "outputs.{$index}: watermark.items.{$itemIndex} 必须是对象";
+                continue;
+            }
+            $type = strtolower(trim((string)($raw['type'] ?? 'image')));
+            if ($type === 'text') {
+                $item = $this->resolveTextWatermark($raw, $context, $index, $itemIndex, $hasCaps, $capabilities, $errors);
+                if ($item !== null) {
+                    $items[] = $item;
+                }
+                continue;
+            }
+            if ($type !== 'image') {
+                $errors[] = "outputs.{$index}: watermark.items.{$itemIndex}.type 只能是 image 或 text";
+                continue;
+            }
+            $item = $this->resolveImageWatermark($raw, $context, $index, $itemIndex, $hasCaps, $capabilities, $errors);
+            if ($item === null) {
+                continue;
+            }
+            foreach ($item['files'] as $file) {
+                $images[] = $file;
+            }
+            $items[] = $item;
+        }
+        if ($items === []) {
+            return null;
+        }
+
+        return ['items' => $items, 'files' => $images];
+    }
+
+    /**
+     * 旧写法（watermark.files / mode / interval …）转成一条图片项。
+     *
+     * @param array<string,mixed> $watermark
+     * @return array<string,mixed>|null
+     */
+    private function legacyWatermarkItem(array $watermark): ?array
+    {
+        if (!isset($watermark['files'])) {
+            return null;
+        }
+        return [
+            'type' => 'image',
+            'files' => $watermark['files'],
+            'mode' => $watermark['mode'] ?? 'static',
+            'interval' => $watermark['interval'] ?? '10s',
+            'margin' => $watermark['margin'] ?? 24,
+            'opacity' => $watermark['opacity'] ?? 0.8,
+            'scale' => $watermark['scale'] ?? '',
+            'seed' => $watermark['seed'] ?? 1,
+            'position' => $watermark['position'] ?? 'top-right',
+        ];
+    }
+
+    /**
+     * @param array<string,mixed> $raw
+     * @return array<string,mixed>|null
+     */
+    private function resolveImageWatermark(array $raw, RuntimeContext $context, int $index, int $itemIndex, bool $hasCaps, ?\Streaming\Kernel\CapabilityIndex $capabilities, array &$errors): ?array
+    {
+        $mode = strtolower(trim((string)($raw['mode'] ?? 'static')));
+        $mode = match ($mode) {
+            'rotate+random', 'rotate-random' => 'rotate-random',
+            'random-position', 'random' => 'random',
+            default => $mode,
+        };
+        if (!in_array($mode, ['static', 'rotate', 'random', 'rotate-random'], true)) {
+            $errors[] = "outputs.{$index}: watermark.items.{$itemIndex}.mode 必须是 static/rotate/random-position/rotate+random";
+            return null;
+        }
+
+        $files = $raw['files'] ?? [];
+        if (is_string($files)) {
+            $files = [$files];
+        }
+        if (!is_array($files) || $files === []) {
+            $errors[] = "outputs.{$index}: watermark.items.{$itemIndex}.files 不能为空";
+            return null;
+        }
+        $resolved = [];
+        foreach ($files as $file) {
+            if (!is_string($file) || trim($file) === '') {
+                continue;
+            }
+            $path = $this->resolveAssetPath($context, $file);
+            if ($path === null) {
+                $errors[] = "outputs.{$index}: 水印文件不存在: {$file}";
+                continue;
+            }
+            $resolved[] = $path;
+        }
+        if ($resolved === []) {
+            return null;
+        }
+        if (in_array($mode, ['static', 'random'], true) && count($resolved) > 1) {
+            $errors[] = "outputs.{$index}: watermark.items.{$itemIndex} {$mode} 模式只允许一个水印文件";
+        }
+
+        $scale = (string)($raw['scale'] ?? '');
+        $opacity = max(0.0, min(1.0, (float)($raw['opacity'] ?? 0.8)));
+        if ($hasCaps) {
+            if (!$capabilities->hasFilter('overlay')) {
+                $errors[] = "outputs.{$index}: overlay 滤镜不可用";
+            }
+            if ($scale !== '' && !$capabilities->hasFilter('scale')) {
+                $errors[] = "outputs.{$index}: scale 滤镜不可用";
+            }
+            if ($opacity < 1.0 && !$capabilities->hasFilter('colorchannelmixer')) {
+                $errors[] = "outputs.{$index}: colorchannelmixer 滤镜不可用";
+            }
+        }
+
+        return [
+            'type' => 'image',
+            'files' => $resolved,
+            'mode' => $mode,
+            'interval' => max(1, $this->parseDuration($raw['interval'] ?? '10s', 10)),
+            'margin' => max(0, (int)($raw['margin'] ?? 24)),
+            'opacity' => $opacity,
+            'scale' => $scale,
+            'seed' => (int)($raw['seed'] ?? 1),
+            'position' => (string)($raw['position'] ?? 'top-right'),
+        ];
+    }
+
+    /**
+     * @param array<string,mixed> $raw
+     * @return array<string,mixed>|null
+     */
+    private function resolveTextWatermark(array $raw, RuntimeContext $context, int $index, int $itemIndex, bool $hasCaps, ?\Streaming\Kernel\CapabilityIndex $capabilities, array &$errors): ?array
+    {
+        $text = trim((string)($raw['text'] ?? ''));
+        if ($text === '') {
+            $errors[] = "outputs.{$index}: watermark.items.{$itemIndex}.text 不能为空";
+            return null;
+        }
+        $length = function_exists('mb_strlen') ? mb_strlen($text, 'UTF-8') : strlen($text);
+        if ($length > 200) {
+            $errors[] = "outputs.{$index}: watermark.items.{$itemIndex}.text 超过 200 字";
+            return null;
+        }
+
+        $font = trim((string)($raw['fontFile'] ?? ''));
+        if ($font === '') {
+            $errors[] = "outputs.{$index}: watermark.items.{$itemIndex}.fontFile 不能为空";
+            return null;
+        }
+        $fontPath = $this->resolveFontPath($context, $font);
+        if ($fontPath === null) {
+            $errors[] = "outputs.{$index}: 字体文件不存在: {$font}";
+            return null;
+        }
+
+        if ($hasCaps && !$capabilities->hasFilter('drawtext')) {
+            $errors[] = "outputs.{$index}: drawtext 滤镜不可用";
+        }
+
+        $enable = trim((string)($raw['enable'] ?? ''));
+        if ($enable !== '' && preg_match('/^between\(t,\s*\d+(?:\.\d+)?,\s*\d+(?:\.\d+)?\)$/', $enable) !== 1) {
+            $errors[] = "outputs.{$index}: watermark.items.{$itemIndex}.enable 需要形如 between(t,0,10)";
+            return null;
+        }
+
+        $fontSize = (int)($raw['fontSize'] ?? 28);
+        if ($fontSize < 8 || $fontSize > 200) {
+            $errors[] = "outputs.{$index}: watermark.items.{$itemIndex}.fontSize 超出 8-200";
+            return null;
+        }
+
+        return [
+            'type' => 'text',
+            'text' => $text,
+            'fontFile' => $fontPath,
+            'fontSize' => $fontSize,
+            'fontColor' => (string)($raw['fontColor'] ?? 'white'),
+            'box' => filter_var($raw['box'] ?? false, FILTER_VALIDATE_BOOLEAN),
+            'boxColor' => (string)($raw['boxColor'] ?? 'black@0.5'),
+            'opacity' => max(0.0, min(1.0, (float)($raw['opacity'] ?? 1.0))),
+            'position' => (string)($raw['position'] ?? 'bottom-right'),
+            'lineSpacing' => max(0, (int)($raw['lineSpacing'] ?? 4)),
+            'enable' => $enable,
+        ];
+    }
+
+    /**
+     * @return array{0:string,1:string} [filter_complex 字符串, 最终输出标签]
+     */
+    private function buildWatermarkGraph(array $profile, array $watermark, string $videoSelector = '0:v'): array
+    {
+        $filters = is_array($profile['filters'] ?? null) ? $profile['filters'] : [];
+        $graph = [];
+        $base = $videoSelector;
+        $finalLabel = $videoSelector;
+        if ($filters !== []) {
+            $graph[] = '[' . $videoSelector . ']' . implode(',', array_map('strval', $filters)) . '[vbase]';
+            $base = 'vbase';
+            $finalLabel = 'vbase';
+        }
+
+        $step = 0;
+        $itemCount = count($watermark['items']);
+        foreach ($watermark['items'] as $itemIndex => $item) {
+            $step++;
+            $lastItem = $itemIndex === $itemCount - 1;
+            $out = $lastItem ? 'vout' : ('v' . $step);
+            if (($item['type'] ?? '') === 'text') {
+                $graph[] = '[' . $base . ']' . $this->drawTextFilter($item) . '[' . $out . ']';
+                $base = $out;
+                $finalLabel = $out;
+                continue;
+            }
+
+            $files = $item['files'];
+            $indexes = $item['inputIndexes'] ?? [];
+            $count = count($files);
+            $interval = max(1, (int)$item['interval']);
+            $total = max(1, $interval * $count);
+            foreach ($files as $i => $_file) {
+                $label = 'wm' . $step . '_' . $i;
+                $ops = [];
+                if ((string)$item['scale'] !== '') {
+                    $ops[] = 'scale=' . $this->scaleExpr((string)$item['scale']);
+                }
+                $ops[] = 'format=rgba';
+                if ((float)$item['opacity'] < 1.0) {
+                    $ops[] = 'colorchannelmixer=aa=' . (float)$item['opacity'];
+                }
+                $inputIndex = (int)($indexes[$i] ?? 0);
+                $graph[] = '[' . $inputIndex . ':v]' . implode(',', $ops) . '[' . $label . ']';
+
+                [$x, $y] = $this->watermarkPosition($item, $i);
+                $enable = '';
+                if (str_contains((string)$item['mode'], 'rotate') && $count > 1) {
+                    $start = $i * $interval;
+                    $end = ($i + 1) * $interval;
+                    $enable = ":enable='between(mod(t,{$total}),{$start},{$end})'";
+                }
+                $last = $i === $count - 1;
+                $next = $last ? $out : ('v' . $step . '_' . $i);
+                $graph[] = '[' . $base . '][' . $label . ']overlay=' . $x . ':' . $y . ':format=auto' . $enable . '[' . $next . ']';
+                $base = $next;
+                $finalLabel = $next;
+            }
+        }
+
+        return [implode(';', $graph), $finalLabel];
+    }
+
+    /**
+     * 文字水印滤镜：text/fontfile/fontsize/fontcolor/背景框/透明度/位置/行距/时间窗。
+     *
+     * @param array<string,mixed> $item
+     */
+    private function drawTextFilter(array $item): string
+    {
+        $parts = [
+            "text='" . $this->escapeDrawtext((string)$item['text']) . "'",
+            'fontfile=' . $this->escapeFilterValue((string)$item['fontFile']),
+            'fontsize=' . (int)$item['fontSize'],
+            'fontcolor=' . $this->escapeFilterValue((string)$item['fontColor']),
+        ];
+        if ((float)$item['opacity'] < 1.0) {
+            $parts[] = 'alpha=' . (float)$item['opacity'];
+        }
+        if (!empty($item['box'])) {
+            $parts[] = 'box=1';
+            $parts[] = 'boxcolor=' . $this->escapeFilterValue((string)$item['boxColor']);
+            $parts[] = 'boxborderw=6';
+        }
+        [$x, $y] = $this->watermarkPosition($item, 0, true);
+        $parts[] = 'x=' . $x;
+        $parts[] = 'y=' . $y;
+        if ((int)$item['lineSpacing'] > 0) {
+            $parts[] = 'line_spacing=' . (int)$item['lineSpacing'];
+        }
+        if ((string)$item['enable'] !== '') {
+            $parts[] = "enable='" . (string)$item['enable'] . "'";
+        }
+        return 'drawtext=' . implode(':', $parts);
+    }
+
+    /**
+     * 位置表达式。overlay 用 w/h 表示水印图尺寸；drawtext 里 w/h 是输入画面尺寸，
+     * 文字尺寸必须用 tw/th（T4-41 实测踩过：写成 w 会把文字顶到左上角）。
+     *
+     * @return array{0:string,1:string}
+     */
+    private function watermarkPosition(array $item, int $index, bool $text = false): array
+    {
+        $margin = (int)($item['margin'] ?? 0);
+        $position = strtolower(trim((string)($item['position'] ?? 'top-right')));
+        if ($position === '') {
+            $position = 'top-right';
+        }
+        $w = $text ? 'tw' : 'w';
+        $h = $text ? 'th' : 'h';
+        if (str_contains((string)($item['mode'] ?? ''), 'random')) {
+            $interval = max(1, (int)($item['interval'] ?? 10));
+            $slot = 'floor(t/' . $interval . ')';
+            $seed = (int)($item['seed'] ?? 1) + $index * 17;
+            $x = $margin . '+(W-' . $w . '-2*' . $margin . ')*abs(sin(' . $slot . '*12.9898+' . $seed . '))';
+            $y = $margin . '+(H-' . $h . '-2*' . $margin . ')*abs(cos(' . $slot . '*78.233+' . $seed . '))';
+            return [$x, $y];
+        }
+
+        if (preg_match('/^([^,]+),\s*([^,]+)$/', $position, $m) === 1
+            && preg_match('/^[0-9WwHh*+\-/(). %]+$/', $m[1]) === 1
+            && preg_match('/^[0-9WwHh*+\-/(). %]+$/', $m[2]) === 1) {
+            return [trim($m[1]), trim($m[2])];
+        }
+
+        return match ($position) {
+            'top-left' => [(string)$margin, (string)$margin],
+            'top' => ['(W-' . $w . ')/2', (string)$margin],
+            'left' => [(string)$margin, '(H-' . $h . ')/2'],
+            'center' => ['(W-' . $w . ')/2', '(H-' . $h . ')/2'],
+            'right' => ['W-' . $w . '-' . $margin, '(H-' . $h . ')/2'],
+            'bottom-left' => [(string)$margin, 'H-' . $h . '-' . $margin],
+            'bottom' => ['(W-' . $w . ')/2', 'H-' . $h . '-' . $margin],
+            'bottom-right' => ['W-' . $w . '-' . $margin, 'H-' . $h . '-' . $margin],
+            default => ['W-' . $w . '-' . $margin, (string)$margin],
+        };
+    }
+
+    /**
+     * drawtext 文本转义：保留 %{...} 时间变量，其余 \ : ' , ; [ ] 全部转义。
+     */
+    private function escapeDrawtext(string $text): string
+    {
+        $placeholders = [];
+        $text = preg_replace_callback('/%\{[^}]*\}/', static function (array $m) use (&$placeholders): string {
+            $key = '@@TVAPTS' . count($placeholders) . '@@';
+            $placeholders[$key] = $m[0];
+            return $key;
+        }, $text) ?? $text;
+        $text = str_replace('\\', '\\\\', $text);
+        $text = str_replace("'", "\\\\\\'", $text);
+        $text = str_replace([':', ',', ';', '[', ']'], ['\\:', '\\,', '\\;', '\\[', '\\]'], $text);
+        foreach ($placeholders as $key => $value) {
+            $text = str_replace($key, $value, $text);
+        }
+        return $text;
+    }
+
+    /**
+     * 滤镜参数值转义（字体路径、颜色等）：路径里的反斜杠统一成 /，冒号转义。
+     */
+    private function escapeFilterValue(string $value): string
+    {
+        $value = str_replace('\\', '/', $value);
+        return str_replace([':', ',', "'"], ['\\:', '\\,', "\\\\\\'"], $value);
+    }
+
+    /**
+     * 字体文件：绝对路径直接用；相对路径依次找 config/fonts、config/watermarks。
+     */
+    private function resolveFontPath(RuntimeContext $context, string $file): ?string
+    {
+        $file = trim($file);
+        if ($file === '') {
+            return null;
+        }
+        $isAbsolute = preg_match('#^(?:[A-Za-z]:[\\\\/]|/)#', $file) === 1;
+        $configDir = rtrim((string)($context->paths['config'] ?? ''), '/\\');
+        $candidates = $isAbsolute
+            ? [$file]
+            : [$configDir . '/fonts/' . $file, $configDir . '/watermarks/' . $file];
+        foreach ($candidates as $candidate) {
+            if (is_file($candidate)) {
+                return $candidate;
+            }
+        }
+        return null;
+    }
+
+    private function scaleExpr(string $scale): string
+    {
+        if (preg_match('/^(\d+(?:\.\d+)?)%$/', $scale, $m) === 1) {
+            return 'iw*' . ((float)$m[1] / 100) . ':-1';
+        }
+        if (str_contains($scale, ':')) {
+            return $scale;
+        }
+        if (is_numeric($scale)) {
+            return $scale . ':-1';
+        }
+        return $scale;
+    }
+
+    private function resolveAssetPath(RuntimeContext $context, string $file): ?string
+    {
+        $file = trim($file);
+        $isAbsolute = preg_match('/^(?:[A-Za-z]:[\\\\\/]|\/)/', $file) === 1;
+        $path = $isAbsolute ? $file : rtrim((string)($context->paths['config'] ?? ''), '/\\') . '/watermarks/' . $file;
+        return is_file($path) ? $path : null;
+    }
+
+    private function parseDuration(mixed $value, int $default): int
+    {
+        if (is_int($value)) {
+            return $value;
+        }
+        if (is_string($value) && preg_match('/^(\d+)([smhd])$/', $value, $m) === 1) {
+            $n = (int)$m[1];
+            return match ($m[2]) {
+                's' => $n,
+                'm' => $n * 60,
+                'h' => $n * 3600,
+                'd' => $n * 86400,
+                default => $default,
+            };
+        }
+        return $default;
+    }
+
+    /**
+     * GOP 必须跟随切片时长，否则编码器默认关键帧间隔（如 250 帧）会决定实际切片长度，
+     * 配置里的 segment 就形同虚设（实测 segment=2 却切出 10 秒）。
+     *
+     * @param array<string,mixed> $video
+     * @param list<array<string,mixed>> $outputs
+     * @return list<string>
+     */
+    private function gopArgs(array $video, array $outputs): array
+    {
+        $codec = (string)($video['codec'] ?? 'copy');
+        if ($codec === '' || $codec === 'copy') {
+            return [];
+        }
+        // 显式 GOP（帧）优先；否则跟随切片时长，避免编码器默认关键帧间隔把切片拉长。
+        $explicit = (int)($video['gop'] ?? 0);
+        if ($explicit > 0) {
+            return ['-g', (string)$explicit, '-keyint_min', (string)$explicit];
+        }
+        $segment = null;
+        foreach ($outputs as $output) {
+            $type = (string)($output['type'] ?? '');
+            if (!in_array($type, ['hls', 'dash'], true)) {
+                continue;
+            }
+            $value = max(1, (int)($output['segment'] ?? 2));
+            $segment = $segment === null ? $value : min($segment, $value);
+        }
+        if ($segment === null) {
+            return [];
+        }
+        $fps = (int)($video['fps'] ?? 25);
+        if ($fps <= 0) {
+            $fps = 25;
+        }
+        $gop = max(1, $segment * $fps);
+        return ['-g', (string)$gop, '-keyint_min', (string)$gop];
+    }
+
+    /**
+     * 视频编码参数（T4-40）：码控细分 + preset/profile/level/GOP/tune/x264-x265。
+     *
+     * @return list<string>
+     */
+    private function videoArgs(array $video): array
+    {
+        $codec = (string)($video['codec'] ?? 'copy');
+        if ($codec === 'copy') {
+            return ['-c:v', 'copy'];
+        }
+        $args = ['-c:v', $codec];
+        $family = EncoderCatalog::family($codec);
+
+        if (isset($video['preset']) && $video['preset'] !== '') {
+            $args[] = '-preset';
+            $args[] = (string)$video['preset'];
+        }
+        if (isset($video['profile']) && $video['profile'] !== '') {
+            $args[] = '-profile:v';
+            $args[] = (string)$video['profile'];
+        }
+        if (isset($video['level']) && $video['level'] !== '') {
+            $args[] = '-level:v';
+            $args[] = (string)$video['level'];
+        }
+        if (isset($video['tune']) && $video['tune'] !== '') {
+            $args[] = '-tune';
+            $args[] = (string)$video['tune'];
+        }
+        if (isset($video['x264Params']) && trim((string)$video['x264Params']) !== '') {
+            $option = EncoderCatalog::x264ParamsOption($codec);
+            if ($option !== null) {
+                $args[] = $option;
+                $args[] = (string)$video['x264Params'];
+            }
+        }
+
+        $args = array_merge($args, $this->rateControlArgs($video, $family));
+
+        if (isset($video['resolution']) && $video['resolution'] !== '') {
+            $args[] = '-s';
+            $args[] = (string)$video['resolution'];
+        }
+        if (isset($video['fps']) && $video['fps'] !== '') {
+            $args[] = '-r';
+            $args[] = (string)$video['fps'];
+        }
+        if (isset($video['pixFmt']) && $video['pixFmt'] !== '') {
+            $args[] = '-pix_fmt';
+            $args[] = (string)$video['pixFmt'];
+        }
+        return $args;
+    }
+
+    /**
+     * 码控参数：bitrate / CBR / VBR / CRF / CQ。
+     *
+     * @param array<string,mixed> $video
+     * @return list<string>
+     */
+    private function rateControlArgs(array $video, string $family): array
+    {
+        $mode = strtolower(trim((string)($video['rateControl'] ?? '')));
+        $bitrate = trim((string)($video['bitrate'] ?? ''));
+        $maxBitrate = trim((string)($video['maxBitrate'] ?? ''));
+        $bufSize = trim((string)($video['bufSize'] ?? ''));
+        $crf = trim((string)($video['crf'] ?? ''));
+        $cq = trim((string)($video['cq'] ?? ''));
+        $args = [];
+
+        if ($mode === 'crf' || ($mode === '' && $crf !== '')) {
+            $value = $crf !== '' ? $crf : '23';
+            if (in_array($family, ['x264', 'x265', 'svtav1', 'vpx'], true)) {
+                $args[] = '-crf';
+                $args[] = $value;
+            } else {
+                $args[] = '-cq';
+                $args[] = $value;
+            }
+            return $args;
+        }
+        if ($mode === 'cq' || $cq !== '') {
+            $value = $cq !== '' ? $cq : '23';
+            $args = match ($family) {
+                'nvenc' => ['-rc', 'vbr', '-cq', $value],
+                'qsv' => ['-global_quality', $value],
+                'amf' => ['-rc', 'cqp', '-qp_i', $value, '-qp_p', $value, '-qp_b', $value],
+                'vaapi' => ['-qp', $value],
+                'videotoolbox' => ['-q:v', $value],
+                default => ['-crf', $value],
+            };
+            return $args;
+        }
+
+        if ($bitrate !== '') {
+            $args[] = '-b:v';
+            $args[] = $bitrate;
+        }
+        if ($mode === 'cbr') {
+            $max = $maxBitrate !== '' ? $maxBitrate : $bitrate;
+            if ($max !== '') {
+                $args[] = '-minrate';
+                $args[] = $max;
+                $args[] = '-maxrate';
+                $args[] = $max;
+                $args[] = '-bufsize';
+                $args[] = $bufSize !== '' ? $bufSize : $max;
+            }
+            if (in_array($family, ['x264', 'x265'], true)) {
+                $args[] = '-x264-params';
+                $args[] = 'nal-hrd=cbr';
+            }
+            return $args;
+        }
+        if ($mode === 'vbr') {
+            if ($maxBitrate !== '') {
+                $args[] = '-maxrate';
+                $args[] = $maxBitrate;
+            }
+            if ($bufSize !== '') {
+                $args[] = '-bufsize';
+                $args[] = $bufSize;
+            }
+            return $args;
+        }
+        return $args;
+    }
+
+    /**
+     * 图片序列输出（C12）：只保留画面尺寸/帧率/像素格式，不混入视频码控参数；
+     * 编码器由 appendOutputArgs 固定为 mjpeg（`-c:v mjpeg` 恰好一次）。
+     *
+     * @return list<string>
+     */
+    private function imageArgs(array $video): array
+    {
+        $args = [];
+        if (isset($video['resolution']) && $video['resolution'] !== '') {
+            $args[] = '-s';
+            $args[] = (string)$video['resolution'];
+        }
+        if (isset($video['fps']) && $video['fps'] !== '') {
+            $args[] = '-r';
+            $args[] = (string)$video['fps'];
+        }
+        if (isset($video['pixFmt']) && $video['pixFmt'] !== '') {
+            $args[] = '-pix_fmt';
+            $args[] = (string)$video['pixFmt'];
+        }
+        return $args;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function audioArgs(array $audio): array
+    {
+        $codec = (string)($audio['codec'] ?? 'copy');
+        if ($codec === 'copy') {
+            return ['-c:a', 'copy'];
+        }
+        $args = ['-c:a', $codec];
+        if (isset($audio['bitrate']) && $audio['bitrate'] !== '') {
+            $args[] = '-b:a';
+            $args[] = (string)$audio['bitrate'];
+        }
+        if (isset($audio['samplerate']) && $audio['samplerate'] !== '') {
+            $args[] = '-ar';
+            $args[] = (string)$audio['samplerate'];
+        }
+        if (isset($audio['channels']) && $audio['channels'] !== '') {
+            $args[] = '-ac';
+            $args[] = (string)$audio['channels'];
+        }
+        $filters = [];
+        if (isset($audio['layout']) && trim((string)$audio['layout']) !== '') {
+            $filters[] = 'aformat=channel_layouts=' . trim((string)$audio['layout']);
+        }
+        $loudness = trim((string)($audio['loudness'] ?? ''));
+        if ($loudness !== '' && strtolower($loudness) !== 'off') {
+            $filters[] = 'loudnorm=I=' . $loudness . ':TP=-1.5:LRA=11';
+        }
+        if ($filters !== []) {
+            $args[] = '-af';
+            $args[] = implode(',', $filters);
+        }
+        return $args;
+    }
+
+    /**
+     * @param list<array<string,mixed>> $outputs
+     * @return ProcessSpec|null
+     */
+    private function buildPreviewProcess(ChannelConfig $config, RuntimeContext $context, array $outputs, array &$warnings, array &$todos): ?ProcessSpec
+    {
+        $hls = null;
+        foreach ($outputs as $output) {
+            if ($output['type'] === 'hls') {
+                $hls = $output;
+                break;
+            }
+        }
+        if ($hls === null) {
+            $warnings[] = ['code' => 'preview.no_hls', 'field' => 'preview.enabled', 'message' => '预览图需要至少一个 HLS 输出'];
+            return null;
+        }
+
+        $interval = $this->durationToSeconds((string)$config->get('preview.interval', '60s'));
+        $size = (string)$config->get('preview.size', '320x180');
+        $format = (string)$config->get('preview.format', 'jpg');
+        $dir = rtrim((string)$hls['path'], '/') . '/preview';
+        $pattern = $dir . '/%Y%m%d%H%M%S.' . $format;
+        // ABR 的入口是 master.m3u8；单码率仍是 playlist.m3u8。
+        $playlist = rtrim((string)$hls['path'], '/') . ($this->isAbrEnabled($hls) ? '/master.m3u8' : '/playlist.m3u8');
+
+        $argv = [
+            $context->ffmpeg, '-hide_banner', '-loglevel', 'error',
+            '-i', $playlist,
+            '-vf', 'fps=1/' . max(1, $interval) . ',scale=' . $size,
+            '-q:v', '3',
+            '-f', 'image2',
+            '-strftime', '1',
+            $pattern,
+        ];
+
+        $todos[] = ['code' => 'todo.preview_retention', 'field' => 'preview.retention', 'message' => '预览图保留清理将在 Scheduler 中实现'];
+
+        return new ProcessSpec(
+            role: 'preview',
+            binary: $context->ffmpeg,
+            argv: $argv,
+            prepare: [['kind' => 'mkdir', 'target' => $dir]],
+            health: [new HealthProbe('process', 2000, 1500, 3)],
+            restart: new RestartPolicy('on-failure', 3000, 60000, 3, 600000, 900000),
+            stop: new StopPolicy(15, 3000, 9, 1000),
+            resources: new ResourceLimits(null, null, null, 10, 20),
+            log: new LogPolicy(),
+            outputs: [['kind' => 'preview', 'target' => $dir]],
+            singletonKey: $config->name . ':preview',
+            dependsOn: ['main'],
+            labels: [
+                'channel' => $config->name,
+                'role' => 'preview',
+                'protocol' => 'file',
+                'output' => 'preview',
+                'profile' => '',
+                'mergeUnit' => '',
+                'outputKind' => 'preview',
+                'outputTarget' => $dir,
+                'previewInterval' => (string)$interval,
+                'previewRetention' => (string)$this->durationToSeconds((string)$config->get('preview.retention', '6h')),
+                'storageType' => (string)$config->get('storage.type', 'disk'),
+                'storageMaxBytes' => (string)$config->get('storage.maxBytes', 0),
+                // 预览读取的是 HLS 入口；主任务还没切出切片就启动会立即失败（exit 254）。
+                'awaitPlaylist' => $playlist,
+            ],
+        );
+    }
+
+    /**
+     * @return list<PreflightCheck>
+     */
+    private function buildPreflight(RuntimeContext $context, array $output, array $profile, array $errors): array
+    {
+        $checks = [];
+        $target = $output['target'];
+        $checks[] = new PreflightCheck('output-target', $target, true, '输出目标不能为空');
+
+        if (in_array($output['type'], ['hls', 'dash', 'file'], true)) {
+            $dir = $output['path'] !== '' ? $output['path'] : dirname($target);
+            $checks[] = new PreflightCheck('dir-writable', $dir, true, '输出目录的父目录必须可写');
+        }
+        $checks[] = new PreflightCheck('template', (string)$profile['reference'], true, '编码参数必须存在');
+        return $checks;
+    }
+
+    private function detectProtocol(string $url): string
+    {
+        // Windows 盘符路径（测试机）：C:\x 或 C:/x 都按本地文件处理，不能当成 scheme "c"。
+        if (preg_match('#^[A-Za-z]:[\\\\/]#', $url) === 1) {
+            return 'file';
+        }
+        $scheme = parse_url($url, PHP_URL_SCHEME);
+        if (!is_string($scheme) || $scheme === '') {
+            return 'file';
+        }
+        return strtolower($scheme);
+    }
+
+    /**
+     * 测试信号源表达式（lavfi）：彩条/测试图 + 可选时间码。
+     *
+     * @param array<string,mixed> $test
+     */
+    private function buildTestSource(array $test): string
+    {
+        $pattern = (string)($test['pattern'] ?? 'smptebars');
+        $source = $pattern . '=size=' . (string)($test['size'] ?? '1280x720')
+            . ':rate=' . (int)($test['rate'] ?? 25);
+        $duration = trim((string)($test['duration'] ?? ''));
+        if ($duration !== '') {
+            $source .= ':duration=' . $duration;
+        }
+        if (!empty($test['timecode'])) {
+            $source .= ",drawtext=text='%{pts\\:hms}':x=20:y=20:fontsize=32:fontcolor=white:box=1:boxcolor=black@0.6";
+            $font = trim((string)($test['fontFile'] ?? ''));
+            if ($font !== '') {
+                $source .= ':fontfile=' . $font;
+            }
+        }
+        return $source;
+    }
+
+    private function durationToSeconds(string $value): int
+    {
+        if (preg_match('/^(\d+)([smhd])$/', $value, $m) !== 1) {
+            return 60;
+        }
+        $n = (int)$m[1];
+        return match ($m[2]) {
+            's' => $n,
+            'm' => $n * 60,
+            'h' => $n * 3600,
+            'd' => $n * 86400,
+            default => 60,
+        };
+    }
+}

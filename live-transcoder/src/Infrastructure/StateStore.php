@@ -1,0 +1,778 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Streaming\Infrastructure;
+
+use PDO;
+
+final class StateStore
+{
+    private function __construct(
+        private readonly PDO $pdo,
+        private readonly string $path,
+    ) {}
+
+    public static function open(string $path): self
+    {
+        $dir = dirname($path);
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0700, true);
+        }
+        $pdo = new PDO('sqlite:' . $path);
+        $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+        $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+        $pdo->exec('PRAGMA journal_mode=WAL');
+        $pdo->exec('PRAGMA busy_timeout=5000');
+        $pdo->exec('PRAGMA foreign_keys=ON');
+        (new Migrator())->up($pdo);
+        return new self($pdo, $path);
+    }
+
+    public function pdo(): PDO
+    {
+        return $this->pdo;
+    }
+
+    public function path(): string
+    {
+        return $this->path;
+    }
+
+    public function now(): int
+    {
+        return time();
+    }
+
+    public function transaction(callable $fn): mixed
+    {
+        $this->pdo->beginTransaction();
+        try {
+            $result = $fn($this->pdo);
+            $this->pdo->commit();
+            return $result;
+        } catch (\Throwable $e) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * @return array{owner:string,token:int,expires_at:int}|null
+     */
+    public function leaseAcquire(string $owner, int $ttlSeconds): ?array
+    {
+        $now = $this->now();
+        return $this->transaction(function (PDO $pdo) use ($owner, $ttlSeconds, $now): ?array {
+            $stmt = $pdo->prepare('SELECT * FROM supervisor_lease WHERE id = 1');
+            $stmt->execute();
+            $row = $stmt->fetch();
+
+            if ($row === false) {
+                $token = 1;
+                $insert = $pdo->prepare(
+                    'INSERT INTO supervisor_lease (id, owner, pid, acquired_at, updated_at, expires_at, fencing_token)
+                     VALUES (1, :owner, :pid, :now, :now, :expires, :token)'
+                );
+                $insert->execute([
+                    ':owner' => $owner,
+                    ':pid' => getmypid(),
+                    ':now' => $now,
+                    ':expires' => $now + $ttlSeconds,
+                    ':token' => $token,
+                ]);
+                return ['owner' => $owner, 'token' => $token, 'expires_at' => $now + $ttlSeconds];
+            }
+
+            $expired = (int)$row['expires_at'] <= $now;
+            if (!$expired && $row['owner'] !== $owner) {
+                return null;
+            }
+
+            $token = $expired ? ((int)$row['fencing_token'] + 1) : (int)$row['fencing_token'];
+            $update = $pdo->prepare(
+                'UPDATE supervisor_lease
+                 SET owner = :owner, pid = :pid, acquired_at = :now, updated_at = :now,
+                     expires_at = :expires, fencing_token = :token
+                 WHERE id = 1'
+            );
+            $update->execute([
+                ':owner' => $owner,
+                ':pid' => getmypid(),
+                ':now' => $now,
+                ':expires' => $now + $ttlSeconds,
+                ':token' => $token,
+            ]);
+            return ['owner' => $owner, 'token' => $token, 'expires_at' => $now + $ttlSeconds];
+        });
+    }
+
+    public function leaseRenew(string $owner, int $token, int $ttlSeconds): bool
+    {
+        $now = $this->now();
+        $stmt = $this->pdo->prepare(
+            'UPDATE supervisor_lease
+             SET updated_at = :now, expires_at = :expires
+             WHERE id = 1 AND owner = :owner AND fencing_token = :token'
+        );
+        $stmt->execute([
+            ':now' => $now,
+            ':expires' => $now + $ttlSeconds,
+            ':owner' => $owner,
+            ':token' => $token,
+        ]);
+        return $stmt->rowCount() > 0;
+    }
+
+    public function leaseRelease(string $owner, int $token): void
+    {
+        $stmt = $this->pdo->prepare(
+            'UPDATE supervisor_lease SET expires_at = 0, updated_at = :now
+             WHERE id = 1 AND owner = :owner AND fencing_token = :token'
+        );
+        $stmt->execute([':now' => $this->now(), ':owner' => $owner, ':token' => $token]);
+    }
+
+    /**
+     * @return array<string,mixed>|null
+     */
+    public function leaseInfo(): ?array
+    {
+        $stmt = $this->pdo->query('SELECT * FROM supervisor_lease WHERE id = 1');
+        $row = $stmt->fetch();
+        return $row === false ? null : $row;
+    }
+
+    public function upsertChannel(string $name, string $type, string $digest, bool $enabled, ?string $channelId = null): void
+    {
+        if ($channelId === null || $channelId === '') {
+            $taken = [];
+            foreach ($this->listChannels() as $channel) {
+                $cid = (string)($channel['channel_id'] ?? '');
+                if ($cid !== '') {
+                    $taken[$cid] = true;
+                }
+            }
+            $channelId = \Streaming\Kernel\ChannelId::derive($name, static fn (string $candidate): bool => isset($taken[$candidate]));
+        }
+        $now = $this->now();
+        $stmt = $this->pdo->prepare(
+            'INSERT INTO channels (name, type, digest, enabled, desired_state, observed_state, channel_id, updated_at)
+             VALUES (:name, :type, :digest, :enabled, :desired, :observed, :channel_id, :now)
+             ON CONFLICT(name) DO UPDATE SET
+                type = excluded.type,
+                digest = excluded.digest,
+                enabled = excluded.enabled,
+                channel_id = COALESCE(channels.channel_id, excluded.channel_id),
+                updated_at = excluded.updated_at'
+        );
+        $stmt->execute([
+            ':name' => $name,
+            ':type' => $type,
+            ':digest' => $digest,
+            ':enabled' => $enabled ? 1 : 0,
+            ':desired' => $enabled ? 'on' : 'off',
+            ':observed' => 'STOPPED',
+            ':channel_id' => $channelId,
+            ':now' => $now,
+        ]);
+    }
+
+    public function setDesiredState(string $name, string $desired): void
+    {
+        $stmt = $this->pdo->prepare('UPDATE channels SET desired_state = :desired, updated_at = :now WHERE name = :name');
+        $stmt->execute([':desired' => $desired, ':now' => $this->now(), ':name' => $name]);
+    }
+
+    /**
+     * @return array<string,mixed>|null
+     */
+    public function getChannel(string $name): ?array
+    {
+        $stmt = $this->pdo->prepare('SELECT * FROM channels WHERE name = :name');
+        $stmt->execute([':name' => $name]);
+        $row = $stmt->fetch();
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    public function listChannels(): array
+    {
+        $stmt = $this->pdo->query('SELECT * FROM channels ORDER BY name');
+        return $stmt->fetchAll();
+    }
+
+    public function setObservedState(string $name, string $state): void
+    {
+        $stmt = $this->pdo->prepare('UPDATE channels SET observed_state = :state, updated_at = :now WHERE name = :name');
+        $stmt->execute([':state' => $state, ':now' => $this->now(), ':name' => $name]);
+    }
+
+    public function latestPlanDigest(string $channel): ?string
+    {
+        $stmt = $this->pdo->prepare('SELECT digest FROM plan_snapshots WHERE channel = :channel ORDER BY id DESC LIMIT 1');
+        $stmt->execute([':channel' => $channel]);
+        $value = $stmt->fetchColumn();
+        return $value === false ? null : (string)$value;
+    }
+
+    public function upsertTask(string $id, string $channel, string $role, string $desiredState, string $specHash): void
+    {
+        $now = $this->now();
+        $stmt = $this->pdo->prepare(
+            'INSERT INTO tasks (id, channel, role, state, desired_state, spec_hash, attempts, updated_at)
+             VALUES (:id, :channel, :role, \'PENDING\', :desired, :spec, 0, :now)
+             ON CONFLICT(id) DO UPDATE SET
+                channel = excluded.channel,
+                role = excluded.role,
+                desired_state = excluded.desired_state,
+                spec_hash = excluded.spec_hash,
+                updated_at = excluded.updated_at'
+        );
+        $stmt->execute([
+            ':id' => $id,
+            ':channel' => $channel,
+            ':role' => $role,
+            ':desired' => $desiredState,
+            ':spec' => $specHash,
+            ':now' => $now,
+        ]);
+    }
+
+    /**
+     * @param array<string,mixed> $fields
+     */
+    public function updateTask(string $id, array $fields): void
+    {
+        $allowed = [
+            'state', 'desired_state', 'pid', 'pgid', 'start_ticks', 'boot_id',
+            'attempts', 'next_attempt_at', 'queued_at', 'last_progress_at',
+            'stall_since', 'next_restart_at', 'run_id',
+            'output_kind', 'output_target', 'stall_timeout', 'preview_retention',
+            'storage_type', 'storage_max_bytes', 'segment_duration', 'preview_interval',
+            'quality_state', 'quality_metric', 'quality_value', 'quality_threshold',
+            'quality_factor', 'quality_updated_at', 'quality_high', 'quality_low',
+        ];
+        $sets = [];
+        $params = [':id' => $id, ':now' => $this->now()];
+        foreach ($fields as $key => $value) {
+            if (!in_array($key, $allowed, true)) {
+                continue;
+            }
+            $sets[] = "{$key} = :{$key}";
+            $params[':' . $key] = $value;
+        }
+        $sets[] = 'updated_at = :now';
+        $stmt = $this->pdo->prepare('UPDATE tasks SET ' . implode(', ', $sets) . ' WHERE id = :id');
+        $stmt->execute($params);
+    }
+
+    /**
+     * @return array<string,mixed>|null
+     */
+    public function getTask(string $id): ?array
+    {
+        $stmt = $this->pdo->prepare('SELECT * FROM tasks WHERE id = :id');
+        $stmt->execute([':id' => $id]);
+        $row = $stmt->fetch();
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    public function listTasks(?string $channel = null): array
+    {
+        if ($channel === null) {
+            $stmt = $this->pdo->query('SELECT * FROM tasks ORDER BY channel, role');
+        } else {
+            $stmt = $this->pdo->prepare('SELECT * FROM tasks WHERE channel = :channel ORDER BY role');
+            $stmt->execute([':channel' => $channel]);
+        }
+        return $stmt->fetchAll();
+    }
+
+    public function deleteTask(string $id): void
+    {
+        $stmt = $this->pdo->prepare('DELETE FROM tasks WHERE id = :id');
+        $stmt->execute([':id' => $id]);
+    }
+
+    /**
+     * 运行实例（task_runs），按频道查询，最新在前。供频道详情「运行实例」tab 使用。
+     *
+     * @return list<array<string,mixed>>
+     */
+    public function listRuns(?string $channel, int $limit = 50): array
+    {
+        $sql = 'SELECT r.* FROM task_runs r';
+        $params = [];
+        if ($channel !== null) {
+            // 频道下的任务 id 形如 <channel>:<role>。
+            $sql .= ' JOIN tasks t ON t.id = r.task_id';
+            $sql .= ' WHERE t.channel = :channel';
+            $params[':channel'] = $channel;
+        }
+        $sql .= ' ORDER BY r.started_at DESC LIMIT :limit';
+        $stmt = $this->pdo->prepare($sql);
+        foreach ($params as $key => $value) {
+            $stmt->bindValue($key, $value);
+        }
+        $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+        return $stmt->fetchAll();
+    }
+
+    public function startRun(
+        string $taskId,
+        int $attempt,
+        ?int $pid,
+        ?int $pgid,
+        ?int $startTicks,
+        ?string $bootId,
+        string $argvDigest,
+        string $logPath,
+    ): string {
+        $id = 'run_' . bin2hex(random_bytes(8));
+        $stmt = $this->pdo->prepare(
+            'INSERT INTO task_runs (id, task_id, attempt, state, pid, pgid, start_ticks, boot_id, started_at, argv_digest, log_path)
+             VALUES (:id, :task, :attempt, \'RUNNING\', :pid, :pgid, :ticks, :boot, :now, :digest, :log)'
+        );
+        $stmt->execute([
+            ':id' => $id,
+            ':task' => $taskId,
+            ':attempt' => $attempt,
+            ':pid' => $pid,
+            ':pgid' => $pgid,
+            ':ticks' => $startTicks,
+            ':boot' => $bootId,
+            ':now' => $this->now(),
+            ':digest' => $argvDigest,
+            ':log' => $logPath,
+        ]);
+        return $id;
+    }
+
+    public function finishRun(string $runId, string $state, ?int $exitCode, ?int $exitSignal): void
+    {
+        $stmt = $this->pdo->prepare(
+            'UPDATE task_runs SET state = :state, ended_at = :now, exit_code = :code, exit_signal = :signal WHERE id = :id'
+        );
+        $stmt->execute([
+            ':state' => $state,
+            ':now' => $this->now(),
+            ':code' => $exitCode,
+            ':signal' => $exitSignal,
+            ':id' => $runId,
+        ]);
+    }
+
+    public function addEvent(
+        ?string $taskId,
+        string $channel,
+        string $kind,
+        ?string $fromState = null,
+        ?string $toState = null,
+        ?string $reason = null,
+        string $detail = '',
+    ): void {
+        $stmt = $this->pdo->prepare(
+            'INSERT INTO task_events (task_id, channel, kind, from_state, to_state, reason, detail, at)
+             VALUES (:task, :channel, :kind, :from, :to, :reason, :detail, :now)'
+        );
+        $stmt->execute([
+            ':task' => $taskId,
+            ':channel' => $channel,
+            ':kind' => $kind,
+            ':from' => $fromState,
+            ':to' => $toState,
+            ':reason' => $reason,
+            ':detail' => $detail,
+            ':now' => $this->now(),
+        ]);
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    public function listEvents(?string $channel = null, int $limit = 50): array
+    {
+        $limit = max(1, min(500, $limit));
+        if ($channel === null || $channel === '') {
+            $stmt = $this->pdo->query('SELECT * FROM task_events ORDER BY id DESC LIMIT ' . $limit);
+        } else {
+            $stmt = $this->pdo->prepare('SELECT * FROM task_events WHERE channel = :channel ORDER BY id DESC LIMIT ' . $limit);
+            $stmt->execute([':channel' => $channel]);
+        }
+        return $stmt->fetchAll();
+    }
+
+    public function savePlanSnapshot(string $channel, string $digest, array $plan): void
+    {
+        $stmt = $this->pdo->prepare(
+            'INSERT INTO plan_snapshots (channel, digest, plan_json, created_at) VALUES (:channel, :digest, :plan, :now)'
+        );
+        $stmt->execute([
+            ':channel' => $channel,
+            ':digest' => $digest,
+            ':plan' => json_encode($plan, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+            ':now' => $this->now(),
+        ]);
+    }
+
+    public function addHealthSample(
+        string $channel,
+        ?string $output,
+        int $stallMs,
+        ?string $state,
+        ?int $bitrateKbps,
+        ?int $progressBytes,
+        ?string $metric = null,
+        ?float $value = null,
+        ?float $threshold = null,
+        ?float $factor = null,
+    ): void {
+        $stmt = $this->pdo->prepare(
+            'INSERT INTO stream_health_samples (channel, output, at, stall_ms, state, bitrate_kbps, progress_bytes, metric, value, threshold, factor)
+             VALUES (:channel, :output, :at, :stall, :state, :bitrate, :progress, :metric, :value, :threshold, :factor)'
+        );
+        $stmt->execute([
+            ':channel' => $channel,
+            ':output' => $output,
+            ':at' => $this->now(),
+            ':stall' => $stallMs,
+            ':state' => $state,
+            ':bitrate' => $bitrateKbps,
+            ':progress' => $progressBytes,
+            ':metric' => $metric,
+            ':value' => $value,
+            ':threshold' => $threshold,
+            ':factor' => $factor,
+        ]);
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    public function healthSeries(string $channel, int $since): array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT * FROM stream_health_samples WHERE channel = :channel AND at >= :since ORDER BY at'
+        );
+        $stmt->execute([':channel' => $channel, ':since' => $since]);
+        return $stmt->fetchAll();
+    }
+
+    /**
+     * @return array<string,mixed>|null
+     */
+    public function latestHealth(string $channel): ?array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT * FROM stream_health_samples WHERE channel = :channel ORDER BY at DESC LIMIT 1'
+        );
+        $stmt->execute([':channel' => $channel]);
+        $row = $stmt->fetch();
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * @return array<string,mixed>|null
+     */
+    public function latestRun(string $taskId): ?array
+    {
+        $stmt = $this->pdo->prepare('SELECT * FROM task_runs WHERE task_id = :task ORDER BY started_at DESC, rowid DESC LIMIT 1');
+        $stmt->execute([':task' => $taskId]);
+        $row = $stmt->fetch();
+        return $row === false ? null : $row;
+    }
+
+    public function pruneHealthSamples(int $retentionSeconds = 604800): int
+    {
+        $stmt = $this->pdo->prepare('DELETE FROM stream_health_samples WHERE at < :cutoff');
+        $stmt->execute([':cutoff' => time() - max(3600, $retentionSeconds)]);
+        return $stmt->rowCount();
+    }
+
+    /**
+     * 质量检查样本保留期（设计：7 天）。
+     */
+    public function pruneQualitySamples(int $retentionSeconds = 604800): int
+    {
+        $stmt = $this->pdo->prepare('DELETE FROM quality_samples WHERE at < :cutoff');
+        $stmt->execute([':cutoff' => time() - max(3600, $retentionSeconds)]);
+        return $stmt->rowCount();
+    }
+
+    /**
+     * 任务事件保留期（默认 30 天；每频道保底保留最近 N 条，避免审计表无限增长）。
+     */
+    public function pruneEvents(int $retentionSeconds = 2592000, int $keepPerChannel = 5000): int
+    {
+        $deleted = 0;
+        $stmt = $this->pdo->prepare('DELETE FROM task_events WHERE at < :cutoff');
+        $stmt->execute([':cutoff' => time() - max(3600, $retentionSeconds)]);
+        $deleted += $stmt->rowCount();
+
+        $keep = max(1, $keepPerChannel);
+        $channels = $this->pdo->query("SELECT DISTINCT channel FROM task_events WHERE channel IS NOT NULL AND channel != ''")->fetchAll();
+        foreach ($channels as $row) {
+            $channel = (string)$row['channel'];
+            $trim = $this->pdo->prepare(
+                'DELETE FROM task_events WHERE channel = :channel AND id NOT IN (
+                    SELECT id FROM task_events WHERE channel = :channel2 ORDER BY id DESC LIMIT ' . $keep . ')'
+            );
+            $trim->execute([':channel' => $channel, ':channel2' => $channel]);
+            $deleted += $trim->rowCount();
+        }
+        return $deleted;
+    }
+
+    /**
+     * 写入 1m/1h 质量聚合桶（T4-28），同桶内增量更新 min/max/avg 与状态计数。
+     */
+    public function addHealthAggregate(
+        string $channel,
+        ?string $output,
+        int $windowSeconds,
+        int $bucketStart,
+        ?float $factor,
+        ?float $value,
+        string $state,
+    ): void {
+        $output = $output ?? '';
+        $stmt = $this->pdo->prepare(
+            'INSERT INTO health_aggregates
+                (channel, output, window_seconds, bucket_start, samples, min_factor, max_factor, avg_factor, avg_value, warn_count, bad_count, critical_count)
+             VALUES (:channel, :output, :window, :bucket, 1, :factor, :factor, :factor, :value, :warn, :bad, :critical)
+             ON CONFLICT(channel, output, window_seconds, bucket_start) DO UPDATE SET
+                samples = samples + 1,
+                min_factor = CASE WHEN min_factor IS NULL THEN excluded.min_factor WHEN excluded.min_factor IS NULL THEN min_factor ELSE MIN(min_factor, excluded.min_factor) END,
+                max_factor = CASE WHEN max_factor IS NULL THEN excluded.max_factor WHEN excluded.max_factor IS NULL THEN max_factor ELSE MAX(max_factor, excluded.max_factor) END,
+                avg_factor = CASE WHEN excluded.avg_factor IS NULL THEN avg_factor WHEN avg_factor IS NULL THEN excluded.avg_factor ELSE (avg_factor * samples + excluded.avg_factor) / (samples + 1) END,
+                avg_value = CASE WHEN excluded.avg_value IS NULL THEN avg_value WHEN avg_value IS NULL THEN excluded.avg_value ELSE (avg_value * samples + excluded.avg_value) / (samples + 1) END,
+                warn_count = warn_count + excluded.warn_count,
+                bad_count = bad_count + excluded.bad_count,
+                critical_count = critical_count + excluded.critical_count'
+        );
+        $stmt->execute([
+            ':channel' => $channel,
+            ':output' => $output,
+            ':window' => $windowSeconds,
+            ':bucket' => $bucketStart,
+            ':factor' => $factor,
+            ':value' => $value,
+            ':warn' => $state === 'warn' ? 1 : 0,
+            ':bad' => $state === 'bad' ? 1 : 0,
+            ':critical' => $state === 'critical' ? 1 : 0,
+        ]);
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    public function healthAggregates(string $channel, int $windowSeconds, int $since): array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT * FROM health_aggregates
+             WHERE channel = :channel AND window_seconds = :window AND bucket_start >= :since
+             ORDER BY bucket_start'
+        );
+        $stmt->execute([':channel' => $channel, ':window' => $windowSeconds, ':since' => $since]);
+        return $stmt->fetchAll();
+    }
+
+    public function pruneHealthAggregates(int $retentionSeconds = 7776000): int
+    {
+        $stmt = $this->pdo->prepare('DELETE FROM health_aggregates WHERE bucket_start < :cutoff');
+        $stmt->execute([':cutoff' => time() - max(3600, $retentionSeconds)]);
+        return $stmt->rowCount();
+    }
+
+    /**
+     * 每个频道最新一条质量状态（来自 tasks 的 quality_* 字段）。
+     *
+     * @return array<string,array<string,mixed>>
+     */
+    public function latestQualityByChannel(): array
+    {
+        $rows = $this->pdo->query(
+            "SELECT * FROM tasks WHERE quality_state IS NOT NULL AND quality_state != '' ORDER BY channel, quality_updated_at DESC"
+        )->fetchAll();
+        $result = [];
+        foreach ($rows as $row) {
+            $channel = (string)$row['channel'];
+            if (!isset($result[$channel])) {
+                $result[$channel] = $row;
+            }
+        }
+        return $result;
+    }
+
+    /**
+     * 故障日志快照（T4-29）。
+     *
+     * 除首尾内容外，同时记录原日志大小 $logBytes 与实际抓到的字节数 $snapshotBytes；
+     * `bytes` 保留为快照字节数，兼容旧读取方。
+     */
+    public function addIncident(
+        string $channel,
+        string $reason,
+        ?string $taskId = null,
+        ?string $runId = null,
+        ?int $exitCode = null,
+        ?int $exitSignal = null,
+        string $logPath = '',
+        string $head = '',
+        string $tail = '',
+        int $logBytes = 0,
+        int $snapshotBytes = -1,
+    ): int {
+        if ($snapshotBytes < 0) {
+            $snapshotBytes = strlen($head) + strlen($tail);
+        }
+        $stmt = $this->pdo->prepare(
+            'INSERT INTO incident_logs (channel, task_id, run_id, reason, exit_code, exit_signal, log_path, head, tail, bytes, log_bytes, snapshot_bytes, created_at)
+             VALUES (:channel, :task, :run, :reason, :exit, :signal, :path, :head, :tail, :bytes, :log_bytes, :snapshot_bytes, :now)'
+        );
+        $stmt->execute([
+            ':channel' => $channel,
+            ':task' => $taskId,
+            ':run' => $runId,
+            ':reason' => $reason,
+            ':exit' => $exitCode,
+            ':signal' => $exitSignal,
+            ':path' => $logPath,
+            ':head' => $head,
+            ':tail' => $tail,
+            ':bytes' => $snapshotBytes,
+            ':log_bytes' => $logBytes,
+            ':snapshot_bytes' => $snapshotBytes,
+            ':now' => $this->now(),
+        ]);
+        return (int)$this->pdo->lastInsertId();
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    public function listIncidents(?string $channel = null, int $limit = 50): array
+    {
+        $limit = max(1, min(200, $limit));
+        if ($channel === null || $channel === '') {
+            $stmt = $this->pdo->query('SELECT * FROM incident_logs ORDER BY id DESC LIMIT ' . $limit);
+        } else {
+            $stmt = $this->pdo->prepare('SELECT * FROM incident_logs WHERE channel = :channel ORDER BY id DESC LIMIT ' . $limit);
+            $stmt->execute([':channel' => $channel]);
+        }
+        return $stmt->fetchAll();
+    }
+
+    /**
+     * @return array<string,mixed>|null
+     */
+    public function getIncident(int $id): ?array
+    {
+        $stmt = $this->pdo->prepare('SELECT * FROM incident_logs WHERE id = :id');
+        $stmt->execute([':id' => $id]);
+        $row = $stmt->fetch();
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * 保留每个频道最近 50 条、且不超过 30 天。
+     */
+    public function pruneIncidents(int $retentionSeconds = 2592000, int $keepPerChannel = 50): int
+    {
+        $cutoff = time() - max(3600, $retentionSeconds);
+        $deleted = $this->pdo->prepare('DELETE FROM incident_logs WHERE created_at < :cutoff');
+        $deleted->execute([':cutoff' => $cutoff]);
+        $count = $deleted->rowCount();
+        $channels = $this->pdo->query('SELECT DISTINCT channel FROM incident_logs')->fetchAll();
+        $prune = $this->pdo->prepare(
+            'DELETE FROM incident_logs WHERE channel = :channel AND id NOT IN (
+                SELECT id FROM incident_logs WHERE channel = :channel2 ORDER BY id DESC LIMIT ' . max(1, $keepPerChannel) . ')'
+        );
+        foreach ($channels as $row) {
+            $prune->execute([':channel' => (string)$row['channel'], ':channel2' => (string)$row['channel']]);
+            $count += $prune->rowCount();
+        }
+        return $count;
+    }
+
+    public function addQualitySample(string $channel, ?string $output, bool $ok, array $checks, string $detail = ''): void
+    {
+        $stmt = $this->pdo->prepare(
+            'INSERT INTO quality_samples (channel, output, at, ok, checks_json, detail)
+             VALUES (:channel, :output, :at, :ok, :checks, :detail)'
+        );
+        $stmt->execute([
+            ':channel' => $channel,
+            ':output' => $output,
+            ':at' => $this->now(),
+            ':ok' => $ok ? 1 : 0,
+            ':checks' => json_encode($checks, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+            ':detail' => $detail,
+        ]);
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    public function qualitySeries(string $channel, int $since): array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT * FROM quality_samples WHERE channel = :channel AND at >= :since ORDER BY at'
+        );
+        $stmt->execute([':channel' => $channel, ':since' => $since]);
+        return $stmt->fetchAll();
+    }
+
+    /**
+     * @return array<string,mixed>|null
+     */
+    public function latestQuality(string $channel): ?array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT * FROM quality_samples WHERE channel = :channel ORDER BY at DESC LIMIT 1'
+        );
+        $stmt->execute([':channel' => $channel]);
+        $row = $stmt->fetch();
+        return $row === false ? null : $row;
+    }
+
+    public function audit(string $requestId, string $actor, string $action, ?string $channel, string $result, string $code = '', string $detail = ''): void
+    {
+        $stmt = $this->pdo->prepare(
+            'INSERT OR IGNORE INTO control_audit (request_id, actor, action, channel, result, code, detail, at)
+             VALUES (:request, :actor, :action, :channel, :result, :code, :detail, :now)'
+        );
+        $stmt->execute([
+            ':request' => $requestId,
+            ':actor' => $actor,
+            ':action' => $action,
+            ':channel' => $channel,
+            ':result' => $result,
+            ':code' => $code,
+            ':detail' => $detail,
+            ':now' => $this->now(),
+        ]);
+    }
+
+    public function healthCheck(): array
+    {
+        $integrity = $this->pdo->query('PRAGMA quick_check')->fetchColumn();
+        $lease = $this->leaseInfo();
+        return [
+            'path' => $this->path,
+            'integrity' => $integrity,
+            'lease' => $lease,
+            'channels' => (int)$this->pdo->query('SELECT COUNT(*) FROM channels')->fetchColumn(),
+            'tasks' => (int)$this->pdo->query('SELECT COUNT(*) FROM tasks')->fetchColumn(),
+        ];
+    }
+}

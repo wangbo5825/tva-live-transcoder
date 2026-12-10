@@ -1,0 +1,9 @@
+/live-transcoder/var/
+/live-transcoder/var
+/live-transcoder/config/publish.json
+/live-transcoder/config/runtime.json
+/live-transcoder/config/tvlist/.archive/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.log

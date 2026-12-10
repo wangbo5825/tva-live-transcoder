@@ -1,0 +1,15 @@
+{
+  "name": "copy",
+  "version": 1,
+  "video": {
+    "codec": "copy"
+  },
+  "audio": {
+    "codec": "copy"
+  },
+  "filters": [],
+  "hwaccel": {
+    "mode": "off",
+    "vendor": "none"
+  }
+}

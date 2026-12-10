@@ -1,0 +1,604 @@
+#!/bin/bash
+# streaming2026 共享基础环境：子系统升级与回滚（T4-09）
+#
+# 契约见 ../README.md 第 5 节（升级/回滚为补充项）：
+#   upgrade.sh：备份 → 停服务 → 换代码 → 迁移 → 冒烟 → 起服务 → （失败自动回滚）
+#   备份内容：SQLite 状态库（VACUUM INTO 快照）、config/ 全量、旧代码、manifest.json
+#   只替换代码目录，config/ 与 var/ 原地不动；dist 里 config/ 只补新增文件，绝不覆盖
+#   幂等：重复执行只多一份备份，不叠加其它副作用；备份按 --keep 保留最近 N 份
+#   只检查：--check 只读，不触碰服务与文件
+#   单频道回滚：--restore-channel <name> [--backup <id>] 从备份恢复单个 tvlist
+#
+# 用法：
+#   ./upgrade.sh --subsystem live-transcoder --prefix /opt/streaming2026/live-transcoder --from /tmp/pkg-1.2.0
+#   ./upgrade.sh --subsystem live-transcoder --prefix ... --from pkg.tar.gz --check
+#   ./upgrade.sh --subsystem live-transcoder --prefix ... --rollback upgrade-20261208-231500
+#   ./upgrade.sh --subsystem live-transcoder --prefix ... --restore-channel demo
+#   ./upgrade.sh --subsystem live-transcoder --prefix ... --list-backups
+#
+# 退出码：0 升级成功（或回滚成功）；1 升级失败（已回滚到原状）；2 参数错误；
+#         3 回滚失败（需要人工介入）；4 前置条件不满足（未做任何改动）
+
+set -uo pipefail
+
+SUBSYSTEM=""
+PREFIX=""
+DATA_DIR=""
+FROM=""
+PHP_BIN="${TVA_PHP:-}"
+JSON=0
+CHECK=0
+FORCE=0
+NO_SERVICE=0
+NO_ROLLBACK=0
+KEEP=5
+PORT=""
+STOP_CMD=""
+START_CMD=""
+MIGRATE_CMD=""
+SMOKE_CMD=""
+ROLLBACK_ID=""
+RESTORE_CHANNEL=""
+BACKUP_ID=""
+LIST_BACKUPS=0
+HEALTH_WAIT=15
+LEASE_WAIT=10
+
+usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --subsystem) SUBSYSTEM="${2:-}"; shift 2 ;;
+    --prefix) PREFIX="${2:-}"; shift 2 ;;
+    --data-dir) DATA_DIR="${2:-}"; shift 2 ;;
+    --from) FROM="${2:-}"; shift 2 ;;
+    --php) PHP_BIN="${2:-}"; shift 2 ;;
+    --port) PORT="${2:-}"; shift 2 ;;
+    --keep) KEEP="${2:-5}"; shift 2 ;;
+    --stop-cmd) STOP_CMD="${2:-}"; shift 2 ;;
+    --start-cmd) START_CMD="${2:-}"; shift 2 ;;
+    --migrate-cmd) MIGRATE_CMD="${2:-}"; shift 2 ;;
+    --smoke-cmd) SMOKE_CMD="${2:-}"; shift 2 ;;
+    --rollback) ROLLBACK_ID="${2:-}"; shift 2 ;;
+    --restore-channel) RESTORE_CHANNEL="${2:-}"; shift 2 ;;
+    --backup) BACKUP_ID="${2:-}"; shift 2 ;;
+    --json) JSON=1; shift ;;
+    --check) CHECK=1; shift ;;
+    --force) FORCE=1; shift ;;
+    --no-service) NO_SERVICE=1; shift ;;
+    --no-rollback) NO_ROLLBACK=1; shift ;;
+    --list-backups) LIST_BACKUPS=1; shift ;;
+    -h|--help) usage ;;
+    *) echo "未知参数: $1" >&2; usage ;;
+  esac
+done
+
+[ -n "$SUBSYSTEM" ] || { echo "缺少 --subsystem" >&2; exit 2; }
+[ -n "$PREFIX" ] || { echo "缺少 --prefix" >&2; exit 2; }
+[ -d "$PREFIX" ] || { echo "prefix 不存在: $PREFIX" >&2; exit 2; }
+PREFIX="$(cd "$PREFIX" && pwd)"
+[ -n "$DATA_DIR" ] || DATA_DIR="$PREFIX"
+[ -d "$DATA_DIR" ] || { echo "data-dir 不存在: $DATA_DIR" >&2; exit 2; }
+DATA_DIR="$(cd "$DATA_DIR" && pwd)"
+
+STATE_DIR="$DATA_DIR/var/state"
+LOG_DIR="$DATA_DIR/var/log"
+DB="$STATE_DIR/transcoder.sqlite"
+BACKUP_ROOT="$DATA_DIR/var/backup"
+SERVICE="streaming2026-${SUBSYSTEM}.service"
+VERSION_FILE="$PREFIX/VERSION"
+CODE_DIRS="bin src public shared plugins"
+
+PASS=0; WARN=0; FAIL=0; ROLLBACK_FAIL=0
+RES=()
+add() {
+  case "$1" in PASS) PASS=$((PASS+1));; WARN) WARN=$((WARN+1));; FAIL) FAIL=$((FAIL+1));; esac
+  RES+=("$1|$2|$3")
+  if [ "$JSON" -eq 0 ]; then printf '  [%-4s] %-22s %s\n' "$1" "$2" "$3"; fi
+  return 0
+}
+die() { echo "错误: $1" >&2; exit "${2:-1}"; }
+
+# 自动发现 PHP：--php > TVA_PHP > FRAMPP_HOME/bin/php > /opt/frampp/bin/php > PATH php
+if [ -z "$PHP_BIN" ]; then
+  if [ -n "${FRAMPP_HOME:-}" ] && [ -x "$FRAMPP_HOME/bin/php" ]; then
+    PHP_BIN="$FRAMPP_HOME/bin/php"
+  elif [ -x /opt/frampp/bin/php ]; then
+    PHP_BIN="/opt/frampp/bin/php"
+  else
+    PHP_BIN="$(command -v php 2>/dev/null || true)"
+  fi
+fi
+php_run() { [ -n "$PHP_BIN" ] && [ -x "$PHP_BIN" ] && "$PHP_BIN" "$@"; }
+
+backup_dirs() { ls -1d "$BACKUP_ROOT"/upgrade-* 2>/dev/null | sort; }
+json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+
+emit_json() { # status
+  printf '{"subsystem":"%s","status":"%s","prefix":"%s","pass":%d,"warn":%d,"fail":%d,"results":[' \
+    "$SUBSYSTEM" "$1" "$(json_escape "$PREFIX")" "$PASS" "$WARN" "$FAIL"
+  local first=1 r lvl key msg
+  for r in "${RES[@]}"; do
+    IFS='|' read -r lvl key msg <<<"$r"
+    [ "$first" -eq 0 ] && printf ','
+    first=0
+    printf '{"level":"%s","key":"%s","message":"%s"}' "$lvl" "$(json_escape "$key")" "$(json_escape "$msg")"
+  done
+  printf ']}\n'
+}
+
+# ---------- 只读：列出备份 ----------
+if [ "$LIST_BACKUPS" -eq 1 ]; then
+  [ -d "$BACKUP_ROOT" ] || { echo "（无备份目录：$BACKUP_ROOT）"; exit 0; }
+  echo "备份目录: $BACKUP_ROOT"
+  for d in $(backup_dirs); do
+    v="$(cat "$d/VERSION" 2>/dev/null || echo '-')"
+    sz="$(du -sh "$d" 2>/dev/null | awk '{print $1}')"
+    db="有"; [ -s "$d/state/transcoder.sqlite" ] || db="无"
+    printf '  %-28s 版本=%-10s 状态库=%s 大小=%s\n' "$(basename "$d")" "$v" "$db" "${sz:-?}"
+  done
+  exit 0
+fi
+
+[ "$(id -u)" -eq 0 ] || die "必须以 root 执行（安装/升级脚本约定）" 1
+
+# ---------- 前置检查（--check 与正式升级共用，只读）----------
+echo "== 升级检查：$SUBSYSTEM（$PREFIX）==" >&2
+
+if [ -f "$VERSION_FILE" ]; then add PASS version-current "当前版本 $(cat "$VERSION_FILE")"; else add FAIL version-current "缺少 $VERSION_FILE"; fi
+[ -d "$STATE_DIR" ] && add PASS state-dir "状态目录存在" || add FAIL state-dir "缺少 $STATE_DIR"
+[ -d "$LOG_DIR" ] && add PASS log-dir "日志目录存在" || add WARN log-dir "缺少 $LOG_DIR（将创建）"
+
+DIST_DIR=""
+TMP_DIST=""
+if [ -n "$FROM" ]; then
+  case "$FROM" in
+    *.tar.gz|*.tgz|*.tar)
+      TMP_DIST="$(mktemp -d /tmp/tva-upgrade-dist-XXXXXX)"
+      if tar -xzf "$FROM" -C "$TMP_DIST" 2>/dev/null || tar -xf "$FROM" -C "$TMP_DIST" 2>/dev/null; then
+        if [ -f "$TMP_DIST/VERSION" ]; then DIST_DIR="$TMP_DIST"
+        else first="$(find "$TMP_DIST" -maxdepth 1 -mindepth 1 -type d | head -1)"; DIST_DIR="$first"; fi
+      else
+        add FAIL dist "无法解包: $FROM"
+      fi
+      ;;
+    *)
+      [ -d "$FROM" ] && DIST_DIR="$FROM" || add FAIL dist "新版本路径不存在: $FROM"
+      ;;
+  esac
+else
+  if [ -z "$ROLLBACK_ID" ] && [ -z "$RESTORE_CHANNEL" ]; then add FAIL dist "缺少 --from（新版本目录或 tar.gz）"; fi
+fi
+
+if [ -n "$DIST_DIR" ] && [ -d "$DIST_DIR" ]; then
+  [ -f "$DIST_DIR/VERSION" ] && add PASS dist-version "新版本 $(cat "$DIST_DIR/VERSION")" || add FAIL dist-version "新版本缺少 VERSION 文件"
+  for d in $CODE_DIRS; do
+    [ -d "$DIST_DIR/$d" ] && add PASS "dist:$d" "包含 $d/" || add WARN "dist:$d" "不包含 $d/（保留旧目录）"
+  done
+fi
+
+if [ -f "$DB" ]; then
+  dbsz=$(stat -c %s "$DB" 2>/dev/null || echo 0)
+  need=$((dbsz * 2 / 1048576 + 256))
+  avail=$(df -Pm "$DATA_DIR" | awk 'NR==2{print $4}')
+  if [ "${avail:-0}" -ge "$need" ]; then add PASS disk "可用 ${avail}MB（需要约 ${need}MB）"
+  else add FAIL disk "可用 ${avail:-0}MB，不足（需要约 ${need}MB）"; fi
+else
+  add WARN disk "状态库不存在，跳过空间估算"
+fi
+
+if [ -n "$PHP_BIN" ] && [ -f "$DB" ]; then
+  r="$(php_run -r '$p=new PDO("sqlite:".$argv[1]); echo $p->query("PRAGMA quick_check")->fetchColumn();' "$DB" 2>&1)"
+  [ "$r" = "ok" ] && add PASS db-integrity "状态库 quick_check=ok" || add FAIL db-integrity "状态库检查异常: $r"
+else
+  [ -f "$DB" ] && add WARN db-integrity "无 PHP，跳过完整性检查" || add WARN db-integrity "状态库不存在（首次安装？）"
+fi
+
+if [ "$NO_SERVICE" -eq 1 ]; then
+  add WARN service "跳过服务停止/启动（--no-service）"
+elif [ -n "$STOP_CMD" ] && [ -n "$START_CMD" ]; then
+  add PASS service "使用自定义停止/启动命令"
+elif command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files "$SERVICE" 2>/dev/null | grep -q "$SERVICE"; then
+  add PASS service "使用 systemd: $SERVICE"
+else
+  add FAIL service "未安装 $SERVICE，也未提供 --stop-cmd/--start-cmd（可用 --no-service 手工管理）"
+fi
+
+if [ "$FAIL" -gt 0 ] && [ "$FORCE" -eq 0 ]; then
+  [ "$JSON" -eq 1 ] && emit_json "precondition-failed" || { echo; echo "汇总：PASS=$PASS WARN=$WARN FAIL=$FAIL"; echo "结论：前置条件不满足，未做任何改动"; }
+  [ -n "$TMP_DIST" ] && rm -rf "$TMP_DIST"
+  exit 4
+fi
+
+if [ "$CHECK" -eq 1 ]; then
+  [ "$JSON" -eq 1 ] && emit_json "ready" || { echo; echo "汇总：PASS=$PASS WARN=$WARN FAIL=$FAIL"; echo "结论：可以升级"; }
+  [ -n "$TMP_DIST" ] && rm -rf "$TMP_DIST"
+  exit 0
+fi
+
+# ---------- 服务控制 ----------
+svc_stop() {
+  [ "$NO_SERVICE" -eq 1 ] && return 0
+  if [ -n "$STOP_CMD" ]; then bash -c "$STOP_CMD" || return 1; return 0; fi
+  systemctl stop "$SERVICE" >/dev/null 2>&1
+}
+svc_start() {
+  [ "$NO_SERVICE" -eq 1 ] && return 0
+  if [ -n "$START_CMD" ]; then bash -c "$START_CMD" || return 1; return 0; fi
+  systemctl start "$SERVICE" >/dev/null 2>&1
+}
+
+# ---------- 备份 ----------
+make_backup() { # 成功 stdout 输出备份目录；失败返回 1
+  local ts bk err
+  ts="$(date +%Y%m%d-%H%M%S)"
+  bk="$BACKUP_ROOT/upgrade-$ts"
+  mkdir -p "$bk/state" || return 1
+
+  if [ -f "$DB" ]; then
+    err=""
+    if [ -n "$PHP_BIN" ]; then
+      err="$(php_run -r '
+        $p = new PDO("sqlite:" . $argv[1]);
+        $p->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+        $p->exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        @unlink($argv[2]);
+        $p->exec("VACUUM INTO " . $p->quote($argv[2]));
+      ' "$DB" "$bk/state/transcoder.sqlite" 2>&1)"
+    fi
+    if [ ! -s "$bk/state/transcoder.sqlite" ]; then
+      # VACUUM 不可用时退化为文件拷贝（WAL 已在上一步 checkpoint）
+      cp -f "$DB" "$bk/state/transcoder.sqlite" 2>/dev/null || true
+      [ -s "$bk/state/transcoder.sqlite" ] || { echo "状态库备份失败: $err" >&2; return 1; }
+      err="VACUUM 失败，已退化为文件拷贝"
+    fi
+    if [ -n "$PHP_BIN" ]; then
+      err="$(php_run -r '$p=new PDO("sqlite:".$argv[1]); if($p->query("PRAGMA quick_check")->fetchColumn()!=="ok"){echo "BAD";exit(1);}' "$bk/state/transcoder.sqlite" 2>&1)"
+      [ -s "$bk/state/transcoder.sqlite" ] || return 1
+      [ -z "$err" ] || { echo "备份副本校验失败: $err" >&2; return 1; }
+    fi
+  fi
+
+  if [ -d "$PREFIX/config" ]; then
+    tar -czf "$bk/config.tar.gz" -C "$PREFIX" config 2>/dev/null || return 1
+  fi
+
+  local code_list="" d
+  for d in $CODE_DIRS; do [ -d "$PREFIX/$d" ] && code_list="$code_list $d"; done
+  tar -czf "$bk/code.tar.gz" -C "$PREFIX" $code_list VERSION 2>/dev/null || return 1
+
+  cat "$VERSION_FILE" 2>/dev/null > "$bk/VERSION"
+  { git -C "$PREFIX" rev-parse HEAD 2>/dev/null || true; } > "$bk/GIT_REV"
+
+  local dbsha cfgsha codesha
+  dbsha="$(sha256sum "$bk/state/transcoder.sqlite" 2>/dev/null | awk '{print $1}')"
+  cfgsha="$(sha256sum "$bk/config.tar.gz" 2>/dev/null | awk '{print $1}')"
+  codesha="$(sha256sum "$bk/code.tar.gz" 2>/dev/null | awk '{print $1}')"
+  cat > "$bk/manifest.json" <<EOF
+{
+  "subsystem": "$SUBSYSTEM",
+  "created_at": "$(date -Is)",
+  "prefix": "$PREFIX",
+  "version": "$(cat "$bk/VERSION" 2>/dev/null)",
+  "db_bytes": $(stat -c %s "$bk/state/transcoder.sqlite" 2>/dev/null || echo 0),
+  "db_sha256": "$dbsha",
+  "config_sha256": "$cfgsha",
+  "code_sha256": "$codesha",
+  "tool": "upgrade.sh"
+}
+EOF
+  echo "$bk"
+  return 0
+}
+
+# ---------- 换代码 ----------
+# 只替换代码目录，config/ 与 var/ 原地不动；旧代码暂存 .upgrade-old-<ts>
+swap_code() { # $1=dist dir
+  local dist="$1" ts stage old
+  OLD_CODE_DIR=""
+  ts="$(date +%Y%m%d-%H%M%S)"
+  stage="$PREFIX/.upgrade-staging-$ts"
+  old="$PREFIX/.upgrade-old-$ts"
+  mkdir -p "$stage" "$old" || return 1
+
+  local d
+  for d in $CODE_DIRS; do
+    [ -d "$dist/$d" ] && { cp -a "$dist/$d" "$stage/$d" || { rm -rf "$stage" "$old"; return 1; }; }
+  done
+  if [ ! -d "$stage/bin" ] && [ ! -d "$stage/src" ]; then
+    rm -rf "$stage" "$old"
+    return 1
+  fi
+
+  if [ -d "$dist/config" ]; then
+    (cd "$dist" && find config -type f 2>/dev/null) | while read -r f; do
+      if [ ! -e "$PREFIX/$f" ]; then
+        mkdir -p "$PREFIX/$(dirname "$f")"
+        cp -a "$dist/$f" "$PREFIX/$f"
+      fi
+    done
+  fi
+
+  local x
+  for d in $CODE_DIRS; do
+    [ -d "$stage/$d" ] || continue
+    if [ -d "$PREFIX/$d" ] && ! mv "$PREFIX/$d" "$old/$d"; then
+      for x in $CODE_DIRS; do [ -d "$old/$x" ] && mv "$old/$x" "$PREFIX/$x"; done
+      rm -rf "$stage" "$old"
+      return 1
+    fi
+    if ! mv "$stage/$d" "$PREFIX/$d"; then
+      for x in $CODE_DIRS; do [ -d "$old/$x" ] && { rm -rf "$PREFIX/$x"; mv "$old/$x" "$PREFIX/$x"; }; done
+      rm -rf "$stage" "$old"
+      return 1
+    fi
+  done
+
+  [ -f "$PREFIX/VERSION" ] && cp -f "$PREFIX/VERSION" "$old/VERSION"
+  [ -f "$dist/VERSION" ] && cp -f "$dist/VERSION" "$PREFIX/VERSION"
+  rm -rf "$stage"
+  OLD_CODE_DIR="$old"
+  return 0
+}
+
+# ---------- 迁移 / 冒烟 / 健康 ----------
+run_migrate() {
+  if [ -n "$MIGRATE_CMD" ]; then bash -c "$MIGRATE_CMD"; return $?; fi
+  local cli="$PREFIX/bin/tvatask"
+  [ -f "$cli" ] || return 0
+  [ -n "$PHP_BIN" ] || return 1
+  php_run "$cli" init-db >/dev/null 2>&1
+}
+
+run_smoke() {
+  if [ -n "$SMOKE_CMD" ]; then bash -c "$SMOKE_CMD"; return $?; fi
+  local ok=0 here
+  here="$(cd "$(dirname "$0")" && pwd)"
+  if [ -x "$here/verify.sh" ]; then
+    "$here/verify.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" ${PORT:+--port "$PORT"} ${PHP_BIN:+--php "$PHP_BIN"} >/dev/null 2>&1 || ok=1
+  fi
+  local cli="$PREFIX/bin/tvatask"
+  if [ -f "$cli" ] && [ -n "$PHP_BIN" ]; then
+    php_run "$cli" doctor >/dev/null 2>&1 || ok=1
+  fi
+  return $ok
+}
+
+run_health() {
+  [ -n "$PORT" ] && command -v curl >/dev/null 2>&1 || return 0
+  local i code
+  for i in $(seq 1 "$HEALTH_WAIT"); do
+    code="$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$PORT/api/v1/health" 2>/dev/null || echo 000)"
+    [ "$code" = "200" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+prune_backups() {
+  local list n
+  list="$(backup_dirs)"
+  [ -z "$list" ] && return 0
+  n="$(echo "$list" | wc -l)"
+  [ "$n" -le "$KEEP" ] && return 0
+  echo "$list" | head -n "$((n - KEEP))" | while read -r old; do
+    rm -rf "$old"
+    [ "$JSON" -eq 0 ] && echo "  清理旧备份: $(basename "$old")"
+  done
+  return 0
+}
+
+cleanup_old_code() {
+  local d
+  for d in $(ls -1d "$PREFIX"/.upgrade-old-* 2>/dev/null); do
+    rm -rf "$d"
+  done
+  return 0
+}
+
+# ---------- 回滚 ----------
+do_rollback() { # $1=备份目录
+  local bk="$1" tmp="" d
+  echo "== 回滚到备份 $(basename "$bk") ==" >&2
+  ROLLBACK_FAIL=0
+  svc_stop || echo "  （停止服务失败，继续）" >&2
+
+  # 1) 代码：优先用备份里的 code.tar.gz（版本精确），否则退回 .upgrade-old-*
+  if [ -s "$bk/code.tar.gz" ]; then
+    tmp="$(mktemp -d /tmp/tva-rollback-code-XXXXXX)"
+    if tar -xzf "$bk/code.tar.gz" -C "$tmp" 2>/dev/null; then
+      local okc=1
+      for d in $CODE_DIRS; do
+        if [ -d "$tmp/$d" ]; then
+          rm -rf "$PREFIX/$d" && cp -a "$tmp/$d" "$PREFIX/$d" || okc=0
+        fi
+      done
+      [ -f "$tmp/VERSION" ] && cp -f "$tmp/VERSION" "$PREFIX/VERSION"
+      # 备份里没有 plugins（旧版无插件包）时移除升级装入的插件，避免回滚后残留不匹配插件；
+      # var/ 与 license.lic 不在此范围，始终保留。
+      if [ ! -d "$tmp/plugins" ] && [ -d "$PREFIX/plugins" ]; then
+        rm -rf "$PREFIX/plugins" && add PASS rollback-code "已移除升级装入的 plugins（备份中不存在）" \
+          || { add FAIL rollback-code "plugins 移除失败"; ROLLBACK_FAIL=1; }
+      fi
+      [ "$okc" -eq 1 ] && add PASS rollback-code "代码已恢复为 $(cat "$PREFIX/VERSION" 2>/dev/null || echo '?')" \
+                       || { add FAIL rollback-code "代码恢复不完整"; ROLLBACK_FAIL=1; }
+    else
+      add FAIL rollback-code "解包代码备份失败"
+      ROLLBACK_FAIL=1
+    fi
+    rm -rf "$tmp"
+  else
+    local old
+    old="$(ls -1d "$PREFIX"/.upgrade-old-* 2>/dev/null | sort | tail -1)"
+    if [ -n "$old" ] && [ -d "$old" ]; then
+      local okc=1
+      for d in $CODE_DIRS; do
+        [ -d "$old/$d" ] || continue
+        rm -rf "$PREFIX/$d" && mv "$old/$d" "$PREFIX/$d" || okc=0
+      done
+      [ -f "$old/VERSION" ] && cp -f "$old/VERSION" "$PREFIX/VERSION"
+      if [ ! -d "$old/plugins" ] && [ -d "$PREFIX/plugins" ]; then
+        rm -rf "$PREFIX/plugins" && add PASS rollback-code "已移除升级装入的 plugins（旧代码目录中不存在）" \
+          || { add FAIL rollback-code "plugins 移除失败"; ROLLBACK_FAIL=1; }
+      fi
+      [ "$okc" -eq 1 ] && add PASS rollback-code "代码已恢复为 $(cat "$PREFIX/VERSION" 2>/dev/null || echo '?')" \
+                       || { add FAIL rollback-code "代码回滚不完整"; ROLLBACK_FAIL=1; }
+    else
+      add FAIL rollback-code "备份里没有代码归档，也没有旧代码目录"
+      ROLLBACK_FAIL=1
+    fi
+  fi
+
+  # 2) 状态库
+  if [ -s "$bk/state/transcoder.sqlite" ]; then
+    mkdir -p "$STATE_DIR"
+    rm -f "$DB-wal" "$DB-shm"
+    cp -f "$bk/state/transcoder.sqlite" "$DB" && add PASS rollback-db "状态库已恢复（$(stat -c %s "$DB") 字节）" \
+      || { add FAIL rollback-db "状态库恢复失败"; ROLLBACK_FAIL=1; }
+  else
+    add WARN rollback-db "备份里没有状态库（仅恢复代码与配置）"
+  fi
+
+  # 3) 配置
+  if [ -s "$bk/config.tar.gz" ]; then
+    tmp="$(mktemp -d /tmp/tva-rollback-cfg-XXXXXX)"
+    if tar -xzf "$bk/config.tar.gz" -C "$tmp" 2>/dev/null && [ -d "$tmp/config" ]; then
+      mkdir -p "$PREFIX/config"
+      cp -a "$tmp/config/." "$PREFIX/config/" \
+        && add PASS rollback-config "配置已恢复" \
+        || { add FAIL rollback-config "配置恢复失败"; ROLLBACK_FAIL=1; }
+    else
+      add FAIL rollback-config "解包配置备份失败"
+      ROLLBACK_FAIL=1
+    fi
+    rm -rf "$tmp"
+  else
+    add WARN rollback-config "备份里没有配置"
+  fi
+
+  svc_start || echo "  （启动服务失败，请人工检查）" >&2
+  return "$ROLLBACK_FAIL"
+}
+
+# ---------- 分支：回滚 / 单频道恢复 ----------
+if [ -n "$ROLLBACK_ID" ]; then
+  BK="$ROLLBACK_ID"
+  [ -d "$BK" ] || BK="$BACKUP_ROOT/$ROLLBACK_ID"
+  [ -d "$BK" ] || die "备份不存在: $ROLLBACK_ID" 2
+  do_rollback "$BK" || { [ "$JSON" -eq 1 ] && emit_json "rollback-failed"; exit 3; }
+  if run_smoke; then add PASS smoke "回滚后冒烟通过"; else add FAIL smoke "回滚后冒烟失败"; fi
+  if [ "$JSON" -eq 1 ]; then emit_json "rolled-back"; else
+    echo; echo "汇总：PASS=$PASS WARN=$WARN FAIL=$FAIL"
+    echo "结论：已回滚到 $(cat "$PREFIX/VERSION" 2>/dev/null)（备份 $(basename "$BK")）"
+  fi
+  [ "$FAIL" -eq 0 ] && exit 0 || exit 1
+fi
+
+if [ -n "$RESTORE_CHANNEL" ]; then
+  BK="${BACKUP_ID:-$(backup_dirs | tail -1)}"
+  [ -d "$BK" ] || BK="$BACKUP_ROOT/$BK"
+  [ -d "$BK" ] || die "备份不存在: ${BACKUP_ID:-无可用备份}" 2
+  [ -s "$BK/config.tar.gz" ] || die "备份里没有 config.tar.gz" 2
+  tmp="$(mktemp -d /tmp/tva-restore-ch-XXXXXX)"
+  tar -xzf "$BK/config.tar.gz" -C "$tmp" || die "解包配置失败" 1
+  src="$tmp/config/tvlist/$RESTORE_CHANNEL.tvlist"
+  [ -f "$src" ] || { rm -rf "$tmp"; die "备份里没有频道 $RESTORE_CHANNEL" 1; }
+  echo "== 单频道回滚：$RESTORE_CHANNEL（备份 $(basename "$BK")）==" >&2
+  svc_stop || add WARN stop "停止服务失败（继续）"
+  mkdir -p "$PREFIX/config/tvlist"
+  cp -f "$src" "$PREFIX/config/tvlist/$RESTORE_CHANNEL.tvlist" \
+    && add PASS channel-file "tvlist 已恢复为备份内容" || add FAIL channel-file "写入失败"
+  rm -rf "$tmp"
+  if [ -f "$PREFIX/bin/tvatask" ] && [ -n "$PHP_BIN" ]; then
+    if php_run "$PREFIX/bin/tvatask" plan "$RESTORE_CHANNEL" --skip-preflight >/dev/null 2>&1; then
+      add PASS channel-plan "恢复后的配置能通过预检"
+    else
+      add FAIL channel-plan "恢复后的配置预检失败"
+    fi
+  fi
+  svc_start || add WARN start "启动服务失败"
+  if [ "$JSON" -eq 1 ]; then emit_json "channel-restored"; else
+    echo; echo "汇总：PASS=$PASS WARN=$WARN FAIL=$FAIL"
+  fi
+  [ "$FAIL" -eq 0 ] && exit 0 || exit 1
+fi
+
+# ---------- 正式升级 ----------
+echo "== 停止服务 ==" >&2
+if svc_stop; then
+  [ "$NO_SERVICE" -eq 1 ] && add WARN stop "未停止服务（--no-service）" || add PASS stop "服务已停止"
+else
+  add WARN stop "停止失败（继续）"
+fi
+sock="$(find "$DATA_DIR/var/run" -maxdepth 1 -name '*.sock' 2>/dev/null | head -1)"
+if [ -n "$sock" ]; then
+  for i in $(seq 1 "$LEASE_WAIT"); do [ -S "$sock" ] || break; sleep 1; done
+  [ -S "$sock" ] && add WARN lease "控制面 socket 仍存在（继续，启动时会重试）" || add PASS lease "控制面 socket 已释放"
+fi
+
+echo "== 备份 ==" >&2
+BK="$(make_backup)"
+if [ -z "$BK" ] || [ ! -d "$BK" ]; then
+  add FAIL backup "备份失败，已中止（未改动任何代码与数据）"
+  svc_start || true
+  [ "$JSON" -eq 1 ] && emit_json "aborted" || { echo; echo "汇总：PASS=$PASS WARN=$WARN FAIL=$FAIL"; }
+  exit 1
+fi
+add PASS backup "备份 $(basename "$BK")（状态库 $([ -s "$BK/state/transcoder.sqlite" ] && echo 有 || echo 无)，代码 $([ -s "$BK/code.tar.gz" ] && echo 有 || echo 无)，配置 $([ -s "$BK/config.tar.gz" ] && echo 有 || echo 无)）"
+
+echo "== 替换代码 ==" >&2
+if ! swap_code "$DIST_DIR"; then
+  add FAIL swap "代码替换失败，尝试回滚"
+  do_rollback "$BK" || true
+  [ "$JSON" -eq 1 ] && emit_json "rolled-back" || { echo; echo "汇总：PASS=$PASS WARN=$WARN FAIL=$FAIL"; }
+  exit 1
+fi
+NEWV="$(cat "$PREFIX/VERSION" 2>/dev/null || echo '?')"
+add PASS swap "代码已替换为新版本 $NEWV"
+
+echo "== 迁移 ==" >&2
+if run_migrate; then add PASS migrate "迁移/初始化完成"; else add FAIL migrate "迁移失败"; fi
+
+echo "== 冒烟 ==" >&2
+if [ "$FAIL" -eq 0 ] && run_smoke; then add PASS smoke "冒烟通过"; else add FAIL smoke "冒烟失败"; fi
+
+echo "== 启动服务 ==" >&2
+if [ "$NO_SERVICE" -eq 1 ]; then
+  add WARN start "未启动服务（--no-service），请手工启动"
+elif [ "$FAIL" -eq 0 ] && svc_start; then
+  add PASS start "服务已启动"
+  if [ -n "$PORT" ]; then
+    run_health && add PASS health "健康接口 200" || add FAIL health "健康接口未在时限内返回 200"
+  fi
+else
+  [ "$FAIL" -eq 0 ] && add FAIL start "启动失败"
+fi
+
+if [ "$FAIL" -gt 0 ]; then
+  if [ "$NO_ROLLBACK" -eq 1 ]; then
+    add WARN rollback "已要求不回滚；请人工处理"
+    [ "$JSON" -eq 1 ] && emit_json "failed" || { echo; echo "汇总：PASS=$PASS WARN=$WARN FAIL=$FAIL"; }
+    exit 1
+  fi
+  echo "== 自动回滚 ==" >&2
+  if ! do_rollback "$BK"; then
+    [ "$JSON" -eq 1 ] && emit_json "rollback-failed" || { echo; echo "汇总：PASS=$PASS WARN=$WARN FAIL=$FAIL"; echo "结论：回滚失败，需要人工介入"; }
+    exit 3
+  fi
+  if run_smoke; then add PASS smoke-after-rollback "回滚后冒烟通过"; else add WARN smoke-after-rollback "回滚后冒烟仍失败（原状态问题或备份不完整）"; fi
+  [ "$JSON" -eq 1 ] && emit_json "rolled-back" || { echo; echo "汇总：PASS=$PASS WARN=$WARN FAIL=$FAIL"; echo "结论：升级失败，已回滚到 $(cat "$PREFIX/VERSION" 2>/dev/null)"; }
+  exit 1
+fi
+
+cleanup_old_code
+prune_backups
+[ -n "$TMP_DIST" ] && rm -rf "$TMP_DIST"
+
+if [ "$JSON" -eq 1 ]; then
+  emit_json "upgraded"
+else
+  echo
+  echo "汇总：PASS=$PASS WARN=$WARN FAIL=$FAIL"
+  echo "结论：升级完成，新版本 $(cat "$PREFIX/VERSION" 2>/dev/null)（备份 $(basename "$BK")）"
+fi
+exit 0

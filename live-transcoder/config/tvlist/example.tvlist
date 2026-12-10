@@ -1,0 +1,13 @@
+#type transcode
+#enabled false
+#inputs.0.url rtsp://10.0.0.21/live/1
+#inputs.0.priority 10
+#outputs.0.name hls-high
+#outputs.0.type hls
+#outputs.0.profile h264-720
+#outputs.0.path /tmp/tva/example/high
+#outputs.0.segment 2
+#outputs.0.list 6
+#lifecycle.restartInterval 12h
+#quality.enabled false
+#preview.enabled false

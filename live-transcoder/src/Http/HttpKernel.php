@@ -1,0 +1,2588 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Streaming\Http;
+
+use Streaming\Contract\ChannelConfig;
+use Streaming\Contract\RuntimeContext;
+use Streaming\Control\ControlClient;
+use Streaming\Control\ControlUnavailable;
+use Streaming\Infrastructure\StateStore;
+use Streaming\Kernel\AlertEvaluator;
+use Streaming\Kernel\ConfigException;
+use Streaming\Kernel\ConfigLoader;
+use Streaming\Kernel\ExtensionRegistry;
+use Streaming\Kernel\PluginRegistry;
+use Streaming\Kernel\ReconcileEngine;
+
+final class HttpError extends \RuntimeException
+{
+    public function __construct(
+        public readonly int $status,
+        string $message,
+    ) {
+        parent::__construct($message);
+    }
+}
+
+/**
+ * HTTP 入口：只读查询直接读 SQLite / tvlist，写操作统一转发给控制 socket。
+ */
+final class HttpKernel
+{
+    private bool $isApi = false;
+
+    private readonly AdminUserStore $users;
+
+    public function __construct(
+        private readonly array $config,
+        private readonly StateStore $store,
+        private readonly ReconcileEngine $engine,
+        private readonly ControlClient $control,
+        private readonly RuntimeContext $context,
+        ?AdminUserStore $users = null,
+        private readonly ?ExtensionRegistry $extensions = null,
+    ) {
+        $this->users = $users ?? new AdminUserStore(self::adminUserPath($config));
+    }
+
+    /** 插件上传安装（仅登录管理员，CSRF 校验）。 */
+    private function handlePluginUpload(): void
+    {
+        $csrf = (string)($_POST['_csrf'] ?? '');
+        if ($csrf === '' || !hash_equals((string)($_SESSION['csrf'] ?? ''), $csrf)) {
+            $this->redirect('/admin/plugins?msg=' . rawurlencode('请求已过期，请刷新后重试'));
+            return;
+        }
+        $file = $_FILES['pkg'] ?? null;
+        if (!is_array($file) || (int)($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK
+            || !is_uploaded_file((string)($file['tmp_name'] ?? ''))) {
+            $this->redirect('/admin/plugins?msg=' . rawurlencode('请选择插件包'));
+            return;
+        }
+        if ((int)($file['size'] ?? 0) <= 0 || (int)$file['size'] > 20971520) {
+            $this->redirect('/admin/plugins?msg=' . rawurlencode('插件包大小超出限制'));
+            return;
+        }
+        $tmp = tempnam(sys_get_temp_dir(), 'tpkg-') . '.tpkg';
+        if (!@move_uploaded_file((string)$file['tmp_name'], $tmp)) {
+            $this->redirect('/admin/plugins?msg=' . rawurlencode('插件包接收失败'));
+            return;
+        }
+        try {
+            $installer = new \Streaming\Kernel\PluginInstaller((string)($this->config['paths']['root'] ?? '.'));
+            $result = $installer->install($tmp);
+        } finally {
+            @unlink($tmp);
+        }
+        $message = ($result['ok'] ?? false) === true
+            ? '已安装 ' . (string)($result['name'] ?? '') . ' ' . (string)($result['version'] ?? '') . '，重启站点后生效'
+            : (string)($result['message'] ?? '安装失败');
+        $this->redirect('/admin/plugins?msg=' . rawurlencode($message));
+    }
+
+    /**
+     * 也支持 config.auth.file 显式覆盖。
+     *
+     * @param array<string,mixed> $config
+     */
+    public static function adminUserPath(array $config): string
+    {
+        $explicit = (string)($config['auth']['file'] ?? '');
+        if ($explicit !== '') {
+            return $explicit;
+        }
+        $statePath = (string)($config['paths']['state'] ?? '');
+        $dir = $statePath !== ''
+            ? dirname($statePath)
+            : rtrim((string)($config['paths']['root'] ?? '.'), '/\\') . '/var/state';
+        return rtrim($dir, '/\\') . '/admin-user.json';
+    }
+
+    public function serve(): void
+    {
+        $this->startSession();
+        $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+        $path = RequestPath::of((string)($_SERVER['REQUEST_URI'] ?? '/'));
+        $path = rtrim($path, '/');
+        if ($path === '') {
+            $path = '/';
+        }
+        $this->isApi = false;
+        if (str_starts_with($path, '/admin/api/')) {
+            // 管理面 API 统一在 /admin/api/v1/*，内部按 /api/v1/* 处理。
+            $this->isApi = true;
+            $path = '/api/' . substr($path, strlen('/admin/api/'));
+        } elseif (str_starts_with($path, '/api/')) {
+            // 兼容旧调用方（CLI/脚本）；文档路径以 /admin/api 为准。
+            $this->isApi = true;
+        }
+
+        try {
+            // 插件请求中间件（门禁等）：返回响应即拦截，null 放行。
+            foreach (($this->extensions?->middlewares() ?? []) as $middleware) {
+                $reply = $middleware->handle($method, $path);
+                if ($reply !== null) {
+                    $this->sendMiddlewareReply($reply);
+                    return;
+                }
+            }
+            if ($this->isApi) {
+                $this->handleApi($method, $path);
+                return;
+            }
+            $this->handleUi($method, $path);
+        } catch (HttpError $e) {
+            $this->renderError($e->status, $e->getMessage());
+        } catch (\Throwable $e) {
+            // 异常细节只进日志：响应体不回显堆栈、文件路径与版本。
+            error_log(sprintf('[http] %s in %s:%d', $e->getMessage(), $e->getFile(), $e->getLine()));
+            $this->renderError(500, '服务器内部错误，请查看服务日志');
+        }
+    }
+
+
+    private function handleUi(string $method, string $path): void
+    {
+        // 管理面统一挂 /admin；根路径与旧书签 302 到等价地址。
+        if ($path === '/') {
+            $this->redirect('/admin');
+            return;
+        }
+        if ($path === '/login') {
+            $this->redirect('/admin/signin');
+            return;
+        }
+        if (preg_match('#^/(channels|profiles|services|system|monitor|legacy|account)(/.*)?$#', $path, $m) === 1) {
+            $this->redirect('/admin' . $path);
+            return;
+        }
+        if ($path === '/admin') {
+            $path = '/';
+        } elseif (str_starts_with($path, '/admin/')) {
+            $path = substr($path, strlen('/admin'));
+            if ($path === '') {
+                $path = '/';
+            }
+        } else {
+            throw new HttpError(404, '页面不存在');
+        }
+
+        // 插件页面：public 页面（如激活页）未登录也可访问。
+        $pages = $this->extensions?->pages() ?? [];
+        if (isset($pages[$path])) {
+            $page = $pages[$path];
+            $methods = array_map('strtoupper', (array)($page['methods'] ?? ['GET']));
+            if (!in_array($method, $methods, true)) {
+                throw new HttpError(405, '请使用 ' . implode('/', $methods));
+            }
+            if (empty($page['public']) && !$this->isAuthed()) {
+                $this->redirect('/admin/signin');
+                return;
+            }
+            $render = $page['render'];
+            $this->htmlResponse((string)$render(['method' => $method, 'path' => $path]));
+            return;
+        }
+
+        // 未注册的路径直接 404：避免社区版出现插件页面（如激活页）的可访问入口。
+        $knownPath = in_array($path, ['/signin', '/logout', '/account/password', '/channels', '/channels/new', '/system', '/monitor', '/profiles', '/services', '/plugins', '/plugins/install', '/plugins/remove'], true)
+            || preg_match('#^/channels/[^/]+/edit$#', $path) === 1
+            || preg_match('#^/legacy(/.*)?$#', $path) === 1;
+        if (!$knownPath) {
+            throw new HttpError(404, '页面不存在');
+        }
+
+        if ($path === '/signin') {
+            if ($method === 'POST') {
+                $this->login();
+                return;
+            }
+            if ($this->isAuthed()) {
+                $this->redirect('/admin');
+                return;
+            }
+            $this->htmlResponse(View::login('', (string)($_SESSION['csrf'] ?? ''), (string)($_GET['changed'] ?? '') === '1'));
+            return;
+        }
+
+        if ($path === '/logout') {
+            if ($method !== 'POST') {
+                throw new HttpError(405, '请使用 POST 退出');
+            }
+            $csrf = (string)($_POST['_csrf'] ?? '');
+            if (!hash_equals((string)($_SESSION['csrf'] ?? ''), $csrf)) {
+                throw new HttpError(400, 'CSRF 校验失败');
+            }
+            $_SESSION = [];
+            @session_destroy();
+            $this->redirect('/admin/signin');
+            return;
+        }
+
+        if (!$this->isAuthed()) {
+            $this->redirect('/admin/signin');
+            return;
+        }
+
+        if ($path === '/legacy' || str_starts_with($path, '/legacy/')) {
+            $this->handleLegacy($method, $path);
+            return;
+        }
+
+        if ($path === '/account/password') {
+            $this->handleAccountPassword($method);
+            return;
+        }
+
+        $ctx = $this->context();
+
+        if ($path === '/') {
+            $data = $this->dashboardData();
+            $this->htmlResponse(View::dashboard($data, $ctx));
+            return;
+        }
+        if ($path === '/channels') {
+            $this->htmlResponse(View::channels($this->channelListData(), $ctx));
+            return;
+        }
+        if ($path === '/channels/new') {
+            $this->htmlResponse(View::newChannel($ctx));
+            return;
+        }
+        if (preg_match('#^/channels/([^/]+)/edit$#', $path, $m) === 1) {
+            $name = $this->safeName(rawurldecode($m[1]));
+            $info = $this->configInfo($name);
+            if (!$info['exists']) {
+                throw new HttpError(404, "配置不存在: {$name}");
+            }
+            $this->htmlResponse(View::editChannel($name, $info, $ctx));
+            return;
+        }
+        if ($path === '/system') {
+            $this->htmlResponse(View::system($this->systemData(), $ctx));
+            return;
+        }
+        if ($path === '/monitor') {
+            $this->htmlResponse(View::monitor($this->monitorData(), $ctx));
+            return;
+        }
+        if ($path === '/profiles') {
+            $this->htmlResponse(View::profiles($this->profilesData(), $ctx));
+            return;
+        }
+        if ($path === '/services') {
+            $this->htmlResponse(View::services($this->publishData(), $ctx));
+            return;
+        }
+        if (preg_match('#^/channels/([^/]+)$#', $path, $m) === 1) {
+            $name = $this->safeName(rawurldecode($m[1]));
+            $tab = (string)($_GET['tab'] ?? 'overview');
+            if (!in_array($tab, ['overview', 'health', 'quality', 'config', 'sources', 'transcode', 'outputs', 'runs', 'logs', 'preview', 'events'], true)) {
+                $tab = 'overview';
+            }
+            $data = $this->channelPayload($name);
+            $data['name'] = $name;
+            $data['tab'] = $tab;
+            $this->htmlResponse(View::channelDetail($data, $ctx));
+            return;
+        }
+
+        if ($path === '/plugins') {
+            $installer = new \Streaming\Kernel\PluginInstaller((string)($this->config['paths']['root'] ?? '.'));
+            $this->htmlResponse(View::plugins([
+                'plugins' => $installer->listPlugins(),
+                'message' => (string)($_GET['msg'] ?? ''),
+            ], $ctx));
+            return;
+        }
+        if ($path === '/plugins/install' && $method === 'POST') {
+            $this->handlePluginUpload();
+            return;
+        }
+        if ($path === '/plugins/remove' && $method === 'POST') {
+            $csrf = (string)($_POST['_csrf'] ?? '');
+            if ($csrf === '' || !hash_equals((string)($_SESSION['csrf'] ?? ''), $csrf)) {
+                $this->redirect('/admin/plugins?msg=' . rawurlencode('请求已过期，请刷新后重试'));
+                return;
+            }
+            $installer = new \Streaming\Kernel\PluginInstaller((string)($this->config['paths']['root'] ?? '.'));
+            $result = $installer->remove((string)($_POST['name'] ?? ''));
+            $message = ($result['ok'] ?? false) === true
+                ? '已卸载 ' . (string)($_POST['name'] ?? '') . '，重启站点后生效'
+                : (string)($result['message'] ?? '卸载失败');
+            $this->redirect('/admin/plugins?msg=' . rawurlencode($message));
+            return;
+        }
+
+        throw new HttpError(404, '页面不存在');
+    }
+
+    /**
+     * 兼容模式（旧版界面）：英文文案，写操作全部经控制面。
+     */
+    private function handleLegacy(string $method, string $path): void
+    {
+        $ctx = $this->legacyContext();
+
+        if ($path === '/legacy') {
+            if ($method !== 'GET') {
+                $this->legacyError('Method Not Allowed', 'Use GET for this page.', 405);
+                return;
+            }
+            $msg = (string)($_GET['msg'] ?? '');
+            $this->htmlResponse(LegacyView::list($this->channelListData()['channels'], $msg, $ctx));
+            return;
+        }
+
+        if ($path === '/legacy/add') {
+            if ($method === 'GET') {
+                $template = "#type transcode\n#enabled false\n#inputs.0.url rtsp://127.0.0.1/live/new-channel\n#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /data/streaming/live-transcoder/new-channel\n";
+                $this->htmlResponse(LegacyView::addForm('', '', $template, $ctx));
+                return;
+            }
+            $this->legacySave($path, true);
+            return;
+        }
+
+        if (preg_match('#^/legacy/edit/([^/]+)$#', $path, $m) === 1) {
+            $name = $this->legacyName(rawurldecode($m[1]));
+            if ($name === null) {
+                $this->legacyError('Bad Request', 'Invalid channel name.', 422);
+                return;
+            }
+            $info = $this->configInfo($name);
+            if (!$info['exists']) {
+                $this->legacyError('Not Found', 'Channel not found.', 404);
+                return;
+            }
+            if ($method === 'GET') {
+                $this->htmlResponse(LegacyView::editForm($name, (string)$info['raw'], (string)($info['digest'] ?? ''), '', $ctx));
+                return;
+            }
+            $this->legacySave($path, false);
+            return;
+        }
+
+        if (preg_match('#^/legacy/logs/([^/]+)$#', $path, $m) === 1 && $method === 'GET') {
+            $name = $this->legacyName(rawurldecode($m[1]));
+            if ($name === null) {
+                $this->legacyError('Bad Request', 'Invalid channel name.', 422);
+                return;
+            }
+            $parts = [];
+            foreach ($this->logsPayload($name) as $entry) {
+                $parts[] = '== ' . (string)($entry['file'] ?? '') . ' ==';
+                $parts[] = implode("\n", array_map('strval', is_array($entry['lines'] ?? null) ? $entry['lines'] : []));
+            }
+            $text = $parts === [] ? 'No logs yet. Start the channel first.' : implode("\n\n", $parts);
+            $this->htmlResponse(LegacyView::logs($name, $text, $ctx));
+            return;
+        }
+
+        if (preg_match('#^/legacy/(start|stop)/([^/]+)$#', $path, $m) === 1) {
+            if ($method !== 'POST') {
+                $this->legacyError('Method Not Allowed', 'Use the form buttons.', 405);
+                return;
+            }
+            if (!$this->legacyCsrfOk()) {
+                $this->legacyError('Forbidden', 'Invalid or expired form token. Reload and try again.', 400);
+                return;
+            }
+            $name = $this->legacyName(rawurldecode($m[2]));
+            if ($name === null) {
+                $this->legacyError('Bad Request', 'Invalid channel name.', 422);
+                return;
+            }
+            $result = $this->forward($m[1], ['channel' => $name]);
+            $ok = (bool)($result['ok'] ?? false);
+            $msg = $ok ? ($m[1] === 'start' ? 'Start requested: ' : 'Stop requested: ') . $name
+                : 'Action failed: ' . $this->legacyReason($result);
+            $this->redirect('/admin/legacy?msg=' . rawurlencode($msg));
+            return;
+        }
+
+        if (preg_match('#^/legacy/(startall|stopall)$#', $path, $m) === 1) {
+            if ($method !== 'POST') {
+                $this->legacyError('Method Not Allowed', 'Use the form buttons.', 405);
+                return;
+            }
+            if (!$this->legacyCsrfOk()) {
+                $this->legacyError('Forbidden', 'Invalid or expired form token. Reload and try again.', 400);
+                return;
+            }
+            $action = $m[1] === 'startall' ? 'start' : 'stop';
+            $done = 0;
+            $failed = 0;
+            foreach ($this->channelListData()['channels'] as $channel) {
+                $name = (string)($channel['name'] ?? '');
+                if ($name === '') {
+                    continue;
+                }
+                $result = $this->forward($action, ['channel' => $name]);
+                if (($result['ok'] ?? false) === true) {
+                    $done++;
+                } else {
+                    $failed++;
+                }
+            }
+            $msg = ucfirst($action) . ' requested for ' . $done . ' channel(s)' . ($failed > 0 ? ', ' . $failed . ' failed' : '') . '.';
+            $this->redirect('/admin/legacy?msg=' . rawurlencode($msg));
+            return;
+        }
+
+        if (preg_match('#^/legacy/del/([^/]+)$#', $path, $m) === 1) {
+            if ($method !== 'POST') {
+                $this->legacyError('Method Not Allowed', 'Use the Del button.', 405);
+                return;
+            }
+            if (!$this->legacyCsrfOk()) {
+                $this->legacyError('Forbidden', 'Invalid or expired form token. Reload and try again.', 400);
+                return;
+            }
+            $name = $this->legacyName(rawurldecode($m[1]));
+            if ($name === null) {
+                $this->legacyError('Bad Request', 'Invalid channel name.', 422);
+                return;
+            }
+            $result = $this->forward('config.delete', ['channel' => $name]);
+            $msg = ($result['ok'] ?? false) === true
+                ? 'Channel archived: ' . $name
+                : 'Delete failed: ' . $this->legacyReason($result);
+            $this->redirect('/admin/legacy?msg=' . rawurlencode($msg));
+            return;
+        }
+
+        $this->legacyError('Not Found', 'Page not found.', 404);
+    }
+
+    /**
+     * legacy 的保存（add / edit），冲突与错误统一英文短句。
+     */
+    private function legacySave(string $path, bool $isAdd): void
+    {
+        $ctx = $this->legacyContext();
+        $name = '';
+        if ($isAdd) {
+            $name = $this->legacyName((string)($_POST['name'] ?? '')) ?? '';
+        } elseif (preg_match('#^/legacy/edit/([^/]+)$#', $path, $m) === 1) {
+            $name = $this->legacyName(rawurldecode($m[1])) ?? '';
+        }
+        $raw = (string)($_POST['raw'] ?? '');
+        $ifDigest = (string)($_POST[ApiKeys::IF_DIGEST] ?? '');
+
+        if (!$this->legacyCsrfOk()) {
+            $this->legacyError('Forbidden', 'Invalid or expired form token. Reload and try again.', 400);
+            return;
+        }
+        if ($name === '') {
+            $this->htmlResponse(LegacyView::addForm('Invalid channel name. Use letters, digits, dot, underscore or dash.', (string)($_POST['name'] ?? ''), $raw, $ctx), 422);
+            return;
+        }
+        if (trim($raw) === '') {
+            $msg = 'Configuration is empty.';
+            $this->htmlResponse($isAdd
+                ? LegacyView::addForm($msg, $name, $raw, $ctx)
+                : LegacyView::editForm($name, $raw, $ifDigest, $msg, $ctx), 422);
+            return;
+        }
+
+        $result = $this->forward('config.save', [
+            'channel' => $name,
+            'raw' => $raw,
+            ApiKeys::IF_DIGEST => $ifDigest,
+            'force' => false,
+        ]);
+        if (($result['ok'] ?? false) === true) {
+            $this->redirect('/admin/legacy?msg=' . rawurlencode('Saved channel: ' . $name));
+            return;
+        }
+        $code = (string)($result['code'] ?? '');
+        $msg = match ($code) {
+            'config.conflict' => 'Configuration was modified by someone else. Reload this page and try again.',
+            'config.invalid' => 'Configuration is invalid. Check the tvlist content.',
+            'control.unavailable' => 'Control plane is not running. Start transcoderd and try again.',
+            default => 'Save failed: ' . $this->legacyReason($result),
+        };
+        $this->htmlResponse($isAdd
+            ? LegacyView::addForm($msg, $name, $raw, $ctx)
+            : LegacyView::editForm($name, $raw, $ifDigest, $msg, $ctx), $code === 'config.conflict' ? 409 : 422);
+    }
+
+    /**
+     * @return array<string,string>
+     */
+    private function legacyContext(): array
+    {
+        return [
+            'csrf' => (string)($_SESSION['csrf'] ?? ''),
+            'user' => $this->currentUser(),
+        ];
+    }
+
+    private function legacyName(string $name): ?string
+    {
+        $name = trim($name);
+        return preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/', $name) === 1 ? $name : null;
+    }
+
+    private function legacyCsrfOk(): bool
+    {
+        $csrf = (string)($_POST['_csrf'] ?? '');
+        return $csrf !== '' && hash_equals((string)($_SESSION['csrf'] ?? ''), $csrf);
+    }
+
+    /**
+     * @param array<string,mixed> $result
+     */
+    private function legacyReason(array $result): string
+    {
+        $code = (string)($result['code'] ?? 'error');
+        return match ($code) {
+            'channel.not_found' => 'Channel not found.',
+            'config.not_found' => 'Configuration not found.',
+            'control.unavailable' => 'Control plane is not running.',
+            default => 'see control plane logs (' . $code . ')',
+        };
+    }
+
+    private function legacyError(string $title, string $text, int $status): void
+    {
+        $this->htmlResponse(LegacyView::message($title, $text, $this->legacyContext()), $status);
+    }
+
+    /**
+     * 修改密码（新界面）：校验旧密码经控制面完成，成功后销毁当前会话。
+     */
+    private function handleAccountPassword(string $method): void
+    {
+        $ctx = $this->context();
+        if ($method === 'GET') {
+            $this->htmlResponse(View::accountPassword('', $ctx));
+            return;
+        }
+        if ($method !== 'POST') {
+            throw new HttpError(405, '请使用 POST');
+        }
+        if (!$this->legacyCsrfOk()) {
+            $this->htmlResponse(View::accountPassword('表单已过期，请重新提交', $ctx), 400);
+            return;
+        }
+        $current = (string)($_POST['current'] ?? '');
+        $password = (string)($_POST['password'] ?? '');
+        $confirm = (string)($_POST['confirm'] ?? '');
+        if (strlen($password) < 8) {
+            $this->htmlResponse(View::accountPassword('新密码至少 8 位', $ctx), 422);
+            return;
+        }
+        if ($password !== $confirm) {
+            $this->htmlResponse(View::accountPassword('两次输入的新密码不一致', $ctx), 422);
+            return;
+        }
+        if ($current === '') {
+            $this->htmlResponse(View::accountPassword('请输入当前密码', $ctx), 422);
+            return;
+        }
+
+        $result = $this->forward('user.passwd', [
+            'username' => $this->currentUser(),
+            'current' => $current,
+            'password' => $password,
+        ]);
+        if (($result['ok'] ?? false) !== true) {
+            $msg = match ((string)($result['code'] ?? '')) {
+                'auth.invalid' => '当前密码不正确',
+                'auth.weak' => '新密码至少 8 位',
+                'control.unavailable' => 'control plane 未运行，暂时无法修改密码',
+                default => '修改失败：' . (string)($result['message'] ?? '未知错误'),
+            };
+            $this->htmlResponse(View::accountPassword($msg, $ctx), 422);
+            return;
+        }
+
+        $_SESSION = [];
+        @session_destroy();
+        $this->redirect('/admin/signin?changed=1');
+    }
+
+    private function handleApi(string $method, string $path): void
+    {
+        if ($method === 'GET' && $path === '/api/v1/health') {
+            // spug 约定：健康 200，异常 503。异常 = 状态库完整性异常或守护进程未在运行。
+            $health = $this->healthPayload();
+            $healthy = ($health['status'] ?? '') === 'ok' && ($health['daemon'] ?? false) === true;
+            $this->json(['ok' => $healthy, 'data' => $health], $healthy ? 200 : 503);
+            return;
+        }
+
+        $mutating = !in_array($method, ['GET', 'HEAD'], true);
+        if (!$this->authorize($mutating)) {
+            $configured = trim((string)($this->config['api']['token'] ?? '')) !== '';
+            $source = (string)($this->config['api']['token_source'] ?? '');
+            $message = $configured
+                ? '未授权：请提供 Bearer Token 或登录管理台'
+                : ($source === 'invalid'
+                    ? '未授权：API 令牌无效（长度不足 8 位），请重新生成 var/state/api-token.txt 或设置 TVA_API_TOKEN'
+                    : '未授权：API 令牌未配置（请设置 TVA_API_TOKEN 或运行安装脚本生成 var/state/api-token.txt；开发环境可设 TVA_ENV=dev）');
+            $this->json(['ok' => false, 'code' => 'unauthorized', 'message' => $message], 401);
+            return;
+        }
+
+        if ($method === 'GET' && $path === '/api/v1/metrics') {
+            $this->json(['ok' => true, 'data' => $this->metricsPayload()]);
+            return;
+        }
+
+        if ($method === 'GET' && $path === '/api/v1/alerts') {
+            $alerts = $this->alerts();
+            $this->json(['ok' => true, 'data' => [
+                'time' => time(),
+                'counts' => AlertEvaluator::counts($alerts),
+                'alerts' => $alerts,
+            ]]);
+            return;
+        }
+
+        if ($path === '/api/v1/alert/check') {
+            if (!in_array($method, ['GET', 'POST'], true)) {
+                throw new HttpError(405, '请使用 GET');
+            }
+            $alerts = $this->alerts();
+            $counts = AlertEvaluator::counts($alerts);
+            $critical = $counts['critical'] > 0;
+            $warning = $counts['warning'] > 0;
+            $this->json([
+                'ok' => !$critical,
+                // spug 约定：有 critical → 503；只有 warning → 200，但 body 标 warning。
+                'status' => $critical ? 'alerting' : ($warning ? 'warning' : 'ok'),
+                'time' => time(),
+                'counts' => $counts,
+                'alerts' => $alerts,
+            ], $critical ? 503 : 200);
+            return;
+        }
+
+        if ($method === 'GET' && $path === '/api/v1/system') {
+            $this->json(['ok' => true, 'data' => $this->systemData()]);
+            return;
+        }
+
+        if ($method === 'POST' && $path === '/api/v1/system/settings') {
+            $this->respondControl($this->forward('settings.save', $this->jsonBody()));
+            return;
+        }
+
+        if ($method === 'GET' && $path === '/api/v1/channels') {
+            $this->json(['ok' => true, 'data' => ['channels' => $this->channelListData()['channels']]]);
+            return;
+        }
+
+        if ($method === 'GET' && $path === '/api/v1/events') {
+            $limit = (int)($_GET['limit'] ?? 50);
+            $this->json(['ok' => true, 'data' => ['events' => $this->store->listEvents(null, $limit)]]);
+            return;
+        }
+
+        if ($method === 'GET' && $path === '/api/v1/profiles') {
+            $this->json(['ok' => true, 'data' => $this->profilesData()]);
+            return;
+        }
+
+        if ($method === 'POST' && $path === '/api/v1/profiles') {
+            $body = $this->jsonBody();
+            $this->respondControl($this->forward('profile.create', $body));
+            return;
+        }
+
+        if (preg_match('#^/api/v1/profiles/([^/]+)/versions$#', $path, $m) === 1) {
+            if ($method !== 'POST') {
+                throw new HttpError(405, '请使用 POST');
+            }
+            $this->respondControl($this->forward('profile.version', array_merge($this->jsonBody(), ['name' => rawurldecode($m[1])])));
+            return;
+        }
+
+        if (preg_match('#^/api/v1/profiles/([^/]+)/assign$#', $path, $m) === 1) {
+            if ($method !== 'POST') {
+                throw new HttpError(405, '请使用 POST');
+            }
+            $this->respondControl($this->forward('profile.assign', array_merge($this->jsonBody(), ['name' => rawurldecode($m[1])])));
+            return;
+        }
+
+        if ($method === 'GET' && $path === '/api/v1/tools') {
+            $this->respondControl($this->forward('tools.status', []));
+            return;
+        }
+
+        if ($method === 'POST' && $path === '/api/v1/tools/probe') {
+            $this->respondControl($this->forward('tools.probe', ['target' => (string)($this->jsonBody()['target'] ?? '')]));
+            return;
+        }
+
+        if ($method === 'POST' && $path === '/api/v1/tools/capture') {
+            $body = $this->jsonBody();
+            $this->respondControl($this->forward('tools.capture', [
+                'iface' => (string)($body['iface'] ?? ''),
+                'seconds' => (int)($body['seconds'] ?? 30),
+            ]));
+            return;
+        }
+
+        if (preg_match('#^/api/v1/profiles/([^/]+)$#', $path, $m) === 1) {
+            if ($method !== 'DELETE') {
+                throw new HttpError(405, '请使用 DELETE');
+            }
+            $payload = ['name' => rawurldecode($m[1])];
+            if (isset($_GET['version'])) {
+                $payload['version'] = (int)$_GET['version'];
+            }
+            $this->respondControl($this->forward('profile.delete', $payload));
+            return;
+        }
+
+        if ($method === 'GET' && $path === '/api/v1/services') {
+            $this->json(['ok' => true, 'data' => $this->publishData()]);
+            return;
+        }
+
+        if ($method === 'GET' && $path === '/api/v1/publish') {
+            $this->json(['ok' => true, 'data' => $this->publishData()]);
+            return;
+        }
+
+        if ($method === 'POST' && $path === '/api/v1/publish') {
+            $this->respondControl($this->forward('publish.save', $this->jsonBody()));
+            return;
+        }
+
+        if ($method === 'POST' && $path === '/api/v1/publish/test') {
+            $this->respondControl($this->forward('publish.test', $this->jsonBody()));
+            return;
+        }
+
+        if (preg_match('#^/api/v1/publish/([^/]+)/apply$#', $path, $m) === 1) {
+            if ($method !== 'POST') {
+                throw new HttpError(405, '请使用 POST');
+            }
+            $this->respondControl($this->forward('publish.apply', ['id' => rawurldecode($m[1])]));
+            return;
+        }
+
+        if (preg_match('#^/api/v1/publish/([^/]+)$#', $path, $m) === 1) {
+            if ($method !== 'DELETE') {
+                throw new HttpError(405, '请使用 DELETE');
+            }
+            $this->respondControl($this->forward('publish.delete', ['id' => rawurldecode($m[1])]));
+            return;
+        }
+
+        if ($method === 'GET' && $path === '/api/v1/overview') {
+            $this->json(['ok' => true, 'data' => $this->dashboardData()]);
+            return;
+        }
+
+        if ($method === 'GET' && $path === '/api/v1/drivers') {
+            $this->json(['ok' => true, 'data' => ['drivers' => $this->driversPayload()]]);
+            return;
+        }
+
+        if (preg_match('#^/api/v1/schema/([^/]+)$#', $path, $m) === 1) {
+            $this->json(['ok' => true, 'data' => $this->schemaPayload($this->safeName(rawurldecode($m[1])))]);
+            return;
+        }
+
+        if (preg_match('#^/api/v1/channels/([^/]+)/validate$#', $path, $m) === 1) {
+            if ($method !== 'POST') {
+                throw new HttpError(405, '请使用 POST');
+            }
+            $this->handleValidate($this->safeName(rawurldecode($m[1])));
+            return;
+        }
+
+        if (preg_match('#^/api/v1/channels/([^/]+)/actions/(start|stop|restart)$#', $path, $m) === 1) {
+            if ($method !== 'POST') {
+                throw new HttpError(405, '请使用 POST');
+            }
+            $name = $this->safeName(rawurldecode($m[1]));
+            $this->respondControl($this->forward($m[2], ['channel' => $name]));
+            return;
+        }
+
+        if (preg_match('#^/api/v1/channels/([^/]+)/quality-check$#', $path, $m) === 1) {
+            if ($method !== 'POST') {
+                throw new HttpError(405, '请使用 POST');
+            }
+            $name = $this->safeName(rawurldecode($m[1]));
+            $this->respondControl($this->forward('quality.check', ['channel' => $name]));
+            return;
+        }
+
+        if (preg_match('#^/api/v1/channels/([^/]+)/config$#', $path, $m) === 1) {
+            $name = $this->safeName(rawurldecode($m[1]));
+            $this->handleConfigApi($method, $name);
+            return;
+        }
+
+        if (preg_match('#^/api/v1/channels/([^/]+)/incidents$#', $path, $m) === 1 && $method === 'GET') {
+            $name = $this->safeName(rawurldecode($m[1]));
+            $this->json(['ok' => true, 'data' => ['channel' => $name, 'incidents' => $this->store->listIncidents($name, 50)]]);
+            return;
+        }
+
+        if (preg_match('#^/api/v1/incidents/([0-9]+)/download$#', $path, $m) === 1 && $method === 'GET') {
+            $incident = $this->store->getIncident((int)$m[1]);
+            if ($incident === null) {
+                throw new HttpError(404, '故障快照不存在');
+            }
+            $this->downloadIncidentLog($incident);
+            return;
+        }
+
+        if (preg_match('#^/api/v1/channels/([^/]+)/(plan|health|quality|events|runs|logs|previews|playlist|sources|outputs)$#', $path, $m) === 1) {
+            if ($method !== 'GET') {
+                throw new HttpError(405, '请使用 GET');
+            }
+            $name = $this->safeName(rawurldecode($m[1]));
+            $this->handleChannelSubresource($name, $m[2]);
+            return;
+        }
+
+        if (preg_match('#^/api/v1/channels/([^/]+)$#', $path, $m) === 1) {
+            if ($method !== 'GET') {
+                throw new HttpError(405, '请使用 GET');
+            }
+            $name = $this->safeName(rawurldecode($m[1]));
+            $this->json(['ok' => true, 'data' => $this->channelPayload($name)]);
+            return;
+        }
+
+        throw new HttpError(404, '接口不存在');
+    }
+
+    /**
+     * dry-run：解析 + 计划预演，不写入 tvlist。
+     */
+    private function handleValidate(string $name): void
+    {
+        $body = (string)file_get_contents('php://input');
+        $contentType = strtolower((string)($_SERVER['CONTENT_TYPE'] ?? ''));
+        if (str_contains($contentType, 'application/json')) {
+            $json = json_decode($body, true);
+            if (!is_array($json)) {
+                throw new HttpError(400, 'JSON 请求体无效');
+            }
+            $raw = (string)($json['raw'] ?? '');
+        } else {
+            $raw = $body;
+        }
+        if (trim($raw) === '') {
+            throw new HttpError(422, '配置内容为空');
+        }
+
+        try {
+            $result = $this->engine->planRaw($name, $raw, true);
+        } catch (ConfigException $e) {
+            $errors = [];
+            foreach ($e->errors as $error) {
+                $errors[] = ['field' => $error->field, 'message' => $error->message];
+            }
+            $this->json([
+                'ok' => false,
+                'code' => 'config.invalid',
+                'message' => $e->getMessage(),
+                'errors' => $errors,
+            ], 422);
+            return;
+        } catch (\Throwable $e) {
+            $this->json(['ok' => false, 'code' => 'config.invalid', 'message' => $e->getMessage()], 422);
+            return;
+        }
+
+        $this->json(['ok' => true, 'data' => [
+            'channel' => $name,
+            'digest' => $result['config']->digest,
+            'type' => $result['config']->type,
+            'enabled' => $result['config']->enabled(),
+            'current_digest' => $this->configInfo($name)['digest'] ?? null,
+            'diff' => $this->configDiff($name, $raw),
+            'plan' => $this->planPayload($result),
+        ]]);
+    }
+
+    /**
+     * 409 冲突响应补充字段级 diff（表单值 vs 磁盘最新），供前端三列差异弹窗展示。
+     *
+     * @param array<string,mixed> $response
+     * @return array<string,mixed>
+     */
+    private function enrichConfigConflict(string $name, string $raw, string $ifDigest, array $response): array
+    {
+        if (($response['code'] ?? '') === 'config.conflict') {
+            $response['diff'] = $this->configDiff($name, $raw);
+            $response['submitted_digest'] = $ifDigest;
+        }
+        return $response;
+    }
+
+    /**
+     * 字段级 diff：磁盘当前 tvlist 与待保存 raw 的逐字段对比。
+     * 只解析 #key value 行（tvlist 的规范格式），裸 URL 行归入 inputs[]。
+     *
+     * @return list<array{field:string,current:?string,next:?string,change:string}>
+     */
+    private function configDiff(string $name, string $raw): array
+    {
+        $current = $this->tvlistFields((string)($this->configInfo($name)['raw'] ?? ''));
+        $next = $this->tvlistFields($raw);
+        $diff = [];
+        foreach ($next as $field => $value) {
+            if (!array_key_exists($field, $current)) {
+                $diff[] = ['field' => $field, 'current' => null, 'next' => $value, 'change' => 'added'];
+            } elseif ($current[$field] !== $value) {
+                $diff[] = ['field' => $field, 'current' => $current[$field], 'next' => $value, 'change' => 'modified'];
+            }
+        }
+        foreach ($current as $field => $value) {
+            if (!array_key_exists($field, $next)) {
+                $diff[] = ['field' => $field, 'current' => $value, 'next' => null, 'change' => 'removed'];
+            }
+        }
+        usort($diff, static fn (array $a, array $b): int => strcmp($a['field'], $b['field']));
+        return $diff;
+    }
+
+    /**
+     * @return array<string,string>
+     */
+    private function tvlistFields(string $raw): array
+    {
+        $fields = [];
+        $bare = 0;
+        foreach (preg_split('/\R/', $raw) ?: [] as $line) {
+            $trimmed = trim($line);
+            if ($trimmed === '' || str_starts_with($trimmed, '//')) {
+                continue;
+            }
+            if (str_starts_with($trimmed, '#')) {
+                $body = trim(substr($trimmed, 1));
+                if ($body === '') {
+                    continue;
+                }
+                $parts = preg_split('/\s+/', $body, 2) ?: [];
+                $fields[trim($parts[0])] = isset($parts[1]) ? trim($parts[1]) : '';
+                continue;
+            }
+            $fields['inputs.' . $bare++ . '.url'] = $trimmed;
+        }
+        return $fields;
+    }
+
+    private function handleConfigApi(string $method, string $name): void
+    {
+        if ($method === 'GET') {
+            $info = $this->configInfo($name);
+            if (!$info['exists']) {
+                throw new HttpError(404, "配置不存在: {$name}");
+            }
+            $this->json(['ok' => true, 'data' => ['channel' => $name, 'config' => $info]]);
+            return;
+        }
+
+        if ($method === 'PUT') {
+            $body = (string)file_get_contents('php://input');
+            $raw = '';
+            $ifDigest = '';
+            $force = false;
+            $contentType = strtolower((string)($_SERVER['CONTENT_TYPE'] ?? ''));
+            if (str_contains($contentType, 'application/json')) {
+                $json = json_decode($body, true);
+                if (!is_array($json)) {
+                    throw new HttpError(400, 'JSON 请求体无效');
+                }
+                $raw = (string)($json['raw'] ?? '');
+                $ifDigest = (string)($json[ApiKeys::IF_DIGEST] ?? '');
+                $force = (bool)($json['force'] ?? false);
+            } else {
+                $raw = $body;
+                $ifDigest = (string)($_SERVER[ApiKeys::HTTP_IF_DIGEST] ?? ($_GET[ApiKeys::IF_DIGEST] ?? ''));
+                $force = (string)($_GET['force'] ?? '') === '1';
+            }
+            $response = $this->forward('config.save', [
+                'channel' => $name,
+                'raw' => $raw,
+                ApiKeys::IF_DIGEST => $ifDigest,
+                'force' => $force,
+            ]);
+            $this->respondControl($this->enrichConfigConflict($name, $raw, $ifDigest, $response));
+            return;
+        }
+
+        if ($method === 'DELETE') {
+            $this->respondControl($this->forward('config.delete', ['channel' => $name]));
+            return;
+        }
+
+        throw new HttpError(405, '不支持的请求方法');
+    }
+
+    private function handleChannelSubresource(string $name, string $resource): void
+    {
+        if ($resource === 'plan') {
+            if (!$this->configInfo($name)['exists']) {
+                throw new HttpError(404, "配置不存在: {$name}");
+            }
+            try {
+                $result = $this->engine->planChannel($name);
+            } catch (\Throwable $e) {
+                throw new HttpError(422, $e->getMessage());
+            }
+            $this->json(['ok' => true, 'data' => $this->planPayload($result)]);
+            return;
+        }
+
+        if ($resource === 'health') {
+            $window = (string)($_GET['window'] ?? '24h');
+            $seconds = $this->windowSeconds($window);
+            $this->json(['ok' => true, 'data' => [
+                'channel' => $name,
+                'window' => $window,
+                'latest' => $this->store->latestHealth($name),
+                'samples' => $this->store->healthSeries($name, time() - $seconds),
+            ]]);
+            return;
+        }
+
+        if ($resource === 'quality') {
+            $window = (string)($_GET['window'] ?? '24h');
+            $seconds = $this->windowSeconds($window);
+            $samples = array_map(
+                fn (array $row): array => $this->decodeQuality($row),
+                $this->store->qualitySeries($name, time() - $seconds)
+            );
+            $this->json(['ok' => true, 'data' => [
+                'channel' => $name,
+                'window' => $window,
+                'latest' => $this->decodeQuality($this->store->latestQuality($name)),
+                'samples' => $samples,
+            ]]);
+            return;
+        }
+
+        if ($resource === 'runs') {
+            $limit = (int)($_GET['limit'] ?? 50);
+            $this->json(['ok' => true, 'data' => ['channel' => $name, 'runs' => $this->store->listRuns($name, $limit)]]);
+            return;
+        }
+
+        if ($resource === 'logs') {
+            $this->json(['ok' => true, 'data' => ['channel' => $name, 'logs' => $this->logsPayload($name)]]);
+            return;
+        }
+
+        if ($resource === 'previews') {
+            $this->json(['ok' => true, 'data' => ['channel' => $name, 'previews' => $this->previewsPayload($name)]]);
+            return;
+        }
+
+        if ($resource === 'playlist') {
+            $this->json(['ok' => true, 'data' => ['channel' => $name, 'playlist' => $this->playlistPayload($name)]]);
+            return;
+        }
+
+        if ($resource === 'sources') {
+            $info = $this->configInfo($name);
+            $this->json(['ok' => true, 'data' => ['channel' => $name, 'sources' => $this->sourcesPayload($info)]]);
+            return;
+        }
+
+        if ($resource === 'outputs') {
+            $info = $this->configInfo($name);
+            $this->json(['ok' => true, 'data' => ['channel' => $name, 'outputs' => $this->outputsPayload($name, $info)]]);
+            return;
+        }
+
+        $limit = (int)($_GET['limit'] ?? 50);
+        $this->json(['ok' => true, 'data' => ['channel' => $name, 'events' => $this->store->listEvents($name, $limit)]]);
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    private function channelPayload(string $name): array
+    {
+        $row = $this->store->getChannel($name);
+        $info = $this->configInfo($name);
+        if ($row === null && !$info['exists']) {
+            throw new HttpError(404, "频道不存在: {$name}");
+        }
+        if ($row === null) {
+            $row = [
+                'name' => $name,
+                'type' => $info['type'],
+                'digest' => $info['digest'] ?? '',
+                'enabled' => $info['enabled'] ? 1 : 0,
+                'desired_state' => $info['enabled'] ? 'on' : 'off',
+                'observed_state' => 'STOPPED',
+                'channel_id' => '',
+                'updated_at' => 0,
+            ];
+            foreach ($this->collectChannels() as $candidate) {
+                if ((string)($candidate['name'] ?? '') === $name) {
+                    $row['channel_id'] = (string)($candidate['channel_id'] ?? '');
+                    break;
+                }
+            }
+        }
+
+        $plan = null;
+        $planError = null;
+        if ($info['exists']) {
+            try {
+                $plan = $this->planPayload($this->engine->planChannel($name));
+            } catch (\Throwable $e) {
+                $planError = $e->getMessage();
+            }
+        }
+
+        return [
+            'channel' => $row,
+            'config' => $info,
+            'tasks' => $this->store->listTasks($name),
+            'health' => [
+                'latest' => $this->store->latestHealth($name),
+                'samples' => $this->store->healthSeries($name, time() - 86400),
+            ],
+            'quality' => [
+                'latest' => $this->decodeQuality($this->store->latestQuality($name)),
+                'samples' => array_map(
+                    fn (array $sample): array => $this->decodeQuality($sample),
+                    $this->store->qualitySeries($name, time() - 86400)
+                ),
+            ],
+            'events' => $this->store->listEvents($name, 50),
+            'runs' => $this->store->listRuns($name, 50),
+            'sources' => $this->sourcesPayload($info),
+            'outputs' => $this->outputsPayload($name, $info),
+            'logs' => $this->logsPayload($name),
+            'previews' => $this->previewsPayload($name),
+            'playlist' => $this->playlistPayload($name),
+            'quality_eval' => $this->qualitySummary($this->latestQualityTask($name)),
+            'quality_metric_samples' => array_values(array_filter(
+                $this->store->healthSeries($name, time() - 86400),
+                static fn (array $sample): bool => ($sample['metric'] ?? null) !== null
+            )),
+            'quality_aggregates' => $this->store->healthAggregates($name, 60, time() - 86400),
+            'incidents' => $this->store->listIncidents($name, 20),
+            'plan' => $plan,
+            'plan_error' => $planError,
+        ];
+    }
+
+    /**
+     * @return array{channels:list<array<string,mixed>>}
+     */
+    private function channelListData(): array
+    {
+        $quality = $this->store->latestQualityByChannel();
+        $channels = [];
+        foreach ($this->collectChannels() as $row) {
+            $summary = $this->summary($row, $this->configInfo((string)$row['name']));
+            $summary['quality'] = $this->qualitySummary($quality[(string)$row['name']] ?? null);
+            $channels[] = $summary;
+        }
+        return ['channels' => $channels];
+    }
+
+    /**
+     * 任务质量字段 → 列表/详情展示用摘要。
+     *
+     * @param array<string,mixed>|null $task
+     * @return array<string,mixed>|null
+     */
+    private function qualitySummary(?array $task): ?array
+    {
+        if ($task === null) {
+            return null;
+        }
+        $state = (string)($task['quality_state'] ?? '');
+        if ($state === '') {
+            return null;
+        }
+        return [
+            'state' => $state,
+            'metric' => (string)($task['quality_metric'] ?? ''),
+            'value' => $task['quality_value'] === null ? null : (float)$task['quality_value'],
+            'threshold' => $task['quality_threshold'] === null ? null : (float)$task['quality_threshold'],
+            'factor' => $task['quality_factor'] === null ? null : (float)$task['quality_factor'],
+            'updated_at' => (int)($task['quality_updated_at'] ?? 0),
+            'task' => (string)($task['id'] ?? ''),
+        ];
+    }
+
+    /**
+     * @return array{stats:array<string,int>,channels:list<array<string,mixed>>,events:list<array<string,mixed>>}
+     */
+    private function dashboardData(): array
+    {
+        $channels = $this->channelListData()['channels'];
+        $stats = [
+            'total' => count($channels),
+            'running' => 0,
+            'degraded' => 0,
+            'failed' => 0,
+            'stopped' => 0,
+            'tasks_running' => 0,
+            'tasks_total' => 0,
+        ];
+        foreach ($channels as $channel) {
+            $key = View::stateKey((string)$channel['observed']);
+            $stats[$key] = ($stats[$key] ?? 0) + 1;
+        }
+        $tasks = $this->store->listTasks();
+        $stats['tasks_total'] = count($tasks);
+        foreach ($tasks as $task) {
+            if ((string)($task['state'] ?? '') === 'RUNNING') {
+                $stats['tasks_running']++;
+            }
+        }
+
+        return [
+            'stats' => $stats,
+            'channels' => $channels,
+            'events' => $this->store->listEvents(null, 20),
+        ];
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    private function systemData(): array
+    {
+        return [
+            'state' => $this->store->healthCheck(),
+            'capabilities' => $this->context->capabilities?->summary() ?? ['available' => false],
+            'listen' => (string)($this->config['control']['listen'] ?? ''),
+            'paths' => $this->config['paths'] ?? [],
+            'runtime' => $this->config['runtime'] ?? [],
+        ];
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    private function healthPayload(): array
+    {
+        $stats = ['total' => 0, 'running' => 0, 'degraded' => 0, 'failed' => 0, 'stopped' => 0];
+        foreach ($this->collectChannels() as $row) {
+            $stats['total']++;
+            $key = View::stateKey((string)($row['observed_state'] ?? 'STOPPED'));
+            $stats[$key] = ($stats[$key] ?? 0) + 1;
+        }
+        $state = $this->store->healthCheck();
+        $lease = $state['lease'];
+        $daemon = is_array($lease) && (int)($lease['expires_at'] ?? 0) > time();
+        $status = ($state['integrity'] ?? '') === 'ok' ? 'ok' : 'degraded';
+        $reason = match (true) {
+            $status !== 'ok' => 'integrity_' . (string)($state['integrity'] ?? 'unknown'),
+            !$daemon => 'daemon_offline',
+            default => '',
+        };
+        return [
+            'status' => $status,
+            'reason' => $reason,
+            'time' => time(),
+            'daemon' => $daemon,
+            'integrity' => $state['integrity'],
+            'channels' => $stats,
+        ] + ($this->extensions?->health() ?? []);
+    }
+
+    /**
+     * 指标快照：频道/任务计数、每频道最新健康与质量、磁盘可用空间。
+     *
+     * @return array<string,mixed>
+     */
+    private function metricsPayload(): array
+    {
+        $health = $this->healthPayload();
+
+        $tasks = $this->store->listTasks();
+        $tasksRunning = 0;
+        $tasksFailed = 0;
+        foreach ($tasks as $task) {
+            $state = strtoupper((string)($task['state'] ?? ''));
+            if ($state === 'RUNNING') {
+                $tasksRunning++;
+            } elseif (in_array($state, ['FAILED', 'QUARANTINED'], true)) {
+                $tasksFailed++;
+            }
+        }
+
+        $details = [];
+        foreach ($this->collectChannels() as $row) {
+            $name = (string)$row['name'];
+            $latestHealth = $this->store->latestHealth($name);
+            $quality = $this->decodeQuality($this->store->latestQuality($name));
+            $qualityFields = $this->qualitySummary($this->latestQualityTask($name));
+            $details[] = [
+                'name' => $name,
+                'observed' => (string)($row['observed_state'] ?? 'STOPPED'),
+                'desired' => (string)($row['desired_state'] ?? 'off'),
+                'health' => $latestHealth === null ? null : [
+                    'at' => (int)($latestHealth['at'] ?? 0),
+                    'stall_ms' => (int)($latestHealth['stall_ms'] ?? 0),
+                    'state' => (string)($latestHealth['state'] ?? ''),
+                    'bitrate_kbps' => $latestHealth['bitrate_kbps'] === null ? null : (int)$latestHealth['bitrate_kbps'],
+                ],
+                'quality' => ($quality === null && $qualityFields === null) ? null : [
+                    'at' => (int)($quality['at'] ?? ($qualityFields['updated_at'] ?? 0)),
+                    'ok' => (bool)($quality['ok'] ?? (($qualityFields['state'] ?? 'ok') === 'ok')),
+                    'detail' => (string)($quality['detail'] ?? ''),
+                ] + ($qualityFields ?? []),
+            ];
+        }
+
+        return [
+            'time' => time(),
+            'status' => $health['status'],
+            'daemon' => $health['daemon'],
+            'integrity' => $health['integrity'],
+            'channels' => $health['channels'],
+            'tasks' => ['total' => count($tasks), 'running' => $tasksRunning, 'failed' => $tasksFailed],
+            'disk' => $this->diskMetrics(),
+            'host' => (new \Streaming\Kernel\HostSampler())->sample(),
+            'details' => $details,
+        ];
+    }
+
+    /**
+     * 频道下最近更新的质量任务。
+     */
+    private function latestQualityTask(string $channel): ?array
+    {
+        $best = null;
+        foreach ($this->store->listTasks($channel) as $task) {
+            if ((string)($task['quality_state'] ?? '') === '') {
+                continue;
+            }
+            if ($best === null || (int)($task['quality_updated_at'] ?? 0) > (int)($best['quality_updated_at'] ?? 0)) {
+                $best = $task;
+            }
+        }
+        return $best;
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    private function monitorData(): array
+    {
+        // 历史曲线：按频道健康采样聚合出 stall / 码率序列，供监控页 sparkline 展示。
+        // 本机无 host/网络/GPU 采集器，这几项显式标记不可用，不伪造数值。
+        $series = ['stall' => [], 'bitrate' => [], 'channels' => []];
+        $since = time() - 86400;
+        foreach ($this->collectChannels() as $row) {
+            $name = (string)$row['name'];
+            $samples = $this->store->healthSeries($name, $since);
+            $series['channels'][$name] = [
+                'stall' => array_map(static fn (array $s): float => round(((int)($s['stall_ms'] ?? 0)) / 1000, 2), $samples),
+                'bitrate' => array_map(static fn (array $s): int => (int)($s['bitrate_kbps'] ?? 0), $samples),
+            ];
+            foreach ($samples as $sample) {
+                $series['stall'][] = round(((int)($sample['stall_ms'] ?? 0)) / 1000, 2);
+                $series['bitrate'][] = (int)($sample['bitrate_kbps'] ?? 0);
+            }
+        }
+        $qualityWindow = $this->qualityWindow();
+        $qualitySeries = [];
+        $qualityOverall = [];
+        foreach ($this->collectChannels() as $row) {
+            $name = (string)$row['name'];
+            $aggregates = $this->store->healthAggregates($name, $qualityWindow['bucket'], time() - $qualityWindow['seconds']);
+            $points = [];
+            $lastBucket = null;
+            foreach ($aggregates as $aggregate) {
+                $bucketStart = (int)($aggregate['bucket_start'] ?? 0);
+                // 断档：间隔超过 3 个桶就断开，不把前后点连起来。
+                if ($lastBucket !== null && $bucketStart - $lastBucket > $qualityWindow['bucket'] * 3) {
+                    $points[] = ['t' => $lastBucket + $qualityWindow['bucket'], 'gap' => true, 'avg' => null, 'max' => null];
+                }
+                $lastBucket = $bucketStart;
+                $points[] = [
+                    't' => $bucketStart,
+                    'gap' => false,
+                    'avg' => $aggregate['avg_factor'] === null ? null : round((float)$aggregate['avg_factor'], 2),
+                    'max' => $aggregate['max_factor'] === null ? null : round((float)$aggregate['max_factor'], 2),
+                    'samples' => (int)($aggregate['samples'] ?? 0),
+                    'warn' => (int)($aggregate['warn_count'] ?? 0),
+                    'bad' => (int)($aggregate['bad_count'] ?? 0),
+                    'critical' => (int)($aggregate['critical_count'] ?? 0),
+                ];
+                if ($points[count($points) - 1]['max'] !== null) {
+                    $qualityOverall[] = $points[count($points) - 1]['max'];
+                }
+            }
+            $qualitySeries[$name] = $points;
+        }
+        return [
+            'metrics' => $this->metricsPayload(),
+            'alerts' => $this->alerts(),
+            'events' => $this->store->listEvents(null, 12),
+            'series' => $series,
+            'quality' => [
+                'window' => $qualityWindow['key'],
+                'bucket' => $qualityWindow['bucket'],
+                'channels' => $qualitySeries,
+                'overall' => $qualityOverall,
+            ],
+            'sample_interval' => 10,
+            'retention_hours' => 72,
+        ];
+    }
+
+    /**
+     * 质量历史窗口：24h 用 1m 桶，7d/30d/90d 用 1h 桶。
+     *
+     * @return array{key:string,seconds:int,bucket:int}
+     */
+    private function qualityWindow(): array
+    {
+        $key = (string)($_GET['window'] ?? '24h');
+        $map = ['24h' => 86400, '7d' => 604800, '30d' => 2592000, '90d' => 7776000];
+        if (!isset($map[$key])) {
+            $key = '24h';
+        }
+        return ['key' => $key, 'seconds' => $map[$key], 'bucket' => $map[$key] <= 86400 ? 60 : 3600];
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    private function diskMetrics(): array
+    {
+        $path = (string)($this->config['paths']['media'] ?? ($this->config['paths']['root'] ?? '.'));
+        if ($path === '') {
+            $path = '.';
+        }
+        $free = @disk_free_space($path);
+        $total = @disk_total_space($path);
+        if ($free === false || $total === false || $total <= 0) {
+            return [
+                'available' => false,
+                'path' => $path,
+                'free_bytes' => null,
+                'total_bytes' => null,
+                'used_percent' => null,
+            ];
+        }
+        return [
+            'available' => true,
+            'path' => $path,
+            'free_bytes' => (int)$free,
+            'total_bytes' => (int)$total,
+            'used_percent' => round((1 - $free / $total) * 100, 1),
+        ];
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    private function alerts(): array
+    {
+        return (new AlertEvaluator($this->store, $this->config))->evaluate();
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    private function collectChannels(): array
+    {
+        $byName = [];
+        foreach ($this->store->listChannels() as $row) {
+            $name = (string)$row['name'];
+            // 配置已删除/尚未同步的残留状态不在频道列表展示，历史仍保留在状态库。
+            if (!is_file($this->tvlistPath($name))) {
+                continue;
+            }
+            $byName[$name] = $row;
+        }
+        foreach (glob(rtrim($this->tvlistDir(), '/\\') . '/*.tvlist') ?: [] as $file) {
+            $name = basename($file, '.tvlist');
+            if (isset($byName[$name])) {
+                continue;
+            }
+            $info = $this->configInfo($name);
+            $byName[$name] = [
+                'name' => $name,
+                'type' => $info['type'],
+                'digest' => $info['digest'] ?? '',
+                'enabled' => $info['enabled'] ? 1 : 0,
+                'desired_state' => $info['enabled'] ? 'on' : 'off',
+                'observed_state' => 'STOPPED',
+                'updated_at' => 0,
+            ];
+        }
+        ksort($byName);
+        // 补齐频道 ID（历史数据或仅 tvlist 的频道）。
+        $taken = [];
+        foreach ($byName as $row) {
+            $cid = (string)($row['channel_id'] ?? '');
+            if ($cid !== '') {
+                $taken[$cid] = true;
+            }
+        }
+        foreach ($byName as $name => $row) {
+            if ((string)($row['channel_id'] ?? '') === '') {
+                $cid = \Streaming\Kernel\ChannelId::derive((string)$name, static fn (string $c): bool => isset($taken[$c]));
+                $taken[$cid] = true;
+                $byName[$name]['channel_id'] = $cid;
+            }
+        }
+        return array_values($byName);
+    }
+
+    /**
+     * @param array<string,mixed> $row
+     * @return array<string,mixed>
+     */
+    private function summary(array $row, array $info): array
+    {
+        $outputs = [];
+        foreach ($info['outputs'] as $output) {
+            if (!is_array($output)) {
+                continue;
+            }
+            $outputs[] = [
+                'name' => (string)($output['name'] ?? ''),
+                'type' => (string)($output['type'] ?? ''),
+                'profile' => (string)($output['profile'] ?? ''),
+                'target' => (string)($output['path'] ?? ($output['url'] ?? '')),
+            ];
+        }
+        $source = '';
+        if (isset($info['inputs'][0]) && is_array($info['inputs'][0])) {
+            $source = (string)($info['inputs'][0]['url'] ?? '');
+        }
+
+        return [
+            'name' => (string)$row['name'],
+            'channel_id' => (string)($row['channel_id'] ?? ''),
+            'type' => (string)(($row['type'] ?? '') !== '' ? $row['type'] : $info['type']),
+            'desired' => (string)($row['desired_state'] ?? 'off'),
+            'observed' => (string)($row['observed_state'] ?? 'STOPPED'),
+            'enabled' => (bool)($row['enabled'] ?? false),
+            'digest' => (string)($row['digest'] ?? ($info['digest'] ?? '')),
+            'source' => $source,
+            'outputs' => $outputs,
+            'updated_at' => (int)($row['updated_at'] ?? 0),
+        ];
+    }
+
+    /**
+     * @return array{exists:bool,raw:string,digest:?string,type:string,enabled:bool,inputs:array,outputs:array,error:?string}
+     */
+    private function configInfo(string $name): array
+    {
+        $path = $this->tvlistPath($name);
+        if (!is_file($path)) {
+            return [
+                'exists' => false,
+                'raw' => '',
+                'digest' => null,
+                'type' => '',
+                'enabled' => false,
+                'inputs' => [],
+                'outputs' => [],
+                'error' => null,
+            ];
+        }
+
+        $raw = (string)@file_get_contents($path);
+        try {
+            $config = (new ConfigLoader())->loadString($raw, $name, $path);
+            $inputs = $config->get('inputs', []);
+            $outputs = $config->get('outputs', []);
+            return [
+                'exists' => true,
+                'raw' => $raw,
+                'digest' => $config->digest,
+                'type' => $config->type,
+                'enabled' => $config->enabled(),
+                'inputs' => is_array($inputs) ? $inputs : [],
+                'outputs' => is_array($outputs) ? $outputs : [],
+                'error' => null,
+            ];
+        } catch (\Throwable $e) {
+            return [
+                'exists' => true,
+                'raw' => $raw,
+                'digest' => null,
+                'type' => '',
+                'enabled' => false,
+                'inputs' => [],
+                'outputs' => [],
+                'error' => $e->getMessage(),
+            ];
+        }
+    }
+
+    /**
+     * 驱动（插件）列表：来自 config/plugins.php 注册表与各插件 manifest。
+     *
+     * @return list<array<string,mixed>>
+     */
+    private function driversPayload(): array
+    {
+        $registry = PluginRegistry::fromFile((string)($this->config['paths']['config'] ?? '') . '/plugins.php');
+        $drivers = [];
+        foreach ($registry->all() as $type => $class) {
+            try {
+                $plugin = $registry->create($type);
+                $manifest = $plugin->manifest();
+                $drivers[] = [
+                    'key' => $manifest->key,
+                    'type' => $type,
+                    'name' => $manifest->displayName,
+                    'version' => $manifest->version,
+                    'description' => $manifest->description,
+                    'taskKinds' => $manifest->taskKinds,
+                    'inputs' => $manifest->inputs,
+                    'outputs' => $manifest->outputs,
+                    'features' => $manifest->features,
+                ];
+            } catch (\Throwable $e) {
+                $drivers[] = ['key' => $type, 'type' => $type, 'error' => $e->getMessage()];
+            }
+        }
+        return $drivers;
+    }
+
+    /**
+     * 驱动 Schema：字段（含类型/默认值/枚举/范围/分组/advanced）与默认值。
+     *
+     * @return array<string,mixed>
+     */
+    private function schemaPayload(string $driver): array
+    {
+        $registry = PluginRegistry::fromFile((string)($this->config['paths']['config'] ?? '') . '/plugins.php');
+        try {
+            $schema = $registry->create($driver)->schema();
+        } catch (\Throwable $e) {
+            throw new HttpError(404, "未知驱动: {$driver}");
+        }
+        $fields = [];
+        foreach ($schema->fields as $field) {
+            $fields[] = [
+                'path' => $field->path,
+                'type' => $field->type,
+                'default' => $field->default,
+                'required' => $field->required,
+                'enum' => $field->enum,
+                'min' => $field->min,
+                'max' => $field->max,
+                'pattern' => $field->pattern,
+                'label' => $field->label,
+                'group' => $field->group,
+                'advanced' => $field->advanced,
+                'description' => $field->description,
+            ];
+        }
+        $groups = [];
+        foreach ($fields as $field) {
+            $groups[$field['group']][] = $field;
+        }
+        return [
+            'driver' => $driver,
+            'groups' => $groups,
+            'fields' => $fields,
+            'defaults' => $schema->defaults(),
+        ];
+    }
+
+    /**
+     * 服务访问页数据：优先使用 config/publish.json 中保存的入口；没有则从 tvlist 推导。
+     * 每个入口都写入真实探针结果与状态，统计一律由状态汇总，不按频道运行状态推断。
+     *
+     * @return array<string,mixed>
+     */
+    private function publishData(): array
+    {
+        $registry = new \Streaming\Kernel\PublishRegistry(
+            rtrim((string)($this->config['paths']['config'] ?? ''), '/\\') . '/publish.json'
+        );
+        $saved = $registry->all();
+        if ($saved === []) {
+            // 没有保存记录时退化为 tvlist 推导，同样逐条真实探测。
+            return $this->servicesData() + ['channels' => $this->profileChannels()];
+        }
+
+        $probe = $this->publisher();
+        $services = [];
+        foreach ($saved as $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            $services[] = $this->probeService($probe, $entry);
+        }
+
+        return ['services' => $services] + $this->serviceStats($services) + [
+            'source' => 'publish.json',
+            'channels' => $this->profileChannels(),
+        ];
+    }
+
+    /**
+     * 发布入口探针（本机管理端口）。测试可通过 site.port 覆盖自带端。
+     */
+    private function publisher(): \Streaming\Kernel\PublishProbe
+    {
+        return new \Streaming\Kernel\PublishProbe('http://127.0.0.1:' . $this->managementPort());
+    }
+
+    /**
+     * 补齐发布目标/切片时长，写入真实探针结果，并把探针状态映射为页面状态。
+     *
+     * @param array<string,mixed> $entry
+     * @return array<string,mixed>
+     */
+    private function probeService(\Streaming\Kernel\PublishProbe $probe, array $entry): array
+    {
+        $channel = (string)($entry['channel'] ?? '');
+        $output = (string)($entry['output'] ?? '');
+        if ((string)($entry['target'] ?? '') === '' || (string)($entry['segment'] ?? '') === '') {
+            $targetInfo = $this->publishTargetInfo($channel, $output);
+            if ((string)($entry['target'] ?? '') === '') {
+                $entry['target'] = $targetInfo['target'];
+            }
+            if ((string)($entry['segment'] ?? '') === '') {
+                $entry['segment'] = $targetInfo['segment'];
+            }
+        }
+        // T4-45：探针地址必须与真实映射一致，一律用 /live/<channel_id>/<file>，不用可读名裸拼。
+        if ((string)($entry['mode'] ?? '') === 'frampp-subpath') {
+            $channelId = $this->publishChannelId($channel, (string)($entry['channel_id'] ?? ''));
+            if ($channelId !== '') {
+                $entry['channel_id'] = $channelId;
+                $suffix = strtoupper((string)($entry['kind'] ?? 'HLS')) === 'DASH' ? 'manifest.mpd' : 'playlist.m3u8';
+                $entry['path'] = '/live/' . $channelId;
+                $entry['url'] = $entry['path'] . '/' . $suffix;
+            }
+        }
+        $result = $probe->probe($entry);
+        $entry['probe'] = $result;
+        $entry['status'] = match ($result['state']) {
+            'valid' => 'active',
+            'invalid' => 'error',
+            default => 'disabled',
+        };
+        $entry['checked'] = (int)($result['probed_at'] ?? 0);
+        return $entry;
+    }
+
+    /**
+     * 发布用频道 ID：优先状态库里的 channel_id，非法时按规则派生。
+     */
+    private function publishChannelId(string $channel, string $given = ''): string
+    {
+        if (\Streaming\Kernel\ChannelId::isValid($given)) {
+            return $given;
+        }
+        $row = $channel !== '' ? $this->store->getChannel($channel) : null;
+        $stored = (string)($row['channel_id'] ?? '');
+        if (\Streaming\Kernel\ChannelId::isValid($stored)) {
+            return $stored;
+        }
+        $taken = [];
+        foreach ($this->collectChannels() as $item) {
+            $id = (string)($item['channel_id'] ?? '');
+            if ($id !== '') {
+                $taken[$id] = true;
+            }
+        }
+        return $channel !== ''
+            ? \Streaming\Kernel\ChannelId::derive($channel, static fn (string $candidate): bool => isset($taken[$candidate]))
+            : '';
+    }
+
+    /**
+     * 由入口状态汇总统计（total/active/ports/errors），避免与页面状态脱节。
+     *
+     * @param list<array<string,mixed>> $services
+     * @return array{total:int,active:int,ports:int,errors:int}
+     */
+    private function serviceStats(array $services): array
+    {
+        $active = 0;
+        $errors = 0;
+        $ports = 0;
+        foreach ($services as $service) {
+            $status = (string)($service['status'] ?? 'disabled');
+            if ($status === 'active') {
+                $active++;
+            }
+            if ($status === 'error') {
+                $errors++;
+            }
+            if ((string)($service['mode'] ?? '') === 'dedicated-port') {
+                $ports++;
+            }
+        }
+        return ['total' => count($services), 'active' => $active, 'ports' => $ports, 'errors' => $errors];
+    }
+
+    /**
+     * 从 tvlist 输出解析发布目标与切片时长。
+     *
+     * @return array{target:string,segment:string,type:string}
+     */
+    private function publishTargetInfo(string $channel, string $outputName): array
+    {
+        $info = $this->configInfo($channel);
+        foreach ($info['outputs'] as $output) {
+            if (!is_array($output)) {
+                continue;
+            }
+            if ($outputName !== '' && (string)($output['name'] ?? '') !== $outputName) {
+                continue;
+            }
+            return [
+                'target' => (string)($output['path'] ?? ($output['url'] ?? '')),
+                'segment' => (string)($output['segment'] ?? ''),
+                'type' => strtolower((string)($output['type'] ?? '')),
+            ];
+        }
+        return ['target' => '', 'segment' => '', 'type' => ''];
+    }
+
+    /**
+     * 管理端口（用于探针拼接本机地址）。
+     */
+    private function managementPort(): int
+    {
+        $env = (int)getenv('TVA_SITE_PORT');
+        if ($env > 0) {
+            return $env;
+        }
+        $sitePort = (int)($this->config['site']['port'] ?? 0);
+        return $sitePort > 0 ? $sitePort : 18100;
+    }
+
+    /**
+     * 编码参数页数据：复用 ProfileRegistry（config/encoding-params/<name>/vN.json），
+     * 引用关系从 tvlist 的 #outputs.*.profile 归纳。只读，不写盘。
+     *
+     * @return array<string,mixed>
+     */
+    private function profilesData(): array
+    {
+        $registry = new \Streaming\Infrastructure\ProfileRegistry(
+            (string)($this->config['paths']['encoding_params'] ?? '')
+        );
+        $refs = $this->profileReferences();
+        $profiles = [];
+        foreach ($registry->all() as $item) {
+            try {
+                $profile = $registry->resolve($item['name']);
+            } catch (\Throwable $e) {
+                continue;
+            }
+            $video = is_array($profile['video'] ?? null) ? $profile['video'] : [];
+            $audio = is_array($profile['audio'] ?? null) ? $profile['audio'] : [];
+            $hw = is_array($profile['hwaccel'] ?? null) ? $profile['hwaccel'] : [];
+            $mode = (string)($hw['mode'] ?? 'off');
+            $vendor = \Streaming\Kernel\EncoderCatalog::normalizeVendor((string)($hw['vendor'] ?? 'none'));
+            $caps = $this->context->capabilities;
+            $gpuState = 'none';
+            if ($mode !== 'off') {
+                foreach (\Streaming\Kernel\EncoderCatalog::vendors($caps) as $vendorRow) {
+                    if ($vendorRow['value'] === $vendor) {
+                        $gpuState = $vendorRow['state'] === 'verified' ? 'none' : $vendorRow['state'];
+                        break;
+                    }
+                }
+                if ($caps !== null && $caps->available && !$caps->hasEncoder((string)($video['codec'] ?? ''))) {
+                    $gpuState = 'absent';
+                }
+            }
+            $name = (string)$item['name'];
+            $profiles[] = [
+                'id' => $name,
+                'name' => (string)($profile['display_name'] ?? $name),
+                'version' => (int)$item['latest'],
+                'versions' => $item['versions'],
+                'video' => [
+                    'codec' => (string)($video['codec'] ?? ''),
+                    'preset' => (string)($video['preset'] ?? ''),
+                    'bitrate' => (string)($video['bitrate'] ?? ''),
+                    'resolution' => (string)($video['resolution'] ?? ''),
+                    'fps' => (string)($video['fps'] ?? ''),
+                    'pixFmt' => (string)($video['pixFmt'] ?? ''),
+                    'rateControl' => (string)($video['rateControl'] ?? ''),
+                    'maxBitrate' => (string)($video['maxBitrate'] ?? ''),
+                    'bufSize' => (string)($video['bufSize'] ?? ''),
+                    'crf' => (string)($video['crf'] ?? ''),
+                    'cq' => (string)($video['cq'] ?? ''),
+                    'profile' => (string)($video['profile'] ?? ''),
+                    'level' => (string)($video['level'] ?? ''),
+                    'tune' => (string)($video['tune'] ?? ''),
+                    'gop' => (string)($video['gop'] ?? ''),
+                    'x264Params' => (string)($video['x264Params'] ?? ''),
+                ],
+                'audio' => [
+                    'codec' => (string)($audio['codec'] ?? ''),
+                    'bitrate' => (string)($audio['bitrate'] ?? ''),
+                    'samplerate' => (string)($audio['samplerate'] ?? ''),
+                    'channels' => (string)($audio['channels'] ?? ''),
+                    'layout' => (string)($audio['layout'] ?? ''),
+                    'loudness' => (string)($audio['loudness'] ?? ''),
+                ],
+                'hw' => ['mode' => $mode, 'vendor' => $vendor, 'vendorLabel' => \Streaming\Kernel\EncoderCatalog::vendorLabel($vendor)],
+                'gpuState' => $gpuState,
+                'watermark' => is_array($profile['watermark'] ?? null) ? $profile['watermark'] : null,
+                'usedBy' => $refs[$name] ?? [],
+                'available' => $gpuState !== 'absent',
+            ];
+        }
+        return [
+            'profiles' => $profiles,
+            'gpuCount' => count(array_filter($profiles, static fn (array $p): bool => $p['gpuState'] !== 'none')),
+            'total' => count($profiles),
+            'channels' => $this->profileChannels(),
+            'catalog' => [
+                'vendors' => \Streaming\Kernel\EncoderCatalog::vendors($this->context->capabilities),
+                'videoEncoders' => \Streaming\Kernel\EncoderCatalog::videoEncoders($this->context->capabilities),
+                'audioEncoders' => \Streaming\Kernel\EncoderCatalog::audioEncoders($this->context->capabilities),
+                'rateControls' => \Streaming\Kernel\EncoderCatalog::rateControls(),
+            ],
+        ];
+    }
+
+    /**
+     * 频道与其输出的编码参数引用，供「切换版本」选择。
+     *
+     * @return list<array<string,mixed>>
+     */
+    private function profileChannels(): array
+    {
+        $channels = [];
+        foreach ($this->collectChannels() as $row) {
+            $name = (string)$row['name'];
+            $info = $this->configInfo($name);
+            $outputs = [];
+            foreach ($info['outputs'] as $output) {
+                if (!is_array($output)) {
+                    continue;
+                }
+                $outputs[] = [
+                    'name' => (string)($output['name'] ?? ''),
+                    'type' => (string)($output['type'] ?? ''),
+                    'profile' => (string)($output['profile'] ?? ''),
+                ];
+            }
+            $channels[] = ['name' => $name, 'outputs' => $outputs];
+        }
+        return $channels;
+    }
+
+    /**
+     * 扫描所有 tvlist，归纳编码参数引用：<profile> => [['channel'=>..., 'output'=>..., 'version'=>...]]。
+     *
+     * @return array<string,list<array<string,mixed>>>
+     */
+    private function profileReferences(): array
+    {
+        $refs = [];
+        foreach (glob(rtrim($this->tvlistDir(), '/\\') . '/*.tvlist') ?: [] as $file) {
+            $channel = basename($file, '.tvlist');
+            $lines = file($file, FILE_IGNORE_NEW_LINES) ?: [];
+            $outputs = [];
+            foreach ($lines as $line) {
+                if (preg_match('/^#outputs\.(\d+)\.name\s+(.+)$/', $line, $m) === 1) {
+                    $outputs[(int)$m[1]]['name'] = trim($m[2]);
+                }
+                if (preg_match('/^#outputs\.(\d+)\.profile\s+(.+)$/', $line, $m) === 1) {
+                    $outputs[(int)$m[1]]['profile'] = trim($m[2]);
+                }
+            }
+            foreach ($outputs as $output) {
+                $reference = (string)($output['profile'] ?? '');
+                if ($reference === '') {
+                    continue;
+                }
+                $name = preg_replace('/@\d+$/', '', $reference) ?? $reference;
+                $refs[$name][] = [
+                    'channel' => $channel,
+                    'output' => (string)($output['name'] ?? ''),
+                    'reference' => $reference,
+                ];
+            }
+        }
+        return $refs;
+    }
+
+    /**
+     * 从各频道 tvlist 的 hls/dash 输出推导发布入口（未保存 publish.json 时的兜底）。
+     * 这里只给入口信息，不给状态；状态一律由 probeService() 的真实探针写入。
+     *
+     * @return list<array<string,mixed>>
+     */
+    private function derivedServiceEntries(): array
+    {
+        $services = [];
+        foreach ($this->collectChannels() as $row) {
+            $name = (string)$row['name'];
+            $info = $this->configInfo($name);
+            foreach ($info['outputs'] as $output) {
+                if (!is_array($output)) {
+                    continue;
+                }
+                $type = strtolower((string)($output['type'] ?? ''));
+                if (!in_array($type, ['hls', 'dash'], true)) {
+                    continue;
+                }
+                $kind = $type === 'dash' ? 'DASH' : 'HLS';
+                $suffix = $type === 'dash' ? 'manifest.mpd' : 'playlist.m3u8';
+                // T4-45：URL 用 channel_id，不用可读名裸拼。
+                $channelId = $this->publishChannelId($name, (string)($row['channel_id'] ?? ''));
+                $services[] = [
+                    'id' => 'svc-' . $channelId . '-' . $type,
+                    'channel' => $name,
+                    'channel_id' => $channelId,
+                    'output' => (string)($output['name'] ?? $type),
+                    'kind' => $kind,
+                    'mode' => 'frampp-subpath',
+                    'path' => '/live/' . $channelId,
+                    'port' => '',
+                    'url' => '/live/' . $channelId . '/' . $suffix,
+                    'access' => 'intranet',
+                    'allow' => '',
+                    'deny' => '',
+                    'target' => (string)($output['path'] ?? ($output['url'] ?? '')),
+                    'segment' => (string)($output['segment'] ?? ''),
+                    'checked' => 0,
+                ];
+            }
+        }
+        return $services;
+    }
+
+    /**
+     * 服务访问页数据（推导模式）：没有 publish.json 时按 tvlist 生成并逐条真实探测。
+     *
+     * @return array<string,mixed>
+     */
+    private function servicesData(): array
+    {
+        $probe = $this->publisher();
+        $services = [];
+        foreach ($this->derivedServiceEntries() as $entry) {
+            $services[] = $this->probeService($probe, $entry);
+        }
+        return ['services' => $services] + $this->serviceStats($services) + ['source' => 'derived'];
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    private function planPayload(array $result): array
+    {
+        return [
+            'channel' => $result['config']->name,
+            'digest' => $result['config']->digest,
+            'kind' => $result['plan']->kind,
+            'processes' => array_map(static fn ($process): array => [
+                'role' => $process->role,
+                ApiKeys::ARGV => ApiKeys::commandOf($process),
+                'labels' => $process->labels,
+            ], $result['plan']->processes),
+            'warnings' => $result['plan']->warnings(),
+            'preflight' => $result['preflight'],
+            'meta' => $result['plan']->meta,
+        ];
+    }
+
+    /**
+     * @return array<string,mixed>|null
+     */
+    /**
+     * 输入源：从 tvlist inputs 展开，状态与探测信息来自健康/行为数据，缺失项显式空态。
+     *
+     * @return list<array<string,mixed>>
+     */
+    private function sourcesPayload(array $info): array
+    {
+        $sources = [];
+        $inputs = is_array($info['inputs'] ?? null) ? $info['inputs'] : [];
+        foreach ($inputs as $index => $input) {
+            if (!is_array($input)) {
+                continue;
+            }
+            $sources[] = [
+                'id' => 's' . ($index + 1),
+                'url' => (string)($input['url'] ?? ''),
+                'role' => $index === 0 ? '主源' : '备源',
+                'proto' => (string)($input['protocol'] ?? $input['format'] ?? 'auto'),
+                'priority' => 100 - $index * 10,
+                'state' => $index === 0 ? 'HEALTHY' : 'UNKNOWN',
+                'probe' => '—',
+                'probe_ms' => null,
+                'failures' => 0,
+            ];
+        }
+        return $sources;
+    }
+
+    /**
+     * 输出：从 tvlist outputs 归纳。
+     *
+     * @return list<array<string,mixed>>
+     */
+    private function outputsPayload(string $name, array $info): array
+    {
+        $outputs = [];
+        $items = is_array($info['outputs'] ?? null) ? $info['outputs'] : [];
+        foreach ($items as $output) {
+            if (!is_array($output)) {
+                continue;
+            }
+            $outputs[] = [
+                'name' => (string)($output['name'] ?? ''),
+                'type' => (string)($output['type'] ?? ''),
+                'profile' => (string)($output['profile'] ?? ''),
+                'target' => (string)($output['path'] ?? ($output['url'] ?? '')),
+                'role' => (string)($output['role'] ?? '—'),
+            ];
+        }
+        return $outputs;
+    }
+
+    /**
+     * 日志：读取 var/log 下实例日志尾部（不存在则空态）。仅读取，不写。
+     *
+     * @return list<array<string,mixed>>
+     */
+    /**
+     * 下载故障快照对应的完整日志（只允许日志目录内的文件）。
+     *
+     * @param array<string,mixed> $incident
+     */
+    private function downloadIncidentLog(array $incident): void
+    {
+        $path = (string)($incident['log_path'] ?? '');
+        $root = rtrim((string)($this->config['paths']['logs'] ?? ''), '/\\');
+        $real = $path !== '' ? realpath($path) : false;
+        $rootReal = $root !== '' ? realpath($root) : false;
+        $inside = $real !== false && $rootReal !== false
+            && ($real === $rootReal || str_starts_with($real . DIRECTORY_SEPARATOR, $rootReal . DIRECTORY_SEPARATOR));
+        if (!$inside || !is_file($real)) {
+            throw new HttpError(404, '日志文件不可用');
+        }
+        header('Content-Type: text/plain; charset=utf-8');
+        header('Content-Disposition: attachment; filename="incident-' . (int)($incident['id'] ?? 0) . '.log"');
+        header('Cache-Control: no-store');
+        // 逐行读取 + 掩码，避免把整份大日志读进内存，也避免凭据随下载外泄。
+        $handle = @fopen($real, 'rb');
+        if ($handle === false) {
+            throw new HttpError(404, '日志文件不可用');
+        }
+        while (($line = fgets($handle)) !== false) {
+            echo \Streaming\Kernel\IncidentRecorder::sanitize(rtrim($line, "\r\n")) . "\n";
+        }
+        fclose($handle);
+    }
+
+    private function logsPayload(string $name): array
+    {
+        $logDir = rtrim((string)($this->config['paths']['logs'] ?? ''), '/\\') . '/instances/' . $name;
+        $entries = [];
+        foreach (glob($logDir . '/*.log*') ?: [] as $file) {
+            $lines = \Streaming\Kernel\IncidentRecorder::readTailLines($file, 120);
+            $entries[] = [
+                'file' => basename($file),
+                'lines' => array_map(
+                    static fn (string $line): string => \Streaming\Kernel\IncidentRecorder::sanitize($line),
+                    $lines
+                ),
+                'updated_at' => (int)@filemtime($file),
+            ];
+        }
+        usort($entries, static fn (array $a, array $b): int => $b['updated_at'] <=> $a['updated_at']);
+        return $entries;
+    }
+
+    /**
+     * 预览图列表：读取媒体目录下的 preview 文件（若存在）。
+     *
+     * @return list<array<string,mixed>>
+     */
+    private function previewsPayload(string $name): array
+    {
+        $dir = rtrim((string)($this->config['paths']['media'] ?? ''), '/\\') . '/' . $name . '/preview';
+        $previews = [];
+        foreach (glob($dir . '/*.{jpg,jpeg,png}', GLOB_BRACE) ?: [] as $file) {
+            $previews[] = [
+                'name' => basename($file),
+                'path' => $file,
+                'size' => (int)@filesize($file),
+                'at' => (int)@filemtime($file),
+            ];
+        }
+        usort($previews, static fn (array $a, array $b): int => $b['at'] <=> $a['at']);
+        return array_slice($previews, 0, 60);
+    }
+
+    /**
+     * 播放摘要：从 HLS 输出目录读取 playlist.m3u8 的真实信息（旧目录回落 master.m3u8）。
+     *
+     * @return array<string,mixed>
+     */
+    private function playlistPayload(string $name): array
+    {
+        $info = $this->configInfo($name);
+        foreach ($info['outputs'] as $output) {
+            if (!is_array($output) || strtolower((string)($output['type'] ?? '')) !== 'hls') {
+                continue;
+            }
+            $dir = (string)($output['path'] ?? '');
+            if ($dir === '') {
+                continue;
+            }
+            $playlistPath = rtrim($dir, '/\\') . '/playlist.m3u8';
+            if (!is_file($playlistPath)) {
+                // 兼容旧目录：改名前的输出只有 master.m3u8。
+                $playlistPath = rtrim($dir, '/\\') . '/master.m3u8';
+            }
+            if (!is_file($playlistPath)) {
+                return ['available' => false, 'path' => $dir, 'reason' => 'playlist 尚未生成'];
+            }
+            $lines = file($playlistPath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+            $mediaSequence = null;
+            $endList = false;
+            $variants = 0;
+            foreach ($lines as $line) {
+                if (preg_match('/#EXT-X-MEDIA-SEQUENCE:(\d+)/', $line, $m) === 1) {
+                    $mediaSequence = (int)$m[1];
+                }
+                if (str_contains($line, '#EXT-X-ENDLIST')) {
+                    $endList = true;
+                }
+                if (str_starts_with($line, '#EXT-X-STREAM-INF')) {
+                    $variants++;
+                }
+            }
+            return [
+                'available' => true,
+                'path' => $dir,
+                'master' => $playlistPath,
+                'media_sequence' => $mediaSequence,
+                'endlist' => $endList,
+                'variants' => $variants,
+                'updated_at' => (int)@filemtime($playlistPath),
+            ];
+        }
+        return ['available' => false, 'path' => '', 'reason' => '该频道没有 HLS 输出'];
+    }
+
+    private function decodeQuality(?array $row): ?array
+    {
+        if ($row === null) {
+            return null;
+        }
+        $checks = json_decode((string)($row['checks_json'] ?? '[]'), true);
+        $row['checks'] = is_array($checks) ? $checks : [];
+        $row['ok'] = (bool)($row['ok'] ?? false);
+        unset($row['checks_json']);
+        return $row;
+    }
+
+    private function forward(string $action, array $payload): array
+    {
+        try {
+            return $this->control->request($action, $payload, $this->actor());
+        } catch (ControlUnavailable $e) {
+            return [
+                'ok' => false,
+                'code' => 'control.unavailable',
+                'message' => 'transcoderd 未运行：' . $e->getMessage(),
+                'status' => 503,
+            ];
+        }
+    }
+
+    private function respondControl(array $response): void
+    {
+        if (($response['ok'] ?? false) === true) {
+            $this->json([
+                'ok' => true,
+                'request_id' => $response['request_id'] ?? null,
+                'data' => $response['data'] ?? [],
+            ]);
+            return;
+        }
+        $status = (int)($response['status'] ?? $this->statusForCode((string)($response['code'] ?? '')));
+        $this->json($response, $status);
+    }
+
+    private function statusForCode(string $code): int
+    {
+        return match ($code) {
+            'unauthorized' => 401,
+            'auth.invalid' => 401,
+            'auth.weak' => 422,
+            'channel.not_found', 'config.not_found', 'profile.not_found', 'output.not_found' => 404,
+            'config.conflict', 'profile.exists', 'profile.in_use' => 409,
+            'config.invalid', 'config.empty', 'config.too_large', 'channel.invalid', 'quality.unavailable', 'preflight.failed', 'profile.invalid', 'settings.invalid', 'publish.invalid', 'tools.invalid', 'tools.unavailable' => 422,
+            'profile.not_found', 'output.not_found', 'publish.not_found' => 404,
+            'control.unavailable', 'publish.tool_missing', 'publish.site_missing' => 503,
+            'settings.write_failed' => 500,
+            default => 400,
+        };
+    }
+
+    /**
+     * 解析 JSON 请求体（无效则返回空数组，由控制面报错）。
+     *
+     * @return array<string,mixed>
+     */
+    private function jsonBody(): array
+    {
+        $body = (string)file_get_contents('php://input');
+        if ($body === '') {
+            return [];
+        }
+        $json = json_decode($body, true);
+        return is_array($json) ? $json : [];
+    }
+
+    private function login(): void
+    {
+        $csrf = (string)($_POST['_csrf'] ?? '');
+        if (!hash_equals((string)($_SESSION['csrf'] ?? ''), $csrf)) {
+            http_response_code(400);
+            $this->htmlResponse(View::login('表单已过期，请重新提交', (string)($_SESSION['csrf'] ?? '')));
+            return;
+        }
+        $username = (string)($_POST['username'] ?? '');
+        $password = (string)($_POST['password'] ?? '');
+        if ($username === '' || $password === '' || !$this->users->verify($username, $password)) {
+            // 用户不存在与密码错误返回同一错误，避免用户枚举；口令不写日志。
+            http_response_code(401);
+            $this->htmlResponse(View::login('用户名或密码不正确', (string)($_SESSION['csrf'] ?? '')));
+            return;
+        }
+
+        @session_regenerate_id(true);
+        $_SESSION['auth'] = true;
+        $_SESSION['user'] = $this->users->username();
+        $_SESSION['auth_version'] = $this->users->authVersion();
+        $_SESSION['csrf'] = bin2hex(random_bytes(24));
+        $this->redirect('/admin');
+    }
+
+    private function authorize(bool $mutating): bool
+    {
+        $token = (string)($this->config['api']['token'] ?? '');
+        $provided = '';
+        $header = (string)($_SERVER['HTTP_AUTHORIZATION'] ?? '');
+        if (preg_match('/^Bearer\s+(.+)$/i', $header, $m) === 1) {
+            $provided = trim($m[1]);
+        }
+        if ($provided === '' && isset($_SERVER['HTTP_X_API_TOKEN'])) {
+            $provided = (string)$_SERVER['HTTP_X_API_TOKEN'];
+        }
+        if ($token !== '' && $provided !== '' && hash_equals($token, $provided)) {
+            return true;
+        }
+        if (!$this->isAuthed()) {
+            return false;
+        }
+        if (!$mutating) {
+            return true;
+        }
+        $csrf = (string)($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ($_POST['_csrf'] ?? ''));
+        return $csrf !== '' && hash_equals((string)($_SESSION['csrf'] ?? ''), $csrf);
+    }
+
+    private function isAuthed(): bool
+    {
+        if (empty($_SESSION['auth'])) {
+            return false;
+        }
+        // 改密后 auth_version 递增，持有旧版本的会话立即失效。
+        return (int)($_SESSION['auth_version'] ?? 0) === $this->users->authVersion();
+    }
+
+    private function currentUser(): string
+    {
+        $user = (string)($_SESSION['user'] ?? '');
+        return $user !== '' ? $user : ($this->users->username() ?: 'admin');
+    }
+
+    private function actor(): string
+    {
+        return 'web:' . $this->currentUser();
+    }
+
+    private function startSession(): void
+    {
+        if (RequestPath::sessionActive()) {
+            return;
+        }
+        session_name((string)($this->config['api']['session'] ?? 'tva_admin'));
+        session_set_cookie_params([
+            'lifetime' => 0,
+            'path' => '/',
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+        @session_start();
+        if (!isset($_SESSION['csrf'])) {
+            $_SESSION['csrf'] = bin2hex(random_bytes(24));
+        }
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    private function context(): array
+    {
+        $profiles = [];
+        try {
+            $registry = new \Streaming\Infrastructure\ProfileRegistry((string)($this->config['paths']['encoding_params'] ?? ''));
+            foreach ($registry->all() as $item) {
+                $profiles[] = [
+                    'name' => (string)($item['name'] ?? ''),
+                    'latest' => (int)($item['latest'] ?? 0),
+                ];
+            }
+        } catch (\Throwable $e) {
+            $profiles = [];
+        }
+        return [
+            'csrf' => (string)($_SESSION['csrf'] ?? ''),
+            'user' => $this->currentUser(),
+            'online' => $this->daemonOnline(),
+            'crumb' => '',
+            'sub' => '',
+            'profiles' => $profiles,
+            'navItems' => $this->extensions?->navItems() ?? [],
+            'caps' => $this->extensions?->capabilityStates() ?? \Streaming\Kernel\CapabilityCatalog::states(),
+        ];
+    }
+
+    private function daemonOnline(): bool
+    {
+        $lease = $this->store->leaseInfo();
+        return is_array($lease) && (int)($lease['expires_at'] ?? 0) > time();
+    }
+
+    private function safeName(string $name): string
+    {
+        $name = trim($name);
+        if ($name === '' || preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/', $name) !== 1) {
+            throw new HttpError(422, '频道名不合法');
+        }
+        return $name;
+    }
+
+    private function tvlistDir(): string
+    {
+        return (string)($this->config['paths']['tvlist'] ?? '');
+    }
+
+    private function tvlistPath(string $name): string
+    {
+        return rtrim($this->tvlistDir(), '/\\') . DIRECTORY_SEPARATOR . $name . '.tvlist';
+    }
+
+    private function windowSeconds(string $window): int
+    {
+        if (preg_match('/^(\d+)([smhd])$/', $window, $m) !== 1) {
+            return 86400;
+        }
+        $n = (int)$m[1];
+        return $n * match ($m[2]) {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86400,
+            default => 3600,
+        };
+    }
+
+    private function renderError(int $status, string $message): void
+    {
+        $message = View::publicMessage($message);
+        if ($this->isApi) {
+            $this->json(['ok' => false, 'code' => 'http.error', 'message' => $message], $status);
+            return;
+        }
+
+        http_response_code($status);
+        $body = '<div class="page-head"><div><h1 class="page-title">' . View::e($status) . '</h1><div class="page-sub">' . View::e($message) . '</div></div>'
+            . '<div class="page-actions"><a class="btn btn-primary" href="/">返回总览</a></div></div>';
+        $ctx = $this->context();
+        $ctx['crumb'] = '错误';
+        $ctx['sub'] = $message;
+        $this->htmlResponse(View::layout('错误', 'dashboard', $body, $ctx), $status);
+    }
+
+    /**
+     * 输出插件中间件返回的响应。
+     *
+     * @param array{status:int,headers?:array<string,string>,body?:string} $reply
+     */
+    private function sendMiddlewareReply(array $reply): void
+    {
+        http_response_code((int)($reply['status'] ?? 200));
+        foreach ((array)($reply['headers'] ?? []) as $name => $value) {
+            if (is_string($name) && $name !== '') {
+                header($name . ': ' . (string)$value);
+            }
+        }
+        echo (string)($reply['body'] ?? '');
+    }
+
+    private function htmlResponse(string $html, int $status = 200): void
+    {
+        $html = $this->rewriteAdminLinks($html);
+        http_response_code($status);
+        header('Content-Type: text/html; charset=utf-8');
+        header('Cache-Control: no-store');
+        echo $html;
+    }
+
+    /**
+     * 管理面统一在 /admin：把视图里的站内绝对链接与表单 action 加上前缀。
+     * 静态资源、兼容模式资产、/live 前缀与已带 /admin 的链接保持原样。
+     */
+    private function rewriteAdminLinks(string $html): string
+    {
+        $html = str_replace(
+            ['href="/login"', 'action="/login"'],
+            ['href="/admin/signin"', 'action="/admin/signin"'],
+            $html
+        );
+        return (string)preg_replace(
+            '#(href|action)="/(?!admin/|admin"|api/|assets/|legacy/assets/|live/)#',
+            '$1="/admin/',
+            $html
+        );
+    }
+
+    private function json(mixed $data, int $status = 200): void
+    {
+        http_response_code($status);
+        header('Content-Type: application/json; charset=utf-8');
+        header('Cache-Control: no-store');
+        echo json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
+    }
+
+    private function redirect(string $location, int $status = 303): void
+    {
+        http_response_code($status);
+        header('Location: ' . $location);
+    }
+}

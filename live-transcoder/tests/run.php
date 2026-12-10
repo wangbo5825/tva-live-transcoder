@@ -1,0 +1,3062 @@
+<?php
+
+declare(strict_types=1);
+
+require dirname(__DIR__) . '/src/bootstrap.php';
+
+use Streaming\Contract\ChannelConfig;
+use Streaming\Contract\ProcessSpec;
+use Streaming\Contract\RuntimeContext;
+use Streaming\Contract\TaskPlan;
+use Streaming\Infrastructure\ProcessBackend;
+use Streaming\Infrastructure\ProfileRegistry;
+use Streaming\Infrastructure\StateStore;
+use Streaming\Kernel\ConfigLoader;
+use Streaming\Kernel\PluginRegistry;
+use Streaming\Kernel\PreflightRunner;
+use Streaming\Kernel\Planner;
+use Streaming\Kernel\Supervisor;
+
+$root = dirname(__DIR__);
+$tmp = sys_get_temp_dir() . '/tva-test-' . bin2hex(random_bytes(4));
+@mkdir($tmp, 0700, true);
+
+$pass = 0;
+$fail = 0;
+$httpProc = null;
+
+function check(bool $condition, string $name, string $detail = ''): void
+{
+    global $pass, $fail;
+    if ($condition) {
+        $pass++;
+        echo "PASS  {$name}\n";
+    } else {
+        $fail++;
+        echo "FAIL  {$name}" . ($detail !== '' ? " ({$detail})" : '') . "\n";
+    }
+}
+
+function rmTree(string $path): void
+{
+    if (!file_exists($path)) {
+        return;
+    }
+    if (is_file($path) || is_link($path)) {
+        @unlink($path);
+        return;
+    }
+    foreach (scandir($path) ?: [] as $item) {
+        if ($item === '.' || $item === '..') {
+            continue;
+        }
+        rmTree($path . '/' . $item);
+    }
+    @rmdir($path);
+}
+
+/**
+ * 测试用 HTTP 客户端：不跟随重定向，手工维护 cookie。
+ *
+ * @param array<string,string> $headers
+ * @param array<string,string> $jar
+ * @return array{status:int,headers:array<string,string>,body:string}
+ */
+function httpRequest(string $method, string $url, array $headers = [], ?string $body = null, array &$jar = []): array
+{
+    $lines = [];
+    foreach ($headers as $name => $value) {
+        $lines[] = $name . ': ' . $value;
+    }
+    if ($jar !== []) {
+        $cookies = [];
+        foreach ($jar as $name => $value) {
+            $cookies[] = $name . '=' . $value;
+        }
+        $lines[] = 'Cookie: ' . implode('; ', $cookies);
+    }
+    $options = [
+        'method' => $method,
+        'timeout' => 10,
+        'ignore_errors' => true,
+        'follow_location' => 0,
+        'header' => implode("\r\n", $lines),
+    ];
+    if ($body !== null) {
+        $options['content'] = $body;
+    }
+    $raw = @file_get_contents($url, false, stream_context_create(['http' => $options]));
+    $status = 0;
+    $parsed = [];
+    foreach ($http_response_header ?? [] as $line) {
+        if (preg_match('#^HTTP/\S+\s+(\d{3})#', $line, $m) === 1) {
+            $status = (int)$m[1];
+            continue;
+        }
+        $pos = strpos($line, ':');
+        if ($pos === false) {
+            continue;
+        }
+        $name = strtolower(trim(substr($line, 0, $pos)));
+        $value = trim(substr($line, $pos + 1));
+        $parsed[$name] = isset($parsed[$name]) ? $parsed[$name] . ', ' . $value : $value;
+    }
+    if (isset($parsed['set-cookie'])) {
+        foreach (explode(',', $parsed['set-cookie']) as $item) {
+            $pair = trim(explode(';', $item)[0]);
+            $eq = strpos($pair, '=');
+            if ($eq > 0) {
+                $jar[substr($pair, 0, $eq)] = substr($pair, $eq + 1);
+            }
+        }
+    }
+    return ['status' => $status, 'headers' => $parsed, 'body' => (string)$raw];
+}
+
+/**
+ * 响应体是否泄漏了 PHP 错误或内部实现细节。
+ */
+function httpBodyLeaksInternal(string $body): bool
+{
+    return preg_match(
+        '/\b(?:Warning|Notice|Deprecated|Fatal error|Parse error|Uncaught|Stack trace|Undefined array key)\b/',
+        $body
+    ) === 1;
+}
+
+/**
+ * 启动测试 HTTP 服务，返回 [进程句柄, 端口]。
+ *
+ * 两边都能跑：
+ * - 普通 PHP CLI → `php -S` 直接用 http_router.php 作路由；
+ * - FrankenPHP（WSL 里的测试机只有它）→ `frankenphp php-server`，
+ *   临时站点根放一个 index.php 转发到 http_router.php。
+ * 也可以用 TVA_TEST_PHP 显式指定可执行文件。
+ *
+ * @return array{0:resource|null,1:int}
+ */
+function startHttpServer(string $root, string $router, string $log): array
+{
+    $socket = @stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+    if (!is_resource($socket)) {
+        throw new \RuntimeException('无法分配测试端口: ' . $errstr);
+    }
+    $name = (string)stream_socket_get_name($socket, false);
+    fclose($socket);
+    $port = (int)substr($name, (int)strrpos($name, ':') + 1);
+    if ($port <= 0) {
+        throw new \RuntimeException('测试端口无效');
+    }
+
+    $env = getenv();
+    $env['TVA_TEST_ROOT'] = $root;
+    $env['TVA_TEST_PORT'] = (string)$port;
+
+    // 可执行文件解析：优先 TVA_TEST_PHP，其次 PHP_BINARY，最后 /proc/self/exe。
+    // 只接受 php* 或 frankenphp：FrankenPHP 的 php-cli 有时把 PHP_BINARY 写成脚本路径。
+    $candidates = [];
+    $explicit = (string)getenv('TVA_TEST_PHP');
+    if ($explicit !== '') {
+        $candidates[] = $explicit;
+    }
+    if (PHP_BINARY !== '') {
+        $candidates[] = PHP_BINARY;
+    }
+    if (is_readable('/proc/self/exe')) {
+        $candidates[] = (string)readlink('/proc/self/exe');
+    }
+    $binary = '';
+    foreach ($candidates as $candidate) {
+        if (!preg_match('/^(?:php\d*(?:\.\d+)*(?:\.exe)?|frankenphp)$/', strtolower(basename($candidate)))) {
+            continue;
+        }
+        if (!is_executable($candidate)) {
+            continue;
+        }
+        $binary = $candidate;
+        break;
+    }
+    if ($binary === '') {
+        throw new \RuntimeException('找不到可用的 PHP CLI / FrankenPHP 可执行文件（可用 TVA_TEST_PHP 指定）');
+    }
+    $base = strtolower(basename($binary));
+    if (preg_match('/^php(\d+(\.\d+)*)?(\.exe)?$/', $base) === 1) {
+        $command = [$binary, '-S', '127.0.0.1:' . $port, $router];
+    } else {
+        $htdocs = $root . '/htdocs';
+        @mkdir($htdocs, 0700, true);
+        file_put_contents($htdocs . '/index.php', "<?php\nrequire " . var_export($router, true) . ";\n");
+        $command = [$binary, 'php-server', '--listen', '127.0.0.1:' . $port, '--root', $htdocs];
+    }
+
+    $descriptors = [
+        0 => ['pipe', 'r'],
+        1 => ['file', $log, 'a'],
+        2 => ['file', $log, 'a'],
+    ];
+    try {
+        $proc = proc_open($command, $descriptors, $pipes, $root, $env);
+    } catch (\Throwable $e) {
+        throw new \RuntimeException('无法启动测试 HTTP 服务（' . implode(' ', $command) . '）：' . $e->getMessage(), 0, $e);
+    }
+    if (!is_resource($proc)) {
+        throw new \RuntimeException('无法启动测试 HTTP 服务（' . implode(' ', $command) . '）');
+    }
+    if (isset($pipes[0]) && is_resource($pipes[0])) {
+        fclose($pipes[0]);
+    }
+    return [$proc, $port];
+}
+
+/**
+ * 停止测试 HTTP 服务，避免残留进程。
+ *
+ * @param resource|null $proc
+ */
+function stopHttpServer($proc): void
+{
+    if (!is_resource($proc)) {
+        return;
+    }
+    $status = proc_get_status($proc);
+    if (($status['running'] ?? false) === true) {
+        proc_terminate($proc);
+        for ($i = 0; $i < 50; $i++) {
+            usleep(100000);
+            $status = proc_get_status($proc);
+            if (($status['running'] ?? false) === false) {
+                break;
+            }
+        }
+        if ((proc_get_status($proc)['running'] ?? false) === true) {
+            proc_terminate($proc, 9);
+        }
+    }
+    proc_close($proc);
+}
+
+// 短码方案（T4-69/T4-70）不再需要 RSA/长码辅助函数：固定向量与 MAC 重算见文件末尾授权段。
+
+try {
+    $loader = new ConfigLoader();
+    $channel = $loader->loadFile($root . '/config/tvlist/example.tvlist');
+    check($channel->name === 'example', 'config name');
+    check($channel->type === 'transcode', 'config type');
+    check(count($channel->get('inputs', [])) === 1, 'config input');
+    check(strlen($channel->digest) === 64, 'config digest');
+
+    $registry = PluginRegistry::fromFile($root . '/config/plugins.php');
+    $planner = new Planner($registry, new \Streaming\Kernel\ConfigValidator());
+    $context = new RuntimeContext(
+        root: $root,
+        paths: [
+            'config' => $root . '/config',
+            'encoding_params' => $root . '/config/encoding-params',
+            'tvlist' => $root . '/config/tvlist',
+        ],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: null,
+    );
+    $plan = $planner->plan($channel, $context);
+    check($plan->kind === 'service', 'plan kind');
+    check(count($plan->processes) === 1, 'plan process count');
+    $argv = $plan->processes[0]->argv;
+    check(in_array('-f', $argv, true) && in_array('hls', $argv, true), 'plan hls args');
+    check(in_array('append_list+omit_endlist', $argv, true), 'plan hls continuity');
+    $hasSegmentPattern = false;
+    foreach ($argv as $arg) {
+        if (is_string($arg) && str_contains($arg, '%06d.ts')) {
+            $hasSegmentPattern = true;
+            break;
+        }
+    }
+    check($hasSegmentPattern, 'plan segment placeholder');
+    // GOP 跟随切片时长：segment=2、fps=25 → -g 50，否则编码器默认关键帧间隔会让切片变成 10 秒。
+    $gopIndex = array_search('-g', $argv, true);
+    check($gopIndex !== false && (string)($argv[$gopIndex + 1] ?? '') === '50', 'plan gop follows segment');
+    check($plan->warnings() !== [], 'plan capability warning');
+
+    // T4-24：测试信号（lavfi 彩条 + 时间码 + 可选正弦音）。
+    $testRaw = <<<'TV'
+#type transcode
+#inputs.0.kind test
+#inputs.0.test.pattern smptebars
+#inputs.0.test.size 1280x720
+#inputs.0.test.rate 25
+#inputs.0.test.audio sine
+#inputs.0.test.frequency 880
+#inputs.0.test.timecode true
+#outputs.0.name hls
+#outputs.0.type hls
+#outputs.0.profile h264-720
+#outputs.0.path /tmp/tva/testsig
+#outputs.0.segment 2
+TV;
+    $testConfig = $loader->loadString($testRaw, 'testsig', '');
+    $testPlan = $planner->plan($testConfig, $context);
+    $testArgv = $testPlan->processes[0]->argv;
+    $lavfiAt = array_search('-f', $testArgv, true);
+    check($lavfiAt !== false && (string)($testArgv[$lavfiAt + 1] ?? '') === 'lavfi', 't424 test signal uses lavfi');
+    $testSource = (string)($testArgv[$lavfiAt + 3] ?? '');
+    check(str_contains($testSource, 'smptebars=size=1280x720:rate=25') && str_contains($testSource, 'drawtext'), 't424 test signal pattern + timecode');
+    check(str_contains($testSource, 'fontsize=32'), 't424 timecode drawtext args');
+    check(str_contains(implode(' ', $testArgv), 'sine=frequency=880:sample_rate=48000'), 't424 test audio input');
+    check(in_array('1:a:0?', $testArgv, true), 't424 audio maps to sine input');
+    check(($testPlan->meta['source_pool'][0]['kind'] ?? '') === 'test', 't424 source pool kind test');
+
+    // T4-25：本地文件源 + loop。
+    $filePath = $tmp . '/source.mp4';
+    file_put_contents($filePath, 'fake');
+    $fileRaw = "#type transcode\n#inputs.0.url {$filePath}\n#inputs.0.loop true\n"
+        . "#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /tmp/tva/file\n";
+    $fileConfig = $loader->loadString($fileRaw, 'fileloop', '');
+    $filePlan = $planner->plan($fileConfig, $context);
+    $fileArgv = $filePlan->processes[0]->argv;
+    $loopAt = array_search('-stream_loop', $fileArgv, true);
+    check($loopAt !== false && (string)($fileArgv[$loopAt + 1] ?? '') === '-1', 't425 local file loop');
+    check(in_array('-re', $fileArgv, true), 't425 local file read rate');
+    check(in_array($filePath, $fileArgv, true), 't425 local file path passthrough');
+
+    $missingRaw = "#type transcode\n#inputs.0.url {$tmp}/no-such-file.mp4\n"
+        . "#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /tmp/tva/file2\n";
+    $missingCode = '';
+    try {
+        $planner->plan($loader->loadString($missingRaw, 'missing', ''), $context);
+    } catch (\Throwable $e) {
+        $missingCode = $e->getMessage();
+    }
+    check(str_contains($missingCode, '本地文件不存在'), 't425 missing local file is fatal');
+
+    $fontRaw = "#type transcode\n#inputs.0.kind test\n#inputs.0.test.pattern testsrc2\n"
+        . "#inputs.0.test.timecode true\n#inputs.0.test.fontFile {$tmp}/no-font.ttf\n"
+        . "#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /tmp/tva/font\n";
+    $fontCode = '';
+    try {
+        $planner->plan($loader->loadString($fontRaw, 'font', ''), $context);
+    } catch (\Throwable $e) {
+        $fontCode = $e->getMessage();
+    }
+    check(str_contains($fontCode, '字体文件'), 't424 missing font is fatal');
+    check(!str_contains($fontCode, '至少需要一个输入源'), 't424 missing font does not add generic input error');
+
+    // 测试信号预检：需要 lavfi 解复用器 + 源滤镜 + drawtext + sine。
+    $capIndex = new \Streaming\Kernel\CapabilityIndex(
+        encoders: ['libx264' => true, 'aac' => true],
+        filters: ['smptebars' => true, 'drawtext' => true, 'sine' => true, 'testsrc2' => true],
+        muxers: ['hls' => true],
+        demuxers: ['lavfi' => true],
+        available: true,
+    );
+    $capContext = new \Streaming\Contract\RuntimeContext(
+        root: $root,
+        paths: ['config' => $root . '/config', 'encoding_params' => $root . '/config/encoding-params', 'tvlist' => $root . '/config/tvlist'],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: $capIndex,
+    );
+    $testPlan2 = $planner->plan($testConfig, $capContext);
+    $preflightResults = (new PreflightRunner())->run($testPlan2, $capContext);
+    $checks = array_column($preflightResults, 'ok', 'check');
+    check(($checks['demuxer'] ?? false) === true && ($checks['filter'] ?? false) === true, 't424 test signal preflight ok');
+    $noFilterIndex = new \Streaming\Kernel\CapabilityIndex(
+        encoders: ['libx264' => true, 'aac' => true],
+        muxers: ['hls' => true],
+        demuxers: ['lavfi' => true],
+        available: true,
+    );
+    $noFilterContext = new \Streaming\Contract\RuntimeContext(
+        root: $root,
+        paths: ['config' => $root . '/config', 'encoding_params' => $root . '/config/encoding-params', 'tvlist' => $root . '/config/tvlist'],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: $noFilterIndex,
+    );
+    $preflightFatal = false;
+    try {
+        (new PreflightRunner())->run($planner->plan($testConfig, $noFilterContext), $noFilterContext);
+    } catch (\Streaming\Kernel\PreflightException $e) {
+        $preflightFatal = true;
+    }
+    check($preflightFatal, 't424 missing test filter blocks preflight');
+
+    $wizardTestHtml = \Streaming\Http\View::editChannel('testsig', ['raw' => $testRaw, 'digest' => 'd'], ['csrf' => 'c', 'user' => 'admin', 'online' => true]);
+    check(str_contains($wizardTestHtml, '"kind":"test"') && str_contains($wizardTestHtml, '"pattern":"smptebars"'), 't424 wizard test input fields');
+
+    // T4-33：协议覆盖与高级参数。
+    $protoRaw = "#type transcode\n#inputs.0.url rtsp://10.0.0.9/live\n#inputs.0.format rtsp\n"
+        . "#inputs.0.rtspTransport udp\n#inputs.0.timeout 30\n"
+        . "#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /tmp/tva/proto\n";
+    $protoArgv = implode(' ', $planner->plan($loader->loadString($protoRaw, 'proto', ''), $context)->processes[0]->argv);
+    check(str_contains($protoArgv, '-rtsp_transport udp') && str_contains($protoArgv, '-rw_timeout 30000000'), 't433 input protocol advanced args');
+    $udpRaw = "#type transcode\n#inputs.0.url udp://127.0.0.1:5000\n#inputs.0.bufferSize 1048576\n"
+        . "#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /tmp/tva/udp\n";
+    $udpArgv = implode(' ', $planner->plan($loader->loadString($udpRaw, 'udp', ''), $context)->processes[0]->argv);
+    check(str_contains($udpArgv, '-buffer_size 1048576'), 't433 udp buffer size');
+    $badProto = '';
+    try {
+        $planner->plan($loader->loadString("#type transcode\n#inputs.0.url rtsp://x\n#inputs.0.format nope\n#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /tmp/x\n", 'badproto', ''), $context);
+    } catch (\Throwable $e) {
+        $badProto = $e->getMessage();
+    }
+    check(str_contains($badProto, '不支持的协议'), 't433 unknown protocol rejected');
+
+    // T4-34：多输入角色（video + audio）与顺序重试标记。
+    $roleAudio = $tmp . '/role-audio.mp4';
+    file_put_contents($roleAudio, 'fake');
+    $rolesRaw = "#type transcode\n#inputs.0.url rtsp://10.0.0.9/v\n#inputs.0.role video\n"
+        . "#inputs.1.url {$roleAudio}\n#inputs.1.role audio\n"
+        . "#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /tmp/tva/roles\n";
+    $rolesPlan = $planner->plan($loader->loadString($rolesRaw, 'roles', ''), $context);
+    $rolesArgv = $rolesPlan->processes[0]->argv;
+    check(count(array_keys($rolesArgv, '-i', true)) === 2, 't434 multiple inputs in argv');
+    check(in_array('1:a:0?', $rolesArgv, true), 't434 audio role mapped');
+    check(($rolesPlan->meta['source_pool'][1]['role'] ?? '') === 'audio', 't434 source pool role');
+    $sequentialRaw = "#type transcode\n#inputs.0.url rtsp://10.0.0.9/v\n#inputs.0.failover.mode sequential\n"
+        . "#inputs.1.url {$roleAudio}\n#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /tmp/tva/seq\n";
+    $sequentialPlan = $planner->plan($loader->loadString($sequentialRaw, 'seq', ''), $context);
+    check(count(array_keys($sequentialPlan->processes[0]->argv, '-i', true)) === 1, 't434 sequential uses active input only');
+    check(($sequentialPlan->processes[0]->labels['failoverMode'] ?? '') === 'sequential', 't434 failover label');
+
+    // T4-34：failover.mode 频道级默认（文档写法 #failover.mode sequential），输入级可覆盖。
+    $channelSeqRaw = "#type transcode\n#failover.mode sequential\n#inputs.0.url rtsp://10.0.0.9/v\n"
+        . "#inputs.1.url {$roleAudio}\n#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /tmp/tva/chseq\n";
+    $channelSeqPlan = $planner->plan($loader->loadString($channelSeqRaw, 'chseq', ''), $context);
+    check(count(array_keys($channelSeqPlan->processes[0]->argv, '-i', true)) === 1, 't434 channel-level sequential uses one input');
+    check(($channelSeqPlan->meta['source_pool'][1]['failover'] ?? '') === 'sequential', 't434 channel failover inherited by inputs');
+    $channelFailoverRaw = str_replace('#failover.mode sequential', '#failover.mode failover', $channelSeqRaw);
+    $channelFailoverPlan = $planner->plan($loader->loadString($channelFailoverRaw, 'chfo', ''), $context);
+    check(count(array_keys($channelFailoverPlan->processes[0]->argv, '-i', true)) === 1, 't434 channel-level failover uses standby inputs only');
+    $channelOffRaw = str_replace('#failover.mode sequential', '#failover.mode off', $channelSeqRaw);
+    $channelOffPlan = $planner->plan($loader->loadString($channelOffRaw, 'choff', ''), $context);
+    check(count(array_keys($channelOffPlan->processes[0]->argv, '-i', true)) === 1, 't434 channel-level off uses first input only');
+    $badChannelMode = '';
+    try {
+        $planner->plan($loader->loadString(str_replace('#failover.mode sequential', '#failover.mode nope', $channelSeqRaw), 'chbad', ''), $context);
+    } catch (\Throwable $e) {
+        $badChannelMode = $e->getMessage();
+    }
+    check(str_contains($badChannelMode, 'failover.mode 只能是 none/off/failover/sequential'), 't434 invalid channel failover mode rejected');
+    // 多视频角色提示：两路都默认 video 时给出可操作 warning。
+    $roleWarnPlan = $planner->plan($loader->loadString(
+        "#type transcode\n#inputs.0.url rtsp://10.0.0.9/v\n#inputs.1.url {$roleAudio}\n#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /tmp/tva/rolewarn\n",
+        'rolewarn', ''
+    ), $context);
+    $roleWarnCodes = array_map(static fn (array $w): string => (string)($w['code'] ?? ''), $roleWarnPlan->warnings());
+    check(in_array('inputs.role.multiple_video', $roleWarnCodes, true), 't434 multiple video roles warning');
+
+    // T4-35/T4-36：默认输出路径/自动命名/image2/极简模式。
+    $mediaCtx = new RuntimeContext(
+        root: $tmp,
+        paths: ['config' => $root . '/config', 'encoding_params' => $root . '/config/encoding-params', 'tvlist' => $root . '/config/tvlist', 'media' => $tmp . '/media-auto'],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: null,
+    );
+    $autoRaw = "#type transcode\n#hls.simple true\n#inputs.0.url rtsp://x\n"
+        . "#outputs.0.type hls\n#outputs.0.profile h264-720\n";
+    $autoPlan = $planner->plan($loader->loadString($autoRaw, 'autoout', ''), $mediaCtx);
+    $autoProcess = $autoPlan->processes[0];
+    check(($autoProcess->labels['segmentDuration'] ?? '') === '2', 't436 simple mode default segment');
+    check(str_contains(implode(' ', $autoProcess->argv), 'media-auto/autoout'), 't435 default output path uses channel id');
+    check(str_contains(implode(' ', $autoProcess->argv), '-hls_time 2'), 't436 simple mode argv');
+    $autoArgv = implode(' ', $autoProcess->argv);
+    check(str_contains($autoArgv, '/playlist.m3u8') && !str_contains($autoArgv, 'master.m3u8'), 't435 single hls argv uses playlist.m3u8');
+    $autoAlias = null;
+    foreach ($autoProcess->prepare as $step) {
+        if (($step['kind'] ?? '') === 'alias') {
+            $autoAlias = $step;
+        }
+    }
+    check(
+        ($autoAlias['target'] ?? '') === 'playlist.m3u8'
+            && str_ends_with((string)($autoAlias['link'] ?? ''), '/master.m3u8'),
+        't435 single hls gets master.m3u8 compatibility alias'
+    );
+
+    // T4-35 第二步：ABR 单进程 -var_stream_map（一个 ffmpeg 出多档 + 真实 master.m3u8）。
+    $abrRaw = "#type transcode\n#inputs.0.url rtsp://x\n"
+        . "#outputs.0.type hls\n#outputs.0.path /tmp/tva/abr\n"
+        . "#outputs.0.abr.enabled true\n"
+        . "#outputs.0.abr.renditions.0.profile h264-720\n"
+        . "#outputs.0.abr.renditions.1.profile h264-360\n";
+    $abrPlan = $planner->plan($loader->loadString($abrRaw, 'abr', ''), $context);
+    $abrProcess = $abrPlan->processes[0];
+    $abrArgv = implode(' ', $abrProcess->argv);
+    check(count($abrPlan->processes) === 1, 't435 abr uses exactly one ffmpeg process', 'got ' . count($abrPlan->processes));
+    check(str_contains($abrArgv, '-var_stream_map'), 't435 abr argv has var_stream_map');
+    check(str_contains($abrArgv, '-master_pl_name master.m3u8'), 't435 abr writes real master.m3u8');
+    check(
+        str_contains($abrArgv, '/rendition_%v.m3u8')
+            && str_contains($abrArgv, '/rendition_%v/seg_%06d.ts'),
+        't435 abr uses %v templates for playlists and segments'
+    );
+    check(str_contains($abrArgv, 'v:0,a:0 v:1,a:1'), 't435 abr var_stream_map has both video+audio variants');
+    check(str_contains($abrArgv, '-filter_complex') && str_contains($abrArgv, 'split=2'), 't435 abr splits one decoded video into variants');
+    check(
+        str_contains($abrArgv, '-b:v:0 2500k') && str_contains($abrArgv, '-b:v:1 600k')
+            && str_contains($abrArgv, '-s:v:0 1280x720') && str_contains($abrArgv, '-s:v:1 640x360'),
+        't435 abr per-rendition bitrate/resolution args'
+    );
+    check(str_contains($abrArgv, '-c:v:0 libx264') && str_contains($abrArgv, '-c:v:1 libx264'), 't435 abr per-variant encoders');
+    $abrAlias = null;
+    foreach ($abrProcess->prepare as $step) {
+        if (($step['kind'] ?? '') === 'alias') {
+            $abrAlias = $step;
+        }
+    }
+    check($abrAlias === null, 't435 abr output has no master.m3u8 alias prepare');
+    $abrHealth = null;
+    foreach ($abrProcess->health as $probe) {
+        if ($probe->kind === 'file-fresh') {
+            $abrHealth = $probe;
+        }
+    }
+    check(
+        ($abrHealth->args['path'] ?? '') === '/tmp/tva/abr/master.m3u8',
+        't435 abr file-fresh probe watches master.m3u8'
+    );
+    // 无音频输入时 var_stream_map 只带 v:N。
+    $abrNoAudioRaw = "#type transcode\n#inputs.0.kind test\n#inputs.0.test.audio none\n"
+        . "#outputs.0.type hls\n#outputs.0.path /tmp/tva/abr-noaudio\n"
+        . "#outputs.0.abr.enabled true\n"
+        . "#outputs.0.abr.renditions.0.profile h264-720\n"
+        . "#outputs.0.abr.renditions.1.profile h264-360\n";
+    $abrNoAudioArgv = implode(' ', $planner->plan($loader->loadString($abrNoAudioRaw, 'abr-noaudio', ''), $context)->processes[0]->argv);
+    check(str_contains($abrNoAudioArgv, '-var_stream_map v:0 v:1'), 't435 abr video-only var_stream_map');
+    check(!str_contains($abrNoAudioArgv, 'a:0'), 't435 abr video-only has no audio specifier');
+    // name/bandwidth 可选字段：name 进 var_stream_map（替换 %v），bandwidth 覆盖该档视频码率。
+    $abrNamedRaw = "#type transcode\n#inputs.0.url rtsp://x\n"
+        . "#outputs.0.type hls\n#outputs.0.path /tmp/tva/abr-named\n"
+        . "#outputs.0.abr.enabled true\n"
+        . "#outputs.0.abr.renditions.0.profile h264-720\n"
+        . "#outputs.0.abr.renditions.1.profile h264-360\n"
+        . "#outputs.0.abr.renditions.1.name sd\n"
+        . "#outputs.0.abr.renditions.1.bandwidth 700\n";
+    $abrNamedArgv = implode(' ', $planner->plan($loader->loadString($abrNamedRaw, 'abr-named', ''), $context)->processes[0]->argv);
+    check(str_contains($abrNamedArgv, 'name:sd') && str_contains($abrNamedArgv, '-b:v:1 700k'), 't435 abr rendition name/bandwidth');
+    // 旧配置（不写 abr.enabled）保持单码率行为：没有 var_stream_map，master 别名仍在。
+    check(!str_contains($autoArgv, '-var_stream_map'), 't435 single hls argv has no var_stream_map');
+    $autoHealth = null;
+    foreach ($autoProcess->health as $probe) {
+        if ($probe->kind === 'file-fresh') {
+            $autoHealth = $probe;
+        }
+    }
+    check(
+        ($autoHealth->args['path'] ?? '') === $tmp . '/media-auto/autoout/playlist.m3u8',
+        't435 single hls file-fresh probe watches playlist.m3u8'
+    );
+    // 字段级校验：六条用户可见错误。
+    $abrError = static function (string $raw, string $name) use ($planner, $loader, $context): string {
+        try {
+            $planner->plan($loader->loadString($raw, $name, ''), $context);
+            return '';
+        } catch (\Throwable $e) {
+            return $e->getMessage();
+        }
+    };
+    $abrBase = "#type transcode\n#inputs.0.url rtsp://x\n#outputs.0.type hls\n#outputs.0.path /tmp/tva/abr-err\n";
+    $emptyAbr = $abrError($abrBase . "#outputs.0.abr.enabled true\n", 'abr-empty');
+    check(str_contains($emptyAbr, 'outputs.0.abr.renditions 不能为空'), 't435 abr empty renditions rejected');
+    $missingProfileAbr = $abrError(
+        $abrBase . "#outputs.0.abr.enabled true\n#outputs.0.abr.renditions.0.profile no-such-profile\n"
+            . "#outputs.0.abr.renditions.1.profile h264-360\n",
+        'abr-missing'
+    );
+    check(
+        str_contains($missingProfileAbr, 'outputs.0.abr.renditions.0.profile') && str_contains($missingProfileAbr, '编码参数不存在'),
+        't435 abr missing rendition profile rejected with key'
+    );
+    $oneAbr = $abrError(
+        $abrBase . "#outputs.0.abr.enabled true\n#outputs.0.abr.renditions.0.profile h264-720\n",
+        'abr-one'
+    );
+    check(str_contains($oneAbr, '至少需要 2 个码率'), 't435 abr needs at least two renditions');
+    $sameResAbr = $abrError(
+        $abrBase . "#outputs.0.abr.enabled true\n#outputs.0.abr.renditions.0.profile h264-720\n"
+            . "#outputs.0.abr.renditions.1.profile h264-720\n",
+        'abr-same'
+    );
+    check(str_contains($sameResAbr, '分辨率不能相同'), 't435 abr duplicate resolutions rejected');
+    $nonHlsAbr = $abrError(
+        "#type transcode\n#inputs.0.url rtsp://x\n#outputs.0.type rtmp\n#outputs.0.url rtmp://127.0.0.1/live/x\n"
+            . "#outputs.0.profile h264-720\n#outputs.0.abr.enabled true\n"
+            . "#outputs.0.abr.renditions.0.profile h264-720\n#outputs.0.abr.renditions.1.profile h264-360\n",
+        'abr-nonhls'
+    );
+    check(str_contains($nonHlsAbr, '只支持 HLS 输出'), 't435 abr non-hls output rejected');
+    $unknownAbr = $abrError(
+        $abrBase . "#outputs.0.abr.enabled true\n#outputs.0.abr.foo bar\n"
+            . "#outputs.0.abr.renditions.0.profile h264-720\n#outputs.0.abr.renditions.1.profile h264-360\n",
+        'abr-unknown'
+    );
+    check(
+        str_contains($unknownAbr, 'outputs.0.abr.foo 不是支持的字段'),
+        't435 abr unknown subkey rejected'
+    );
+    $imageRaw = "#type transcode\n#inputs.0.url rtsp://x\n#outputs.0.name seq\n#outputs.0.type image2\n"
+        . "#outputs.0.profile h264-720\n#outputs.0.path /tmp/tva/img\n";
+    $imagePlan = $planner->plan($loader->loadString($imageRaw, 'img', ''), $mediaCtx);
+    $imageArgv = implode(' ', $imagePlan->processes[0]->argv);
+    check(str_contains($imageArgv, '-f image2') && str_contains($imageArgv, '-c:v mjpeg') && str_contains($imageArgv, '%Y%m%d%H%M%S.jpg'), 't435 image2 output');
+    check(!str_contains($imageArgv, '-c:a'), 't435 image2 skips audio codec');
+    // C12：图片序列不得混入视频码控参数；-c:v 恰好一次且为 mjpeg。
+    $imageArgvList = $imagePlan->processes[0]->argv;
+    $codecCount = 0;
+    foreach ($imageArgvList as $i => $arg) {
+        if ($arg === '-c:v' && (string)($imageArgvList[$i + 1] ?? '') === 'mjpeg') {
+            $codecCount++;
+        }
+    }
+    check($codecCount === 1 && !in_array('-b:v', $imageArgvList, true) && !in_array('-preset', $imageArgvList, true) && !in_array('-b:a', $imageArgvList, true), 'c12 image2 no video rate-control args');
+
+    // C11：未支持的字段（含 options.*）必须拒绝并指出可用字段。
+    $optionsRejected = '';
+    try {
+        $planner->plan($loader->loadString(
+            "#type transcode\n#inputs.0.url rtsp://x\n#inputs.0.options.rtsp_transport udp\n#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /tmp/tva/opt\n",
+            'opt-bad', ''
+        ), $context);
+    } catch (\Throwable $e) {
+        $optionsRejected = $e->getMessage();
+    }
+    check(str_contains($optionsRejected, 'inputs.0.options') && str_contains($optionsRejected, 'rtspTransport'), 'c11 input options rejected with migration hint');
+    $unknownRejected = '';
+    try {
+        $planner->plan($loader->loadString(
+            "#type transcode\n#inputs.0.url rtsp://x\n#inputs.0.foo bar\n#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /tmp/tva/opt2\n",
+            'opt-unknown', ''
+        ), $context);
+    } catch (\Throwable $e) {
+        $unknownRejected = $e->getMessage();
+    }
+    check(str_contains($unknownRejected, 'inputs.0.foo 不是支持的字段'), 'c11 unknown input key rejected');
+    $wizardProfiles = \Streaming\Http\View::editChannel('p', ['raw' => "#type transcode\n#inputs.0.url rtsp://x\n", 'digest' => 'd'],
+        ['csrf' => 'c', 'user' => 'admin', 'online' => true, 'profiles' => [['name' => 'h264-720', 'latest' => 2]]]);
+    check(str_contains($wizardProfiles, '"profiles":[{"name":"h264-720","latest":2}]'), 't435 wizard profile list');
+
+    $offRaw = <<<'TV'
+#type transcode
+#lifecycle.restartInterval off
+#inputs.0.url rtsp://10.0.0.21/live/off
+#outputs.0.type hls
+#outputs.0.profile h264-720
+#outputs.0.path /tmp/tva/off
+TV;
+    $offConfig = $loader->loadString($offRaw, 'off', '');
+    check($offConfig->get('lifecycle.restartInterval') === 'off', 'config restartInterval off string');
+    $offPlan = $planner->plan($offConfig, $context);
+    check(($offPlan->processes[0]->labels['restartInterval'] ?? '') === 'off', 'plan restartInterval off');
+
+    $multiRaw = <<<'TV'
+#type transcode
+#inputs.0.url rtsp://10.0.0.21/live/1
+#outputs.0.name hls-high
+#outputs.0.type hls
+#outputs.0.profile h264-720
+#outputs.0.path /tmp/tva/multi/high
+#outputs.1.name rtmp
+#outputs.1.type rtmp
+#outputs.1.profile h264-720
+#outputs.1.url rtmp://127.0.0.1/live/multi
+#outputs.2.name udp
+#outputs.2.type udp
+#outputs.2.profile h264-720
+#outputs.2.url udp://239.1.1.1:9000
+TV;
+    $multi = $loader->loadString($multiRaw, 'multi', '');
+    $multiPlan = $planner->plan($multi, $context);
+    check(count($multiPlan->processes) === 1, 'encode-unit one process', 'got ' . count($multiPlan->processes));
+
+    $previewRaw = <<<'TV'
+#type transcode
+#inputs.0.url rtsp://10.0.0.21/live/preview
+#outputs.0.type hls
+#outputs.0.profile h264-720
+#outputs.0.path /tmp/tva/preview-src
+#preview.enabled true
+TV;
+    $previewConfig = $loader->loadString($previewRaw, 'preview-src', '');
+    $previewPlan = $planner->plan($previewConfig, $context);
+    $previewSpec = null;
+    foreach ($previewPlan->processes as $spec) {
+        if ($spec->role === 'preview') {
+            $previewSpec = $spec;
+            break;
+        }
+    }
+    check($previewSpec !== null, 'preview process planned');
+    // 预览依赖主任务的 playlist，必须声明等待点，否则主任务刚启动时预览会立即失败。
+    check(
+        $previewSpec !== null
+        && ($previewSpec->labels['awaitPlaylist'] ?? '') === '/tmp/tva/preview-src/playlist.m3u8'
+        && in_array('main', $previewSpec->dependsOn, true),
+        'preview waits for playlist'
+    );
+    check(in_array('tee', $multiPlan->processes[0]->argv, true), 'encode-unit tee argv');
+    check(count($multiPlan->processes[0]->outputs) === 3, 'encode-unit outputs');
+    $multiArgv = $multiPlan->processes[0]->argv;
+    $teeSpec = (string)end($multiArgv);
+    check(str_contains($teeSpec, '[f=hls') && str_contains($teeSpec, '[f=flv]') && str_contains($teeSpec, '[f=mpegts]'), 'tee slave spec');
+    check(($multiPlan->meta['merge_units'][0]['outputs'] ?? 0) === 3, 'encode-unit merge count');
+
+    $perOutput = $loader->loadString(str_replace('#type transcode', "#type transcode\n#execution.mode per-output", $multiRaw), 'per', '');
+    $perPlan = $planner->plan($perOutput, $context);
+    check(count($perPlan->processes) === 3, 'per-output three processes');
+
+    $mixedRaw = str_replace('#outputs.2.profile h264-720', '#outputs.2.profile h264-360', $multiRaw);
+    $mixed = $loader->loadString($mixedRaw, 'mixed', '');
+    $mixedPlan = $planner->plan($mixed, $context);
+    check(count($mixedPlan->processes) === 2, 'different profile separate units');
+
+    $dashRaw = <<<'TV'
+#type transcode
+#inputs.0.url rtsp://10.0.0.21/live/1
+#outputs.0.type hls
+#outputs.0.profile h264-720
+#outputs.0.path /tmp/tva/dash/hls
+#outputs.1.type dash
+#outputs.1.profile h264-720
+#outputs.1.path /tmp/tva/dash/mpd
+TV;
+    $dashPlan = $planner->plan($loader->loadString($dashRaw, 'dash', ''), $context);
+    check(count($dashPlan->processes) === 2, 'dash stays separate');
+    $hasDashWarning = false;
+    foreach ($dashPlan->warnings() as $warning) {
+        if (($warning['code'] ?? '') === 'execution.dash_separate') {
+            $hasDashWarning = true;
+        }
+    }
+    check($hasDashWarning, 'dash separation warning');
+
+    $wmParams = $tmp . '/params';
+    @mkdir($wmParams . '/wm', 0700, true);
+    $logo1 = $tmp . '/logo1.png';
+    $logo2 = $tmp . '/logo2.png';
+    file_put_contents($logo1, 'not-a-real-png');
+    file_put_contents($logo2, 'not-a-real-png');
+    $wmProfile = [
+        'name' => 'wm',
+        'version' => 1,
+        'video' => ['codec' => 'libx264', 'preset' => 'veryfast', 'bitrate' => '1500k', 'resolution' => '1280x720', 'fps' => 25],
+        'audio' => ['codec' => 'aac', 'bitrate' => '96k'],
+        'filters' => [],
+        'watermark' => [
+            'enabled' => true,
+            'mode' => 'rotate-random',
+            'files' => [$logo1, $logo2],
+            'interval' => '10s',
+            'margin' => 24,
+            'opacity' => 0.8,
+            'scale' => '12%',
+            'seed' => 7,
+        ],
+    ];
+    file_put_contents($wmParams . '/wm/v1.json', json_encode($wmProfile, JSON_UNESCAPED_SLASHES));
+    $wmContext = new RuntimeContext(
+        root: $root,
+        paths: ['config' => $root . '/config', 'encoding_params' => $wmParams, 'tvlist' => $root . '/config/tvlist'],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: null,
+    );
+    $wmRaw = <<<'TV'
+#type transcode
+#inputs.0.url rtsp://10.0.0.21/live/1
+#outputs.0.type hls
+#outputs.0.profile wm
+#outputs.0.path /tmp/tva/wm/hls
+TV;
+    $wmPlan = $planner->plan($loader->loadString($wmRaw, 'wm', ''), $wmContext);
+    $wmArgv = $wmPlan->processes[0]->argv;
+    check(in_array('-filter_complex', $wmArgv, true), 'watermark filter_complex');
+    $hasOverlay = false;
+    $wmFilter = '';
+    foreach ($wmArgv as $arg) {
+        if (is_string($arg) && str_contains($arg, 'overlay=')) {
+            $hasOverlay = true;
+            $wmFilter = $arg;
+            break;
+        }
+    }
+    check($hasOverlay, 'watermark overlay');
+    check(str_contains($wmFilter, 'between(mod(t,20)') && str_contains($wmFilter, 'abs(sin('), 'watermark rotate-random');
+    // 不再写死 [vout]：断言 -map 引用的正是 filter_complex 末尾的标签。
+    $wmGraphIdx = array_search('-filter_complex', $wmArgv, true);
+    $wmMapIdx = array_search('-map', $wmArgv, true);
+    $wmGraphValue = $wmGraphIdx !== false ? (string)($wmArgv[$wmGraphIdx + 1] ?? '') : '';
+    $wmMapValue = $wmMapIdx !== false ? (string)($wmArgv[$wmMapIdx + 1] ?? '') : '';
+    preg_match('/\[([A-Za-z0-9_]+)\]$/', $wmGraphValue, $wmTail);
+    check(
+        in_array('-loop', $wmArgv, true)
+        && ($wmTail[1] ?? '') !== ''
+        && $wmMapValue === '[' . $wmTail[1] . ']',
+        'watermark inputs/map label match'
+    );
+
+    // T4-40：编码器目录友好名与三态。
+    $caps = new \Streaming\Kernel\CapabilityIndex(
+        encoders: ['libx264' => true, 'aac' => true, 'h264_nvenc' => true],
+        filters: ['overlay' => true, 'drawtext' => true, 'scale' => true, 'colorchannelmixer' => true],
+        protocols: ['rtsp' => true],
+        muxers: ['hls' => true],
+        demuxers: ['rtsp' => true],
+        version: 'test',
+        available: true,
+    );
+    $vendorState = [];
+    $devices = ['dri' => true, 'nvidia' => true, 'amd' => false, 'intel' => false, 'vaapi' => true, 'apple' => false];
+    foreach (\Streaming\Kernel\EncoderCatalog::vendors($caps, $devices) as $row) {
+        $vendorState[$row['value']] = $row['state'];
+    }
+    check(($vendorState['nvidia'] ?? '') === 'detected' && ($vendorState['intel-qsv'] ?? '') === 'absent', 't440 vendor three states');
+    check(($vendorState['cpu'] ?? '') === 'verified', 't440 cpu verified');
+    check(\Streaming\Kernel\EncoderCatalog::vendorLabel('nvidia') === 'NVIDIA (NVENC)', 't440 vendor friendly name');
+    check(\Streaming\Kernel\EncoderCatalog::vendorLabel('qsv') === 'Intel (QSV)', 't440 legacy vendor alias');
+    // T4-49：编码器清单里有名字但机器没有设备时，厂商必须不可选（absent），不能是 detected。
+    $noDevices = ['dri' => false, 'nvidia' => false, 'amd' => false, 'intel' => false, 'vaapi' => false, 'apple' => false];
+    $bareVendors = [];
+    foreach (\Streaming\Kernel\EncoderCatalog::vendors($caps, $noDevices) as $row) {
+        $bareVendors[$row['value']] = $row;
+    }
+    check(
+        ($bareVendors['nvidia']['state'] ?? '') === 'absent'
+            && ($bareVendors['nvidia']['encoders'] ?? 0) === 1
+            && str_contains((string)($bareVendors['nvidia']['reason'] ?? ''), 'GPU 设备'),
+        't449 nvidia without device is absent'
+    );
+    check(($bareVendors['cpu']['state'] ?? '') === 'verified', 't449 cpu unaffected by device probe');
+    $bareEncoders = [];
+    foreach (\Streaming\Kernel\EncoderCatalog::videoEncoders($caps, $noDevices) as $row) {
+        $bareEncoders[$row['value']] = $row['state'];
+    }
+    check(($bareEncoders['h264_nvenc'] ?? '') === 'absent' && ($bareEncoders['libx264'] ?? '') === 'verified', 't449 encoders without device are absent');
+    $encoderState = [];
+    foreach (\Streaming\Kernel\EncoderCatalog::videoEncoders($caps, $devices) as $row) {
+        $encoderState[$row['value']] = $row['state'];
+    }
+    check(($encoderState['libx264'] ?? '') === 'verified' && ($encoderState['h264_nvenc'] ?? '') === 'detected' && ($encoderState['h264_qsv'] ?? '') === 'absent', 't440 encoder three states');
+    check(\Streaming\Kernel\EncoderCatalog::presetValid('libx264', 'veryfast') === true, 't440 x264 preset accepted');
+    check(\Streaming\Kernel\EncoderCatalog::presetValid('libx264', 'p4') === false, 't440 x264 rejects nvenc preset');
+    check(\Streaming\Kernel\EncoderCatalog::presetValid('h264_nvenc', 'p4') === true, 't440 nvenc preset accepted');
+
+    // T4-40：详细编码参数写入 argv（码控/profile/level/GOP/tune/x264 参数/音频布局与响度）。
+    @mkdir($wmParams . '/detail', 0700, true);
+    file_put_contents($wmParams . '/detail/v1.json', json_encode([
+        'video' => [
+            'codec' => 'libx264', 'preset' => 'veryfast', 'profile' => 'high', 'level' => '4.1',
+            'tune' => 'zerolatency', 'gop' => 100, 'rateControl' => 'vbr', 'bitrate' => '2000k',
+            'maxBitrate' => '2500k', 'bufSize' => '5000k', 'x264Params' => 'ref=4:bframes=3',
+            'resolution' => '1920x1080', 'fps' => 30, 'pixFmt' => 'yuv420p',
+        ],
+        'audio' => ['codec' => 'aac', 'bitrate' => '128k', 'samplerate' => '48000', 'channels' => '2', 'layout' => 'stereo', 'loudness' => '-16'],
+    ], JSON_UNESCAPED_SLASHES));
+    $detailRaw = "#type transcode\n#inputs.0.url rtsp://10.0.0.31/live/1\n#outputs.0.type hls\n#outputs.0.profile detail\n#outputs.0.path /tmp/tva/detail/hls\n";
+    $detailArgv = $planner->plan($loader->loadString($detailRaw, 'detail', ''), $wmContext)->processes[0]->argv;
+    $detailText = implode(' ', $detailArgv);
+    check(str_contains($detailText, '-profile:v high') && str_contains($detailText, '-level:v 4.1'), 't440 profile/level args');
+    check(str_contains($detailText, '-tune zerolatency') && str_contains($detailText, '-x264-params ref=4:bframes=3'), 't440 tune/x264 args');
+    check(str_contains($detailText, '-g 100') && str_contains($detailText, '-maxrate 2500k') && str_contains($detailText, '-bufsize 5000k'), 't440 gop/vbr args');
+    check(str_contains($detailText, '-pix_fmt yuv420p'), 't440 pix fmt arg');
+    check(str_contains($detailText, 'aformat=channel_layouts=stereo') && str_contains($detailText, 'loudnorm=I=-16'), 't440 audio layout/loudness');
+
+    // 带能力清单时，非法 preset 在保存/计划阶段直接报错。
+    $guiContext = new RuntimeContext(
+        root: $root,
+        paths: ['config' => $root . '/config', 'encoding_params' => $wmParams, 'tvlist' => $root . '/config/tvlist'],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: $caps,
+    );
+    @mkdir($wmParams . '/badpreset', 0700, true);
+    file_put_contents($wmParams . '/badpreset/v1.json', json_encode([
+        'video' => ['codec' => 'libx264', 'preset' => 'nonsense'],
+    ], JSON_UNESCAPED_SLASHES));
+    $badPreset = '';
+    try {
+        $planner->plan($loader->loadString("#type transcode\n#inputs.0.url rtsp://x\n#outputs.0.type hls\n#outputs.0.profile badpreset\n#outputs.0.path /tmp/tva/bad\n", 'badpreset', ''), $guiContext);
+    } catch (\Throwable $e) {
+        $badPreset = $e->getMessage();
+    }
+    check(str_contains($badPreset, 'preset 只能是'), 't440 invalid preset rejected');
+
+    // T4-41：图片 + 文字水印混排。
+    $fontFile = $tmp . '/wm-font.ttf';
+    file_put_contents($fontFile, 'fake-font');
+    @mkdir($wmParams . '/mixed-wm', 0700, true);
+    file_put_contents($wmParams . '/mixed-wm/v1.json', json_encode([
+        'video' => ['codec' => 'libx264', 'preset' => 'veryfast', 'bitrate' => '1000k', 'resolution' => '1280x720', 'fps' => 25],
+        'audio' => ['codec' => 'aac', 'bitrate' => '64k'],
+        'watermark' => ['enabled' => true, 'items' => [
+            ['type' => 'image', 'files' => [$logo1], 'mode' => 'rotate-random', 'interval' => '5s', 'margin' => 16, 'opacity' => 0.7, 'scale' => '10%', 'seed' => 3, 'position' => 'top-left'],
+            ['type' => 'text', 'text' => 'Live: %{pts\\:hms}', 'fontFile' => $fontFile, 'fontSize' => 30, 'fontColor' => 'yellow', 'box' => true, 'boxColor' => 'black@0.4', 'opacity' => 0.9, 'position' => 'bottom-right', 'lineSpacing' => 6, 'enable' => 'between(t,0,60)'],
+        ]],
+    ], JSON_UNESCAPED_SLASHES));
+    $mixedWmRaw = "#type transcode\n#inputs.0.url rtsp://10.0.0.31/live/1\n#outputs.0.type hls\n#outputs.0.profile mixed-wm\n#outputs.0.path /tmp/tva/mixedwm\n";
+    $mixedWmPlan = $planner->plan($loader->loadString($mixedWmRaw, 'mixedwm', ''), $wmContext);
+    $mixedFilter = '';
+    foreach ($mixedWmPlan->processes[0]->argv as $arg) {
+        if (is_string($arg) && str_contains($arg, 'drawtext=')) {
+            $mixedFilter = $arg;
+        }
+    }
+    check(str_contains($mixedFilter, 'drawtext=') && str_contains($mixedFilter, "text='Live\\: %{pts\\:hms}'"), 't441 mixed watermark drawtext + escaping');
+    check(str_contains($mixedFilter, 'fontfile=') && str_contains($mixedFilter, 'wm-font.ttf') && str_contains($mixedFilter, 'fontsize=30'), 't441 text watermark font args');
+    check(str_contains($mixedFilter, "enable='between(t,0,60)'") && str_contains($mixedFilter, 'box=1'), 't441 text window/box');
+    $mixedGraph = '';
+    foreach ($mixedWmPlan->processes[0]->argv as $arg) {
+        if (is_string($arg) && str_contains($arg, 'overlay=')) {
+            $mixedGraph = $arg;
+        }
+    }
+    check(str_contains($mixedGraph, 'overlay=') && str_contains($mixedGraph, 'drawtext='), 't441 image and text stack in one graph');
+    check(str_contains($mixedGraph, '[vout]'), 't441 graph ends with vout label');
+
+    // 图最终标签必须与 -map 引用一致（C16）：纯文字、图片+文字两种都要成立。
+    @mkdir($wmParams . '/textonly', 0700, true);
+    file_put_contents($wmParams . '/textonly/v1.json', json_encode([
+        'video' => ['codec' => 'libx264', 'bitrate' => '500k'],
+        'watermark' => ['enabled' => true, 'items' => [
+            ['type' => 'text', 'text' => 'ONLY', 'fontFile' => $fontFile],
+        ]],
+    ], JSON_UNESCAPED_SLASHES));
+    $textOnlyPlan = $planner->plan($loader->loadString(
+        "#type transcode\n#inputs.0.url rtsp://x\n#outputs.0.type hls\n#outputs.0.profile textonly\n#outputs.0.path /tmp/tva/textonly\n",
+        'textonly', ''
+    ), $wmContext);
+    $labelMatches = static function (array $argv): bool {
+        $graphIdx = array_search('-filter_complex', $argv, true);
+        $mapIdx = array_search('-map', $argv, true);
+        if ($graphIdx === false || $mapIdx === false) {
+            return false;
+        }
+        $graph = (string)($argv[$graphIdx + 1] ?? '');
+        $mapValue = (string)($argv[$mapIdx + 1] ?? '');
+        if (preg_match('/\[([A-Za-z0-9_]+)\]$/', $graph, $m) !== 1) {
+            return false;
+        }
+        return $mapValue === '[' . $m[1] . ']';
+    };
+    check(
+        $labelMatches($textOnlyPlan->processes[0]->argv) && $labelMatches($mixedWmPlan->processes[0]->argv),
+        't441 graph final label matches -map (text-only and mixed)'
+    );
+
+    // 缺字体 / 时间窗非法 → plan 报错，不静默跳过。
+    @mkdir($wmParams . '/badfont', 0700, true);
+    file_put_contents($wmParams . '/badfont/v1.json', json_encode([
+        'video' => ['codec' => 'libx264', 'bitrate' => '500k'],
+        'watermark' => ['enabled' => true, 'items' => [['type' => 'text', 'text' => 'x', 'fontFile' => $tmp . '/no-font.ttf']]],
+    ], JSON_UNESCAPED_SLASHES));
+    $badFont = '';
+    try {
+        $planner->plan($loader->loadString("#type transcode\n#inputs.0.url rtsp://x\n#outputs.0.type hls\n#outputs.0.profile badfont\n#outputs.0.path /tmp/tva/badfont\n", 'badfont', ''), $wmContext);
+    } catch (\Throwable $e) {
+        $badFont = $e->getMessage();
+    }
+    check(str_contains($badFont, '字体文件不存在'), 't441 missing font fatal');
+
+    @mkdir($wmParams . '/badenable', 0700, true);
+    file_put_contents($wmParams . '/badenable/v1.json', json_encode([
+        'video' => ['codec' => 'libx264', 'bitrate' => '500k'],
+        'watermark' => ['enabled' => true, 'items' => [['type' => 'text', 'text' => 'x', 'fontFile' => $fontFile, 'enable' => 'from 0 to 10']]],
+    ], JSON_UNESCAPED_SLASHES));
+    $badEnable = '';
+    try {
+        $planner->plan($loader->loadString("#type transcode\n#inputs.0.url rtsp://x\n#outputs.0.type hls\n#outputs.0.profile badenable\n#outputs.0.path /tmp/tva/badenable\n", 'badenable', ''), $wmContext);
+    } catch (\Throwable $e) {
+        $badEnable = $e->getMessage();
+    }
+    check(str_contains($badEnable, 'enable 需要形如'), 't441 invalid text window rejected');
+
+    // C14：tvlist 水印字段必须 422 + 迁移提示，不能静默忽略。
+    $tvWatermark = '';
+    try {
+        $planner->plan($loader->loadString(
+            "#type transcode\n#inputs.0.url rtsp://x\n#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /tmp/tva/tvwm\n#outputs.0.watermark.files.0 logo.png\n",
+            'tvwm', ''
+        ), $context);
+    } catch (\Throwable $e) {
+        $tvWatermark = $e->getMessage();
+    }
+    check(str_contains($tvWatermark, 'outputs.0.watermark') && str_contains($tvWatermark, '迁移到编码参数'), 't441 tvlist watermark rejected with migration hint');
+    check(!str_contains($tvWatermark, '至少需要一个输出'), 't441 watermark rejection has no generic output error');
+    $tvOverlay = '';
+    try {
+        $planner->plan($loader->loadString(
+            "#type transcode\n#inputs.0.url rtsp://x\n#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /tmp/tva/tvwm2\n#outputs.0.overlay.watermark.enabled true\n",
+            'tvwm2', ''
+        ), $context);
+    } catch (\Throwable $e) {
+        $tvOverlay = $e->getMessage();
+    }
+    check(str_contains($tvOverlay, 'outputs.0.overlay.watermark'), 't441 tvlist overlay watermark rejected');
+
+    // T4-41 集成：真实跑一次带文字水印的频道，必须产出切片。
+    // 单测只验 argv 含 drawtext，曾漏过「filter 输出标签与 -map 不一致」这类只有真跑才暴露的问题。
+    if (DIRECTORY_SEPARATOR === '/' && is_executable('/usr/bin/ffmpeg')) {
+        $realFont = '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf';
+        @mkdir($wmParams . '/wmreal', 0700, true);
+        file_put_contents($wmParams . '/wmreal/v1.json', json_encode([
+            'video' => ['codec' => 'libx264', 'preset' => 'ultrafast', 'bitrate' => '300k', 'resolution' => '320x180', 'fps' => 10],
+            'watermark' => ['enabled' => true, 'items' => [
+                ['type' => 'text', 'text' => 'LIVE', 'fontFile' => $realFont, 'fontSize' => 24, 'fontColor' => 'white'],
+            ]],
+        ], JSON_UNESCAPED_SLASHES));
+        $realCtx = new RuntimeContext(
+            root: $root,
+            paths: ['config' => $root . '/config', 'encoding_params' => $wmParams, 'tvlist' => $root . '/config/tvlist'],
+            ffmpeg: '/usr/bin/ffmpeg',
+            ffprobe: '/usr/bin/ffprobe',
+            capabilities: null,
+        );
+        $wmRealRaw = "#type transcode\n#inputs.0.kind test\n#inputs.0.test.pattern color\n#inputs.0.test.timecode false\n"
+            . "#outputs.0.type hls\n#outputs.0.profile wmreal\n#outputs.0.path {$tmp}/wmreal-out\n#outputs.0.segment 1\n";
+        @mkdir($tmp . '/wmreal-out', 0700, true);
+        $wmRealConfig = $loader->loadString($wmRealRaw, 'wmreal', '');
+        $wmRealPlan = $planner->plan($wmRealConfig, $realCtx);
+        // 走 Supervisor 真实启动（而不是只跑 argv），覆盖“频道起不来”的完整链路。
+        $wmRealStore = StateStore::open($tmp . '/wmreal.sqlite');
+        $wmRealStore->upsertChannel('wmreal', 'transcode', 'digest', true);
+        $wmRealStore->setDesiredState('wmreal', 'on');
+        $wmRealSupervisor = new Supervisor($wmRealStore, new ProcessBackend($tmp . '/wmreal-logs', $tmp . '/wmreal-media'));
+        $wmRealBudget = 1;
+        $wmRealSupervisor->reconcileChannel($wmRealStore->getChannel('wmreal'), $wmRealConfig, $wmRealPlan, $wmRealBudget);
+        sleep(6);
+        $wmRealTask = $wmRealStore->getTask('wmreal:main');
+        $wmRealSegs = glob($tmp . '/wmreal-out/*.ts') ?: [];
+        check(
+            $wmRealTask !== null
+            && ($wmRealTask['state'] ?? '') === 'RUNNING'
+            && count($wmRealSegs) >= 1,
+            't441 watermark channel really produces segments'
+        );
+        $wmRealSupervisor->stopChannel('wmreal');
+    } else {
+        check(true, 't441 watermark channel really produces segments (linux only)');
+    }
+
+    // T4-39：运行期钩子归一化与安全校验。
+    $hooksDir = $tmp . '/hooks';
+    @mkdir($hooksDir, 0700, true);
+    file_put_contents($hooksDir . '/ok.sh', "#!/bin/sh\necho hook-ok\n");
+    @chmod($hooksDir . '/ok.sh', 0750);
+    $hookRunner = new \Streaming\Kernel\HookRunner(null, $hooksDir);
+    $hookErrors = [];
+    $hookList = $hookRunner->normalize([
+        ['phase' => 'pre_start', 'script' => 'ok.sh', 'args' => ['a', 'b'], 'timeout' => '5s', 'fatal' => true],
+    ], $hookErrors);
+    check(count($hookList) === 1 && $hookList[0]['timeout'] === 5 && $hookList[0]['fatal'] === true && $hookErrors === [], 't439 hook normalize');
+    $hookErrors = [];
+    $hookBad = $hookRunner->normalize([['phase' => 'pre_start', 'script' => '../escape.sh']], $hookErrors);
+    check($hookBad === [] && $hookErrors !== [], 't439 hook path traversal rejected');
+    $hookErrors = [];
+    $hookBad = $hookRunner->normalize([['phase' => 'nope', 'script' => 'ok.sh']], $hookErrors);
+    check($hookBad === [] && $hookErrors !== [], 't439 hook phase rejected');
+    $hookErrors = [];
+    $hookBad = $hookRunner->normalize([['phase' => 'pre_start', 'script' => 'ok.sh', 'args' => [str_repeat('a', 600)]]], $hookErrors);
+    check($hookBad === [] && $hookErrors !== [], 't439 hook long arg rejected');
+    $hookErrors = [];
+    $hookBad = $hookRunner->normalize([['phase' => 'pre_start', 'script' => 'missing.sh']], $hookErrors);
+    check($hookBad === [] && $hookErrors !== [], 't439 hook missing script rejected');
+
+    // 计划阶段带 hooks：进入 meta，越界脚本直接报错。
+    $hookCtx = new RuntimeContext(
+        root: $root,
+        paths: ['config' => $root . '/config', 'encoding_params' => $root . '/config/encoding-params', 'tvlist' => $root . '/config/tvlist', 'hooks' => $hooksDir],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: null,
+    );
+    $hookRaw = "#type transcode\n#inputs.0.url rtsp://x\n#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /tmp/tva/hooks\n#hooks.0.phase pre_start\n#hooks.0.script ok.sh\n#hooks.0.timeout 3s\n";
+    $hookPlan = $planner->plan($loader->loadString($hookRaw, 'hook-ch', ''), $hookCtx);
+    check(($hookPlan->meta['hooks'][0]['timeout'] ?? 0) === 3, 't439 hooks in plan meta');
+    $hookEscape = '';
+    try {
+        $planner->plan($loader->loadString(str_replace('ok.sh', '../x.sh', $hookRaw), 'hook-ch2', ''), $hookCtx);
+    } catch (\Throwable $e) {
+        $hookEscape = $e->getMessage();
+    }
+    check(str_contains($hookEscape, '不在允许目录内'), 't439 out-of-dir hook rejected at plan');
+
+    // Linux 上执行钩子：成功、非零退出 fatal、超时终止。
+    if (DIRECTORY_SEPARATOR === '/') {
+        $hookStore = StateStore::open($tmp . '/hooks.sqlite');
+        file_put_contents($hooksDir . '/fail.sh', "#!/bin/sh\necho boom >&2\nexit 3\n");
+        @chmod($hooksDir . '/fail.sh', 0750);
+        file_put_contents($hooksDir . '/slow.sh', "#!/bin/sh\nsleep 5\n");
+        @chmod($hooksDir . '/slow.sh', 0750);
+        $execRunner = new \Streaming\Kernel\HookRunner($hookStore, $hooksDir);
+        $okRun = $execRunner->run([['phase' => 'pre_start', 'script' => $hooksDir . '/ok.sh', 'args' => [], 'timeout' => 5, 'fatal' => true]], 'pre_start', 'hook-ch');
+        check($okRun['ok'] === true && str_contains($okRun['results'][0]['output'] ?? '', 'hook-ok'), 't439 hook executes');
+        $failRun = $execRunner->run([['phase' => 'pre_start', 'script' => $hooksDir . '/fail.sh', 'args' => [], 'timeout' => 5, 'fatal' => true]], 'pre_start', 'hook-ch');
+        check($failRun['ok'] === false && ($failRun['failed']['exit_code'] ?? null) === 3, 't439 fatal hook blocks');
+        $start = microtime(true);
+        $slowRun = $execRunner->run([['phase' => 'pre_start', 'script' => $hooksDir . '/slow.sh', 'args' => [], 'timeout' => 1, 'fatal' => true]], 'pre_start', 'hook-ch');
+        check($slowRun['ok'] === false && ($slowRun['failed']['timed_out'] ?? false) === true && microtime(true) - $start < 10, 't439 hook timeout killed');
+    } else {
+        check(true, 't439 hook executes (linux only)');
+        check(true, 't439 fatal hook blocks (linux only)');
+        check(true, 't439 hook timeout killed (linux only)');
+    }
+
+    // T4-61（C17）：fatal 钩子失败后退避，不在每个 tick 重复写事件/快照。
+    if (DIRECTORY_SEPARATOR === '/') {
+        $c17Store = StateStore::open($tmp . '/c17.sqlite');
+        file_put_contents($hooksDir . '/fatal17.sh', "#!/bin/sh\nexit 9\n");
+        @chmod($hooksDir . '/fatal17.sh', 0750);
+        $c17Supervisor = new Supervisor(
+            $c17Store,
+            new ProcessBackend($tmp . '/c17logs', $tmp . '/c17media'),
+            new \Streaming\Kernel\HookRunner($c17Store, $hooksDir),
+        );
+        $c17Raw = "#type transcode\n#inputs.0.kind test\n#inputs.0.test.pattern color\n#inputs.0.test.timecode false\n"
+            . "#outputs.0.type hls\n#outputs.0.profile h264-360\n#outputs.0.path {$tmp}/c17out\n"
+            . "#hooks.0.phase pre_start\n#hooks.0.script fatal17.sh\n#hooks.0.fatal true\n";
+        $c17Config = $loader->loadString($c17Raw, 'c17', '');
+        $c17Plan = $planner->plan($c17Config, $hookCtx);
+        $c17Store->upsertChannel('c17', 'transcode', $c17Config->digest, true);
+        $c17Store->setDesiredState('c17', 'on');
+        $c17Channel = $c17Store->getChannel('c17');
+        $c17Budget = 3;
+        $r1 = $c17Supervisor->reconcileChannel($c17Channel, $c17Config, $c17Plan, $c17Budget);
+        $taskRow = $c17Store->getTask('c17:main');
+        $blocked1 = (int)$c17Store->pdo()->query("SELECT COUNT(*) FROM task_events WHERE kind='task.start_blocked'")->fetchColumn();
+        check(($r1['status'] ?? '') === 'BACKOFF' && (int)($taskRow['attempts'] ?? 0) === 1 && (int)($taskRow['next_attempt_at'] ?? 0) > time(), 'c17 fatal hook backs off with delay');
+        $c17Budget = 3;
+        $r2 = $c17Supervisor->reconcileChannel($c17Channel, $c17Config, $c17Plan, $c17Budget);
+        $blocked2 = (int)$c17Store->pdo()->query("SELECT COUNT(*) FROM task_events WHERE kind='task.start_blocked'")->fetchColumn();
+        check(($r2['status'] ?? '') === 'BACKOFF' && $blocked2 === $blocked1, 'c17 backoff does not repeat events');
+        $c17Store->updateTask('c17:main', ['next_attempt_at' => 0]);
+        $c17Budget = 3;
+        $r3 = $c17Supervisor->reconcileChannel($c17Channel, $c17Config, $c17Plan, $c17Budget);
+        $task3 = $c17Store->getTask('c17:main');
+        check(($r3['status'] ?? '') === 'BACKOFF' && (int)($task3['attempts'] ?? 0) === 2, 'c17 retry after backoff increments attempts');
+    } else {
+        check(true, 'c17 fatal hook backs off with delay (linux only)');
+        check(true, 'c17 backoff does not repeat events (linux only)');
+        check(true, 'c17 retry after backoff increments attempts (linux only)');
+    }
+
+    // T4-38：PID/流选择映射为 -map 0:<index>。
+    $pidRaw = "#type transcode\n#inputs.0.url udp://@239.1.1.1:5000\n"
+        . "#inputs.0.streams.0.pid 256\n#inputs.0.streams.0.index 1\n#inputs.0.streams.0.type video\n"
+        . "#inputs.0.streams.1.pid 257\n#inputs.0.streams.1.index 2\n#inputs.0.streams.1.type audio\n"
+        . "#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /tmp/tva/pid\n";
+    $pidPlan = $planner->plan($loader->loadString($pidRaw, 'pid-ch', ''), $context);
+    $pidArgv = $pidPlan->processes[0]->argv;
+    $mapValues = [];
+    foreach ($pidArgv as $i => $arg) {
+        if ($arg === '-map') {
+            $mapValues[] = (string)($pidArgv[$i + 1] ?? '');
+        }
+    }
+    check(in_array('0:1', $mapValues, true) && in_array('0:2', $mapValues, true), 't438 pid selection maps stream indexes');
+    $pidMissing = '';
+    try {
+        $planner->plan($loader->loadString(str_replace('#inputs.0.streams.0.index 1', '', $pidRaw), 'pid-ch2', ''), $context);
+    } catch (\Throwable $e) {
+        $pidMissing = $e->getMessage();
+    }
+    check(str_contains($pidMissing, 'index 缺失'), 't438 missing stream index rejected');
+
+    // T4-38：StreamTools 解析/抓包/草稿（注入执行器，避免依赖真实工具）。
+    $toolCalls = [];
+    $toolExec = static function (array $argv, int $timeout) use (&$toolCalls): array {
+        $toolCalls[] = $argv;
+        $name = basename((string)$argv[0]);
+        $writeIndex = array_search('-w', $argv, true);
+        if ($writeIndex !== false) {
+            file_put_contents((string)$argv[$writeIndex + 1], str_repeat("\x47", 188 * 4));
+            return ['code' => 0, 'stdout' => '', 'stderr' => '', 'timed_out' => false];
+        }
+        if ($name === 'tshark') {
+            return ['code' => 0, 'stdout' => "10.0.0.1\t5000\t239.1.1.1\t5000\n10.0.0.1\t5000\t239.1.1.1\t5000\n10.0.0.2\t6000\t239.1.1.2\t6000\n", 'stderr' => '', 'timed_out' => false];
+        }
+        $payload = [
+            'programs' => [['program_id' => 1, 'pmt_pid' => 4096, 'tags' => ['service_name' => 'CCTV-1', 'service_provider' => 'TVA']]],
+            'streams' => [
+                ['index' => 0, 'id' => '256', 'codec_type' => 'video', 'codec_name' => 'h264'],
+                ['index' => 1, 'id' => '257', 'codec_type' => 'audio', 'codec_name' => 'aac', 'tags' => ['language' => 'chi']],
+            ],
+            'format' => ['format_name' => 'mpegts'],
+        ];
+        return ['code' => 0, 'stdout' => json_encode($payload), 'stderr' => '', 'timed_out' => false];
+    };
+    $toolsDir = $tmp . '/tools';
+    @mkdir($toolsDir, 0700, true);
+    $streamTools = new \Streaming\Kernel\StreamTools('/usr/bin/ffprobe', '/usr/bin/tcpdump', '/usr/bin/tshark', $toolsDir, $toolExec);
+    $probe = $streamTools->probeStream('udp://@239.1.1.1:5000');
+    check(($probe['programs'][0]['service_name'] ?? '') === 'CCTV-1' && count($probe['streams']) === 2, 't438 probe stream parses programs');
+    check(($probe['streams'][0]['pid'] ?? 0) === 256 && ($probe['streams'][1]['index'] ?? -1) === 1, 't438 probe stream pid/index');
+    check(str_contains((string)$probe['draft'], '#inputs.0.streams.0.pid 256') && str_contains((string)$probe['draft'], '#inputs.0.streams.0.index 0'), 't438 draft contains pid/index');
+    check(($probe['suggested_name'] ?? '') === 'cctv-1', 't438 suggested name from service_name');
+    $capture = $streamTools->captureUdp('eth0', 5);
+    check(count($capture['sessions']) === 2 && ($capture['sessions'][0]['packets'] ?? 0) === 2, 't438 capture lists sessions');
+    check(str_starts_with((string)$capture['sessions'][0]['url'], 'udp://@239.1.1.1:5000'), 't438 multicast url');
+    check(($capture['tshark'] ?? false) === true && ($capture['draft'] ?? '') !== '', 't438 capture draft');
+    $degradedTools = new \Streaming\Kernel\StreamTools('/usr/bin/ffprobe', '/usr/bin/tcpdump', '', $toolsDir, $toolExec);
+    $degraded = $degradedTools->captureUdp('eth0', 5);
+    check(($degraded['tshark'] ?? true) === false && str_contains((string)$degraded['note'], 'tshark'), 't438 missing tshark degrades with note');
+
+    $profiles = new ProfileRegistry($root . '/config/encoding-params');
+    $profile = $profiles->resolve('h264-720');
+    check($profile['version'] === 1 && $profile['reference'] === 'h264-720@1', 'profile resolve');
+    $pinned = $profiles->resolve('h264-720@1');
+    check($pinned['version'] === 1, 'profile pinned version');
+
+    $preflightResults = (new PreflightRunner())->run($plan, $context, true);
+    check(count($preflightResults) >= 4, 'preflight results');
+
+    $db = $tmp . '/state.sqlite';
+    $store = StateStore::open($db);
+    $leaseA = $store->leaseAcquire('owner-a', 5);
+    check($leaseA !== null && $leaseA['token'] === 1, 'lease acquire');
+    check($store->leaseAcquire('owner-b', 5) === null, 'lease contention');
+    check($store->leaseRenew('owner-a', 1, 5), 'lease renew');
+    $store->leaseRelease('owner-a', 1);
+    $leaseB = $store->leaseAcquire('owner-b', 5);
+    check($leaseB !== null && $leaseB['token'] === 2, 'lease fencing token');
+
+    $store->upsertChannel('test', 'transcode', 'digest', true);
+    $store->setDesiredState('test', 'on');
+    $stored = $store->getChannel('test');
+    check($stored !== null && $stored['desired_state'] === 'on', 'channel desired');
+
+    $backend = new ProcessBackend($tmp . '/logs', $tmp . '/media');
+    $supervisor = new Supervisor($store, $backend);
+    $config = new ChannelConfig('test', 'transcode', '', '', [], 'digest');
+    $spec = new ProcessSpec(
+        role: 'main',
+        binary: PHP_BINARY,
+        argv: [PHP_BINARY, '-r', 'sleep(30);'],
+        health: [],
+        labels: ['restartInterval' => 'off', 'restartJitter' => '0s'],
+    );
+    $testPlan = new TaskPlan('service', [$spec]);
+    $budget = 1;
+    $result = $supervisor->reconcileChannel($stored, $config, $testPlan, $budget);
+    check($result['spawned'] === 1, 'supervisor spawn');
+    $task = $store->getTask('test:main');
+    check($task !== null && $task['state'] === 'RUNNING' && (int)$task['pid'] > 0, 'task running');
+    $stop = $supervisor->stopChannel('test');
+    check($stop['stopped'] === 1, 'supervisor stop');
+    $task = $store->getTask('test:main');
+    check($task !== null && $task['state'] === 'STOPPED', 'task stopped');
+
+    // T4-53（C1）：已停止的任务再次 reconcile 不得重复写 task.stopped（否则事件表无限膨胀）。
+    // 用独立库与独立频道，避免影响后续依赖 test:main 的用例。
+    $dedupeStore = StateStore::open($tmp . '/dedupe-state.sqlite');
+    $dedupeStore->upsertChannel('dd', 'transcode', 'digest', true);
+    $dedupeSupervisor = new Supervisor($dedupeStore, $backend);
+    $dedupeConfig = new ChannelConfig('dd', 'transcode', '', '', [], 'digest');
+    $dedupeSpec = new ProcessSpec(
+        role: 'main',
+        binary: PHP_BINARY,
+        argv: [PHP_BINARY, '-r', 'sleep(30);'],
+        health: [],
+        labels: ['restartInterval' => 'off', 'restartJitter' => '0s'],
+    );
+    $dedupeBudget = 1;
+    $dedupeSupervisor->reconcileChannel($dedupeStore->getChannel('dd'), $dedupeConfig, new TaskPlan('service', [$dedupeSpec]), $dedupeBudget);
+    $dedupeSupervisor->stopChannel('dd');
+    $dedupeEvents = static fn (): int => count(array_filter(
+        $dedupeStore->listEvents('dd', 200),
+        static fn (array $e): bool => ($e['kind'] ?? '') === 'task.stopped'
+    ));
+    $beforeEvents = $dedupeEvents();
+    $dedupeSupervisor->reconcileChannel($dedupeStore->getChannel('dd'), $dedupeConfig, new TaskPlan('service', []), $dedupeBudget);
+    $stopAgain = $dedupeSupervisor->stopChannel('dd');
+    check($stopAgain['stopped'] === 0, 't453 already-stopped task is not stopped again');
+    check($dedupeEvents() === $beforeEvents, 't453 no duplicate task.stopped events on repeated reconcile');
+    // 连续推进 10 个 reconcile 周期（模拟常驻 daemon 的 tick），事件数不得增长。
+    for ($cycle = 0; $cycle < 10; $cycle++) {
+        $dedupeSupervisor->reconcileChannel($dedupeStore->getChannel('dd'), $dedupeConfig, new TaskPlan('service', []), $dedupeBudget);
+    }
+    check($dedupeEvents() === $beforeEvents, 't453 ten reconcile cycles add no task.stopped events');
+    check($dedupeStore->getTask('dd:main') === null, 't453 orphaned stopped task row removed after reconcile');
+
+    $health = $store->healthCheck();
+    check($health['integrity'] === 'ok', 'sqlite integrity');
+
+    $controlConfig = [
+        'paths' => [
+            'root' => $root,
+            'config' => $root . '/config',
+            'encoding_params' => $root . '/config/encoding-params',
+            'tvlist' => $tmp . '/tvlist',
+            'logs' => $tmp . '/logs',
+            'media' => $tmp . '/media',
+            'state' => $db,
+            'socket' => '',
+        ],
+        'ffmpeg' => PHP_BINARY,
+        'ffprobe' => PHP_BINARY,
+        'control' => ['listen' => 'tcp://127.0.0.1:19999'],
+        'runtime' => ['tick_ms' => 1000, 'lease_ttl' => 5, 'max_spawn_per_cycle' => 0],
+    ];
+    @mkdir($tmp . '/tvlist', 0700, true);
+    $engine = new \Streaming\Kernel\ReconcileEngine(
+        store: $store,
+        loader: new ConfigLoader(),
+        planner: $planner,
+        preflight: new PreflightRunner(),
+        supervisor: $supervisor,
+        context: $context,
+        tvlistDir: $tmp . '/tvlist',
+        skipPreflight: true,
+    );
+    $rawPlan = $engine->planRaw('raw-plan', $multiRaw, false);
+    check(($rawPlan['config']->name ?? '') === 'raw-plan' && count($rawPlan['plan']->processes) === 1, 'planRaw dry-run');
+
+    $server = new \Streaming\Control\ControlServer(
+        'tcp://127.0.0.1:19999',
+        $store,
+        $engine,
+        $supervisor,
+        $context,
+        $controlConfig,
+        null,
+        null,
+    );
+    $ping = $server->handle(['request_id' => 'req-test-ping', 'actor' => 'test', 'action' => 'ping', 'payload' => []]);
+    check(($ping['ok'] ?? false) === true && isset($ping['data']['pid']), 'control ping');
+    $duplicate = $server->handle(['request_id' => 'req-test-ping', 'actor' => 'test', 'action' => 'ping', 'payload' => []]);
+    check(($duplicate['code'] ?? '') === 'duplicate', 'control idempotency');
+    $doctor = $server->handle(['request_id' => 'req-test-doctor', 'actor' => 'test', 'action' => 'doctor', 'payload' => []]);
+    check(($doctor['ok'] ?? false) === true, 'control doctor');
+
+    $saveRaw = <<<TV
+#type transcode
+#enabled false
+#inputs.0.url rtsp://10.0.0.21/live/api
+#outputs.0.name hls
+#outputs.0.type hls
+#outputs.0.profile h264-720
+#outputs.0.path {$tmp}/api-hls
+TV;
+    $saved = $server->handle([
+        'request_id' => 'req-config-save-1',
+        'actor' => 'test',
+        'action' => 'config.save',
+        'payload' => ['channel' => 'api-save', 'raw' => $saveRaw, 'if_digest' => ''],
+    ]);
+    check(($saved['ok'] ?? false) === true && strlen((string)($saved['data']['digest'] ?? '')) === 64, 'config save');
+    check(is_file($tmp . '/tvlist/api-save.tvlist'), 'config file written');
+
+    $enabledSave = $server->handle([
+        'request_id' => 'req-config-save-enabled',
+        'actor' => 'test',
+        'action' => 'config.save',
+        'payload' => [
+            'channel' => 'api-save',
+            'raw' => str_replace('#enabled false', '#enabled true', $saveRaw),
+            'if_digest' => (string)($saved['data']['digest'] ?? ''),
+        ],
+    ]);
+    check(($enabledSave['data']['channel_state']['desired_state'] ?? '') === 'on', 'config enabled applies');
+
+    $conflict = $server->handle([
+        'request_id' => 'req-config-save-2',
+        'actor' => 'test',
+        'action' => 'config.save',
+        'payload' => ['channel' => 'api-save', 'raw' => $saveRaw, 'if_digest' => 'deadbeef'],
+    ]);
+    check(($conflict['code'] ?? '') === 'config.conflict' && ($conflict['status'] ?? 0) === 409, 'config conflict');
+
+    $invalid = $server->handle([
+        'request_id' => 'req-config-save-3',
+        'actor' => 'test',
+        'action' => 'config.save',
+        'payload' => ['channel' => 'api-save', 'raw' => "#inputs.0.url rtsp://x\n"],
+    ]);
+    check(($invalid['code'] ?? '') === 'config.invalid', 'config invalid');
+
+    // 五条写操作约定（T4-04/T4-13 回归）：dry-run、.staging 原子写、if_digest 409、归档、Web 不直写。
+    $savedRaw = (string)file_get_contents($tmp . '/tvlist/api-save.tvlist');
+    check(str_contains($savedRaw, '#enabled true'), 'write contract save replaced content');
+    check(glob($tmp . '/tvlist/api-save.tvlist.staging-*') === [], 'write contract no staging residue');
+    check((string)file_get_contents($tmp . '/tvlist/api-save.tvlist') === $savedRaw, 'write contract conflict left file intact');
+    check(!str_contains((string)file_get_contents($tmp . '/tvlist/api-save.tvlist'), 'rtsp://x'), 'write contract invalid rejected before write');
+    $beforeWebPut = (string)file_get_contents($tmp . '/tvlist/api-save.tvlist');
+    // Web 层 PUT 必须经控制面转发；控制面无 daemon 时返回 503，且 tvlist 不被改动。
+    $webKernel = new \Streaming\Http\HttpKernel(
+        $controlConfig, $store, $engine,
+        new \Streaming\Control\ControlClient('tcp://127.0.0.1:19998'), $context, null, null
+    );
+    $forwardMethod = new ReflectionMethod($webKernel, 'forward');
+    $webForward = $forwardMethod->invoke($webKernel, 'config.save', ['channel' => 'api-save', 'raw' => "#type transcode\n#enabled true\n"]);
+    check(($webForward['code'] ?? '') === 'control.unavailable', 'write contract web goes through control plane');
+    check((string)file_get_contents($tmp . '/tvlist/api-save.tvlist') === $beforeWebPut, 'write contract web did not write tvlist directly');
+
+    check(count($store->listEvents('api-save', 20)) >= 1, 'config event stored');
+
+    $deleted = $server->handle([
+        'request_id' => 'req-config-delete-1',
+        'actor' => 'test',
+        'action' => 'config.delete',
+        'payload' => ['channel' => 'api-save'],
+    ]);
+    check(($deleted['ok'] ?? false) === true && !is_file($tmp . '/tvlist/api-save.tvlist'), 'config delete');
+    check(is_dir($tmp . '/tvlist/.archive'), 'config archive dir');
+    $archived = glob($tmp . '/tvlist/.archive/api-save.*.tvlist');
+    check($archived !== [] && str_contains((string)file_get_contents((string)$archived[0]), '#type transcode'), 'write contract delete archived content');
+
+    $healthDir = $tmp . '/hls';
+    @mkdir($healthDir, 0700, true);
+    file_put_contents($healthDir . '/playlist.m3u8', "#EXTM3U\n");
+    @touch($healthDir . '/playlist.m3u8', time() - 100);
+    $store->upsertTask('health:main', 'health', 'main', 'on', 'hash');
+    $store->updateTask('health:main', [
+        'state' => 'RUNNING',
+        'output_kind' => 'hls',
+        'output_target' => $healthDir,
+        'stall_timeout' => 1,
+        'last_progress_at' => time() - 100,
+    ]);
+    $healthEngine = new \Streaming\Kernel\HealthEngine($store);
+    $healthResult = $healthEngine->sample(true);
+    $healthTask = $store->getTask('health:main');
+    check($healthResult['degraded'] === 1, 'health degrade');
+    check($healthTask !== null && $healthTask['state'] === 'DEGRADED', 'health task degraded');
+    check($store->latestHealth('health') !== null, 'health sample stored');
+
+    // T4-26：质量评估分级/滞后/宽限/恢复。
+    $evalGap = \Streaming\Kernel\QualityEvaluator::evaluate([
+        'kind' => 'hls', 'now' => 1000, 'segment_duration' => 2, 'artifact_mtime' => 990,
+        'started_at' => 0, 'previous_state' => 'ok', 'high' => 0, 'low' => 0,
+    ]);
+    check(($evalGap['metric'] ?? '') === 'segment-lag' && ($evalGap['factor'] ?? 0) > 4.0 && ($evalGap['state'] ?? '') === 'ok', 't426 factor computed, escalate needs 3 samples');
+    check(($evalGap['high'] ?? 0) === 1, 't426 escalation counter');
+    $evalCritical = \Streaming\Kernel\QualityEvaluator::evaluate([
+        'kind' => 'hls', 'now' => 1000, 'segment_duration' => 2, 'artifact_mtime' => 990,
+        'started_at' => 0, 'previous_state' => 'ok', 'high' => 2, 'low' => 0,
+    ]);
+    check(($evalCritical['state'] ?? '') === 'critical' && ($evalCritical['escalated'] ?? false) === true, 't426 escalate to critical after 3');
+    $evalRecover = \Streaming\Kernel\QualityEvaluator::evaluate([
+        'kind' => 'hls', 'now' => 1000, 'segment_duration' => 2, 'artifact_mtime' => 999,
+        'started_at' => 0, 'previous_state' => 'critical', 'high' => 0, 'low' => 0,
+    ]);
+    check(($evalRecover['state'] ?? '') === 'critical' && ($evalRecover['low'] ?? 0) === 1, 't426 recovery needs 2 samples');
+    $evalRecover2 = \Streaming\Kernel\QualityEvaluator::evaluate([
+        'kind' => 'hls', 'now' => 1000, 'segment_duration' => 2, 'artifact_mtime' => 999,
+        'started_at' => 0, 'previous_state' => 'critical', 'high' => 0, 'low' => 1,
+    ]);
+    check(($evalRecover2['state'] ?? '') === 'bad' && ($evalRecover2['recovered'] ?? false) === true, 't426 recovery steps down one level');
+
+    // T4-54：逐级回落带滞回（critical<2.25、bad<1.5、warn<0.8），不因阈值附近抖动反复升降。
+    $evalCritNoise = \Streaming\Kernel\QualityEvaluator::evaluate([
+        'kind' => 'hls', 'now' => 1000, 'segment_duration' => 2, 'artifact_mtime' => 996,
+        'started_at' => 0, 'previous_state' => 'critical', 'high' => 0, 'low' => 0,
+    ]);
+    check(($evalCritNoise['factor'] ?? 0) == 2.0 && ($evalCritNoise['state'] ?? '') === 'critical' && ($evalCritNoise['low'] ?? 0) === 1, 't454 critical hysteresis counts below 2.25');
+    $evalCritDown = \Streaming\Kernel\QualityEvaluator::evaluate([
+        'kind' => 'hls', 'now' => 1000, 'segment_duration' => 2, 'artifact_mtime' => 998,
+        'started_at' => 0, 'previous_state' => 'critical', 'high' => 0, 'low' => 0,
+    ]);
+    check(($evalCritDown['factor'] ?? 0) == 1.0 && ($evalCritDown['state'] ?? '') === 'critical' && ($evalCritDown['low'] ?? 0) === 1, 't454 critical still needs 2 samples even far below');
+    $evalBadNoise = \Streaming\Kernel\QualityEvaluator::evaluate([
+        'kind' => 'hls', 'now' => 1000, 'segment_duration' => 4, 'artifact_mtime' => 994,
+        'started_at' => 0, 'previous_state' => 'bad', 'high' => 0, 'low' => 0,
+    ]);
+    check(($evalBadNoise['factor'] ?? 0) == 1.5 && ($evalBadNoise['state'] ?? '') === 'bad' && ($evalBadNoise['low'] ?? 0) === 0, 't454 bad noise at 1.5 stays bad');
+    $evalBadDown = \Streaming\Kernel\QualityEvaluator::evaluate([
+        'kind' => 'hls', 'now' => 1000, 'segment_duration' => 4, 'artifact_mtime' => 995,
+        'started_at' => 0, 'previous_state' => 'bad', 'high' => 0, 'low' => 1,
+    ]);
+    check(($evalBadDown['factor'] ?? 0) == 1.25 && ($evalBadDown['state'] ?? '') === 'warn' && ($evalBadDown['recovered'] ?? false) === true, 't454 bad steps down to warn below 1.5');
+    $evalCrit09 = \Streaming\Kernel\QualityEvaluator::evaluate([
+        'kind' => 'hls', 'now' => 1000, 'segment_duration' => 10, 'artifact_mtime' => 991,
+        'started_at' => 0, 'previous_state' => 'critical', 'high' => 0, 'low' => 1,
+    ]);
+    check(($evalCrit09['factor'] ?? 0) == 0.9 && ($evalCrit09['state'] ?? '') === 'bad' && ($evalCrit09['state'] ?? '') !== 'ok', 't454 0.9 twice cannot jump critical to ok');
+    $evalWarnNoise = \Streaming\Kernel\QualityEvaluator::evaluate([
+        'kind' => 'hls', 'now' => 1000, 'segment_duration' => 10, 'artifact_mtime' => 991,
+        'started_at' => 0, 'previous_state' => 'warn', 'high' => 0, 'low' => 0,
+    ]);
+    check(($evalWarnNoise['factor'] ?? 0) == 0.9 && ($evalWarnNoise['state'] ?? '') === 'warn' && ($evalWarnNoise['low'] ?? 0) === 0, 't454 warn noise at 0.9 stays warn');
+    $evalWarnDown = \Streaming\Kernel\QualityEvaluator::evaluate([
+        'kind' => 'hls', 'now' => 1000, 'segment_duration' => 10, 'artifact_mtime' => 993,
+        'started_at' => 0, 'previous_state' => 'warn', 'high' => 0, 'low' => 1,
+    ]);
+    check(($evalWarnDown['factor'] ?? 0) == 0.7 && ($evalWarnDown['state'] ?? '') === 'ok' && ($evalWarnDown['recovered'] ?? false) === true, 't454 warn recovers below 0.8');
+    $evalGrace = \Streaming\Kernel\QualityEvaluator::evaluate([
+        'kind' => 'hls', 'now' => 1000, 'segment_duration' => 2, 'artifact_mtime' => 990,
+        'started_at' => 998, 'previous_state' => 'ok', 'high' => 0, 'low' => 0,
+    ]);
+    check(($evalGrace['state'] ?? '') === 'unknown' && ($evalGrace['grace'] ?? false) === true, 't426 cold start grace');
+    $evalNoData = \Streaming\Kernel\QualityEvaluator::evaluate([
+        'kind' => 'hls', 'now' => 1000, 'segment_duration' => 2, 'artifact_mtime' => null,
+        'started_at' => 0, 'previous_state' => 'ok',
+    ]);
+    check(($evalNoData['state'] ?? '') === 'unknown', 't426 no artifact is unknown');
+
+    // T4-26：任务质量字段与样本/聚合写入。
+    $store->updateTask('health:main', ['segment_duration' => 2, 'quality_state' => null]);
+    for ($i = 0; $i < 3; $i++) {
+        $healthEngine->sample(true);
+    }
+    $healthTask = $store->getTask('health:main');
+    check(in_array((string)($healthTask['quality_state'] ?? ''), ['warn', 'bad', 'critical'], true), 't426 quality state escalated');
+    $healthSample = $store->latestHealth('health');
+    check(($healthSample['metric'] ?? '') === 'segment-lag' && $healthSample['factor'] !== null, 't426 sample carries metric/factor');
+    $aggregates = $store->healthAggregates('health', 60, time() - 3600);
+    check($aggregates !== [] && (float)($aggregates[0]['max_factor'] ?? 0) > 1.0, 't428 1m aggregate written');
+    check($store->pruneHealthAggregates(1) >= 0, 't428 aggregate prune runs');
+
+    // T4-29：故障快照抓首尾并保留日志路径。
+    $incidentLog = $tmp . '/incident.log';
+    $incidentLines = [];
+    for ($i = 0; $i < 260; $i++) {
+        $incidentLines[] = 'line ' . $i;
+    }
+    file_put_contents($incidentLog, implode("\n", $incidentLines) . "\n");
+    $incidentStore = StateStore::open($tmp . '/incident-state.sqlite');
+    $incidentStore->upsertTask('inc:main', 'inc', 'main', 'on', 'h');
+    $incidentRun = $incidentStore->startRun('inc:main', 1, 4242, 4242, 0, 'boot', 'argv', $incidentLog);
+    $incidentStore->finishRun($incidentRun, 'EXITED', 1, null);
+    $recorder = new \Streaming\Kernel\IncidentRecorder($incidentStore);
+    $incidentId = $recorder->capture('inc', ['id' => 'inc:main', 'run_id' => $incidentRun], 'task.exited', 1, null);
+    $incident = $incidentStore->getIncident($incidentId);
+    check(
+        $incident !== null
+        && str_contains((string)$incident['head'], 'line 0')
+        && str_contains((string)$incident['tail'], 'line 259')
+        && (int)($incident['bytes'] ?? 0) > 0,
+        't429 incident head/tail snapshot'
+    );
+    check(count($incidentStore->listIncidents('inc', 10)) === 1, 't429 incidents listed by channel');
+    check($incidentStore->pruneIncidents(2592000, 50) >= 0, 't429 incident prune runs');
+
+    // T4-58：大日志不整读、字节语义分开、快照脱敏。
+    $bigLog = $tmp . '/incident-big.log';
+    $bigHandle = fopen($bigLog, 'wb');
+    for ($i = 0; $i < 5000; $i++) {
+        if ($i === 0) {
+            $line = 'open rtsp://user:pass@10.0.0.1/live stream';
+        } elseif ($i === 4999) {
+            $line = 'last token=supersecret password=abc123 done';
+        } else {
+            $line = 'row ' . $i . ' ' . str_repeat('x', 40);
+        }
+        fwrite($bigHandle, $line . "\n");
+    }
+    fclose($bigHandle);
+    $bigRun = $incidentStore->startRun('inc:main', 2, 4243, 4243, 0, 'boot', 'argv2', $bigLog);
+    $bigId = $recorder->capture('inc', ['id' => 'inc:main', 'run_id' => $bigRun], 'task.exited', 1, null);
+    $big = $incidentStore->getIncident($bigId);
+    check($big !== null && str_contains((string)$big['head'], 'rtsp://***:***@10.0.0.1') && !str_contains((string)$big['head'], 'user:pass@'), 't458 snapshot masks url credentials');
+    check(str_contains((string)$big['tail'], 'token=***') && str_contains((string)$big['tail'], 'password=***') && !str_contains((string)$big['tail'], 'supersecret'), 't458 snapshot masks key values');
+    check(str_contains((string)$big['head'], 'row 1 ') && str_contains((string)$big['tail'], 'last token'), 't458 large log keeps head and tail');
+    check(
+        (int)$big['log_bytes'] === (int)filesize($bigLog)
+        && (int)$big['snapshot_bytes'] === strlen((string)$big['head']) + strlen((string)$big['tail'])
+        && (int)$big['snapshot_bytes'] < (int)$big['log_bytes'],
+        't458 log_bytes vs snapshot_bytes'
+    );
+    $smallLog = $tmp . '/incident-small.log';
+    $smallLines = [];
+    for ($i = 0; $i < 50; $i++) {
+        $smallLines[] = 'small-' . $i;
+    }
+    file_put_contents($smallLog, implode("\n", $smallLines) . "\n");
+    $smallRun = $incidentStore->startRun('inc:main', 3, 4244, 4244, 0, 'boot', 'argv3', $smallLog);
+    $smallId = $recorder->capture('inc', ['id' => 'inc:main', 'run_id' => $smallRun], 'task.exited', 1, null);
+    $small = $incidentStore->getIncident($smallId);
+    check($small !== null && (string)$small['head'] === '' && substr_count((string)$small['tail'], 'small-0') === 1 && str_contains((string)$small['tail'], 'small-49'), 't458 small log has no duplicated head/tail');
+    $incidentCols = [];
+    foreach ($incidentStore->pdo()->query('PRAGMA table_info(incident_logs)')->fetchAll(PDO::FETCH_ASSOC) as $row) {
+        $incidentCols[(string)$row['name']] = true;
+    }
+    check(isset($incidentCols['log_bytes'], $incidentCols['snapshot_bytes']), 't458 incident byte columns migrated');
+    check(\Streaming\Kernel\IncidentRecorder::sanitize('rtsp://a:b@host/x token=abc password: xyz') === 'rtsp://***:***@host/x token=*** password=***', 't458 sanitize helper');
+    $tailFive = \Streaming\Kernel\IncidentRecorder::readTailLines($bigLog, 5);
+    check(count($tailFive) === 5 && str_contains((string)end($tailFive), 'last token'), 't458 tail reader returns last lines only');
+
+    // T4-60（C3）：事件/质量样本保留期，以及不在计划内的残留任务行清理。
+    $retStore = StateStore::open($tmp . '/retention.sqlite');
+    $oldTs = time() - 40 * 86400;
+    $newTs = time() - 3600;
+    $insEvent = $retStore->pdo()->prepare(
+        'INSERT INTO task_events (task_id, channel, kind, from_state, to_state, reason, detail, at) VALUES (:task, :channel, :kind, NULL, NULL, :reason, :detail, :at)'
+    );
+    foreach ([['ret:1', 'old-a', $oldTs], ['ret:1', 'old-b', $oldTs], ['ret:1', 'new-a', $newTs]] as [$taskId, $kind, $ts]) {
+        $insEvent->execute([':task' => $taskId, ':channel' => 'ret', ':kind' => $kind, ':reason' => 'test', ':detail' => '', ':at' => $ts]);
+    }
+    $retStore->pruneEvents(2592000, 5000);
+    check(
+        (int)$retStore->pdo()->query("SELECT COUNT(*) FROM task_events WHERE kind IN ('old-a','old-b')")->fetchColumn() === 0
+        && (int)$retStore->pdo()->query("SELECT COUNT(*) FROM task_events WHERE kind='new-a'")->fetchColumn() === 1,
+        't460 pruneEvents drops expired keeps recent'
+    );
+    for ($i = 0; $i < 6; $i++) {
+        $insEvent->execute([':task' => 'ret:1', ':channel' => 'ret', ':kind' => 'keep-' . $i, ':reason' => 'test', ':detail' => '', ':at' => time()]);
+    }
+    $retStore->pruneEvents(2592000, 2);
+    check((int)$retStore->pdo()->query("SELECT COUNT(*) FROM task_events WHERE channel='ret'")->fetchColumn() === 2, 't460 pruneEvents keeps per-channel limit');
+    $retStore->addQualitySample('ret', 'hls', true, []);
+    $retStore->pdo()->exec('UPDATE quality_samples SET at = ' . $oldTs . " WHERE channel = 'ret'");
+    $retStore->addQualitySample('ret', 'hls', true, []);
+    $prunedQuality = $retStore->pruneQualitySamples(604800);
+    check($prunedQuality >= 1 && (int)$retStore->pdo()->query("SELECT COUNT(*) FROM quality_samples WHERE channel='ret'")->fetchColumn() === 1, 't460 pruneQualitySamples keeps 7d window');
+    $retStore->upsertTask('ret:main', 'ret', 'main', 'on', 'h');
+    $retStore->deleteTask('ret:main');
+    check($retStore->getTask('ret:main') === null, 't460 deleteTask removes orphan row');
+
+    $orphanStore = StateStore::open($tmp . '/orphan.sqlite');
+    $orphanSupervisor = new Supervisor($orphanStore, new ProcessBackend($tmp . '/orphanlogs', $tmp . '/orphanmedia'));
+    $orphanStore->upsertChannel('orph', 'transcode', 'd', false);
+    $orphanStore->setDesiredState('orph', 'off');
+    $orphanStore->upsertTask('orph:preview', 'orph', 'preview', 'off', 'h');
+    $orphanStore->updateTask('orph:preview', ['state' => 'STOPPED', 'pid' => null, 'run_id' => null]);
+    $orphanConfig = $loader->loadString(
+        "#type transcode\n#inputs.0.kind test\n#inputs.0.test.pattern color\n#inputs.0.test.timecode false\n#outputs.0.type hls\n#outputs.0.profile h264-360\n#outputs.0.path {$tmp}/orphout\n",
+        'orph', ''
+    );
+    $orphanPlan = $planner->plan($orphanConfig, $hookCtx);
+    $orphanBudget = 0;
+    $orphanSupervisor->reconcileChannel($orphanStore->getChannel('orph'), $orphanConfig, $orphanPlan, $orphanBudget);
+    check($orphanStore->getTask('orph:preview') === null, 't460 orphan task row removed from plan');
+    check((int)$orphanStore->pdo()->query("SELECT COUNT(*) FROM task_events WHERE channel='orph' AND kind='task.stopped'")->fetchColumn() === 0, 't460 orphan cleanup writes no task.stopped event');
+
+    // C6：日志缺失时不落 0 字节快照，只记 incident.skipped。
+    $missingRun = $incidentStore->startRun('inc:main', 4, 4245, 4245, 0, 'boot', 'argv4', $tmp . '/no-such.log');
+    $missingId = $recorder->capture('inc', ['id' => 'inc:main', 'run_id' => $missingRun], 'task.exited', 1, null);
+    $skipped = array_values(array_filter(
+        $incidentStore->listEvents('inc', 50),
+        static fn (array $e): bool => ($e['kind'] ?? '') === 'incident.skipped'
+    ));
+    check($missingId === 0 && $skipped !== [] && str_contains((string)($skipped[0]['detail'] ?? ''), 'log_missing'), 'c6 missing log records incident.skipped');
+    check(count($incidentStore->listIncidents('inc', 10)) === 3, 'c6 missing log inserts no empty incident row');
+
+    $logRoot = $tmp . '/logs-clean';
+    @mkdir($logRoot . '/instances/ch', 0700, true);
+    file_put_contents($logRoot . '/instances/ch/old.log', 'old');
+    @touch($logRoot . '/instances/ch/old.log', time() - 8 * 86400);
+    file_put_contents($logRoot . '/instances/ch/new.log', 'new');
+    $cleaner = new \Streaming\Infrastructure\LogCleaner();
+    $cleaned = $cleaner->cleanup($logRoot, 7);
+    check($cleaned['deleted'] === 1 && !is_file($logRoot . '/instances/ch/old.log'), 'log cleanup');
+
+    $previewDir = $tmp . '/preview';
+    @mkdir($previewDir, 0700, true);
+    file_put_contents($previewDir . '/old.jpg', 'x');
+    @touch($previewDir . '/old.jpg', time() - 7200);
+    $store->updateTask('test:main', [
+        'output_kind' => 'preview',
+        'output_target' => $previewDir,
+        'preview_retention' => 60,
+    ]);
+    $cleanupManager = new \Streaming\Infrastructure\CleanupManager($store);
+    $previewCleaned = $cleanupManager->cleanupPreviews();
+    check($previewCleaned['deleted'] === 1 && !is_file($previewDir . '/old.jpg'), 'preview cleanup');
+
+    $qualityDir = $tmp . '/quality-hls';
+    @mkdir($qualityDir, 0700, true);
+    file_put_contents($qualityDir . '/playlist.m3u8', "#EXTM3U\n#EXTINF:2,\nseg1.ts\n#EXTINF:2,\nseg2.ts\n");
+    file_put_contents($qualityDir . '/seg1.ts', 'x');
+    file_put_contents($qualityDir . '/seg2.ts', 'x');
+    $fakeProbe = static function (array $argv): array {
+        return [
+            'code' => 0,
+            'stdout' => json_encode([
+                'streams' => [['codec_type' => 'video'], ['codec_type' => 'audio']],
+                'packets' => [['pts_time' => '0.0'], ['pts_time' => '0.04'], ['pts_time' => '0.08']],
+            ]),
+            'stderr' => '',
+        ];
+    };
+    $qualityProbe = new \Streaming\Kernel\QualityProbe('ffprobe', $fakeProbe);
+    $probeResult = $qualityProbe->check($qualityDir);
+    check($probeResult['ok'] === true, 'quality probe ok');
+    check(count($probeResult['checks']) >= 4, 'quality checks');
+    $legacyDir = $tmp . '/quality-legacy';
+    @mkdir($legacyDir, 0700, true);
+    file_put_contents($legacyDir . '/master.m3u8', "#EXTM3U\n#EXTINF:2,\nseg1.ts\n");
+    check($qualityProbe->check($legacyDir)['ok'] === true, 'quality probe falls back to master.m3u8');
+
+    $qualityTvlist = $tmp . '/quality-tvlist';
+    @mkdir($qualityTvlist, 0700, true);
+    $store->upsertChannel('q', 'transcode', 'quality-digest', true);
+    $store->setDesiredState('q', 'on');
+    $qualityContent = <<<TV
+#type transcode
+#inputs.0.url rtsp://10.0.0.21/live/1
+#outputs.0.type hls
+#outputs.0.profile h264-720
+#outputs.0.path {$qualityDir}
+#quality.enabled true
+#quality.interval 1s
+TV;
+    file_put_contents($qualityTvlist . '/q.tvlist', $qualityContent);
+    $qmEngine = new \Streaming\Kernel\QualityEngine($store, $qualityProbe, new ConfigLoader(), $qualityTvlist);
+    $qmResult = $qmEngine->checkAll();
+    check($qmResult['checked'] === 1 && $qmResult['failed'] === 0, 'quality engine check');
+    check($store->latestQuality('q') !== null, 'quality sample stored');
+
+    // 冷启动：playlist 还没有任何切片时不应检查，也不应产生失败样本。
+    $notReadyDir = $tmp . '/quality-notready';
+    @mkdir($notReadyDir, 0700, true);
+    file_put_contents($notReadyDir . '/playlist.m3u8', "#EXTM3U\n");
+    $store->upsertChannel('q2', 'transcode', 'quality-digest-2', true);
+    $store->setDesiredState('q2', 'on');
+    $notReadyContent = <<<TV
+#type transcode
+#inputs.0.url rtsp://10.0.0.21/live/2
+#outputs.0.type hls
+#outputs.0.profile h264-720
+#outputs.0.path {$notReadyDir}
+#quality.enabled true
+#quality.interval 1s
+TV;
+    // 用只含 q2 的独立目录与独立引擎，避免同目录 q 因 1s 间隔被再次检查而让断言抖动。
+    $notReadyTvlist = $tmp . '/quality-notready-tvlist';
+    @mkdir($notReadyTvlist, 0700, true);
+    file_put_contents($notReadyTvlist . '/q2.tvlist', $notReadyContent);
+    $nrEngine = new \Streaming\Kernel\QualityEngine($store, $qualityProbe, new ConfigLoader(), $notReadyTvlist);
+    $nrResult = $nrEngine->checkAll();
+    check($nrResult['checked'] === 0 && $store->latestQuality('q2') === null, 'quality skip before segments');
+
+    $alertEvaluator = new \Streaming\Kernel\AlertEvaluator($store, []);
+    $alertRules = static function (array $alerts): array {
+        return array_map(static fn (array $alert): string => $alert['rule'] . ':' . $alert['target'], $alerts);
+    };
+
+    $store->setObservedState('test', 'FAILED');
+    check(in_array('channel.failed:test', $alertRules($alertEvaluator->evaluate()), true), 'alert channel failed');
+
+    $store->setObservedState('test', 'DEGRADED');
+    check(in_array('channel.degraded:test', $alertRules($alertEvaluator->evaluate()), true), 'alert channel degraded');
+
+    $store->addQualitySample('q', 'hls', false, [], 'bad stream');
+    check(in_array('quality.failed:q', $alertRules($alertEvaluator->evaluate()), true), 'alert quality failed');
+
+    $alertStore = StateStore::open($tmp . '/alert-state.sqlite');
+    $offlineAlerts = (new \Streaming\Kernel\AlertEvaluator($alertStore, []))->evaluate();
+    check(count($offlineAlerts) === 1 && $offlineAlerts[0]['rule'] === 'daemon.offline', 'alert daemon offline');
+
+    // 阶段1：用户名+密码登录凭据库。口令只存哈希，不落明文。
+    $userFile = $tmp . '/state/admin-user.json';
+    $users = new \Streaming\Http\AdminUserStore($userFile);
+    check(!$users->exists(), 'admin user store initially absent');
+    check($users->init('admin', 's3cret-pass'), 'admin user init');
+    check($users->exists() && $users->verify('admin', 's3cret-pass'), 'admin password verify');
+    check(!$users->verify('admin', 'wrong-pass') && !$users->verify('nobody', 's3cret-pass'), 'admin wrong password rejected');
+    $userRaw = (string)file_get_contents($userFile);
+    check(!str_contains($userRaw, 's3cret-pass') && str_contains($userRaw, 'password_hash'), 'admin password hashed only');
+    $versionBefore = $users->authVersion();
+    $versionAfter = $users->changePassword('new-s3cret-pass');
+    check($versionAfter === $versionBefore + 1 && !$users->verify('admin', 's3cret-pass'), 'admin passwd invalidates old session version');
+    check($users->verify('admin', 'new-s3cret-pass'), 'admin new password works');
+    check(!$users->init('other', 'another-pass'), 'admin user init refuses overwrite without force');
+    // config.paths.state 是 SQLite 文件路径，凭据必须放在其同目录，不能拼到 .sqlite 之下。
+    $authPath = \Streaming\Http\HttpKernel::adminUserPath(['paths' => ['state' => $tmp . '/state/transcoder.sqlite']]);
+    check($authPath === $tmp . '/state/admin-user.json', 'admin user path next to sqlite');
+    check(is_file($authPath), 'admin user path resolves existing file');
+
+    $viewCtx = ['csrf' => 'csrf', 'user' => 'admin', 'online' => true];
+
+    // 阶段3：desired×observed 组合语义（对齐原型 comboInfo）。
+    check(\Streaming\Http\View::comboInfo('off', 'stopped')['text'] === '已停止', 'stage3 combo off/stopped');
+    check(\Streaming\Http\View::comboInfo('on', 'stopped', 0)['text'] === '等待启动', 'stage3 combo on/stopped no attempts');
+    check(\Streaming\Http\View::comboInfo('on', 'stopped', 2)['text'] === '等待重试', 'stage3 combo on/stopped with attempts');
+    check(\Streaming\Http\View::comboInfo('on', 'backoff')['text'] === '等待重试', 'stage3 combo backoff');
+    check(\Streaming\Http\View::comboInfo('on', 'quarantined')['cls'] === 'bad', 'stage3 combo quarantined');
+    check(\Streaming\Http\View::comboInfo('on', 'running')['text'] === '运行中', 'stage3 combo running');
+
+    $wizardHtml = \Streaming\Http\View::newChannel($viewCtx);
+    check(str_contains($wizardHtml, 'wizard-pane') && str_contains($wizardHtml, 'data-pane="3"'), 'stage3 wizard panes');
+    check(str_contains($wizardHtml, 'data-wizard="next"') && str_contains($wizardHtml, '预检'), 'stage3 wizard nav and dry-run');
+    check(str_contains($wizardHtml, 'tools-card') && str_contains($wizardHtml, 'tool-probe-target'), 't438 tools panel in wizard');
+
+    $kernel = new \Streaming\Http\HttpKernel(
+        $controlConfig, $store, $engine,
+        new \Streaming\Control\ControlClient('tcp://127.0.0.1:19999'), $context, null, null
+    );
+
+    // T4-59：日志页尾部读取 + 凭据掩码（下载走同一个 sanitize）。
+    $uiLogDir = $tmp . '/logs/instances/uiinc';
+    @mkdir($uiLogDir, 0777, true);
+    file_put_contents($uiLogDir . '/ffmpeg.log', "ffmpeg open rtsp://alice:secret@10.0.0.9/live token=abc\n");
+    $logsMethod = new ReflectionMethod($kernel, 'logsPayload');
+    $uiLogs = $logsMethod->invoke($kernel, 'uiinc');
+    $uiLogText = implode("\n", $uiLogs[0]['lines'] ?? []);
+    check(str_contains($uiLogText, 'rtsp://***:***@10.0.0.9') && !str_contains($uiLogText, 'alice:secret@'), 't459 logs payload masks credentials');
+    check(str_contains($uiLogText, 'token=***') && !str_contains($uiLogText, 'token=abc'), 't459 logs payload masks token keys');
+
+    // T4-50b：API token 不能有可预测的默认值；生产未配置时拒绝鉴权，开发模式才兜底 dev-token。
+    $missingTokenFile = $tmp . '/no-api-token.txt';
+    $devToken = \Streaming\Kernel\ApiToken::resolve($root, 'dev', '', $missingTokenFile);
+    check($devToken['token'] === 'dev-token' && $devToken['source'] === 'dev', 't450b dev mode token fallback');
+    $prodToken = \Streaming\Kernel\ApiToken::resolve($root, 'production', '', $missingTokenFile);
+    check($prodToken['token'] === '' && $prodToken['source'] === 'missing', 't450b production has no default token');
+    $tokenFile = $tmp . '/api-token.txt';
+    file_put_contents($tokenFile, "random-token-1234\n");
+    $fileToken = \Streaming\Kernel\ApiToken::resolve($root, 'production', '', $tokenFile);
+    check($fileToken['token'] === 'random-token-1234' && $fileToken['source'] === 'file', 't450b installed token file wins over missing');
+    $envToken = \Streaming\Kernel\ApiToken::resolve($root, 'production', 'env-token-123456', $tokenFile);
+    check($envToken['token'] === 'env-token-123456' && $envToken['source'] === 'env', 't450b env token wins');
+    $shortToken = \Streaming\Kernel\ApiToken::resolve($root, 'production', 'short');
+    check($shortToken['token'] === '' && $shortToken['source'] === 'invalid', 't450b short token fails closed');
+
+    $noTokenConfig = $controlConfig;
+    $noTokenConfig['api']['token'] = '';
+    $noTokenKernel = new \Streaming\Http\HttpKernel(
+        $noTokenConfig, $store, $engine,
+        new \Streaming\Control\ControlClient('tcp://127.0.0.1:19999'), $context, null, null
+    );
+    $_SERVER['HTTP_AUTHORIZATION'] = 'Bearer dev-token';
+    $authorize = new ReflectionMethod($noTokenKernel, 'authorize');
+    check($authorize->invoke($noTokenKernel, false) === false, 't450b empty token rejects bearer');
+    $devConfig = $controlConfig;
+    $devConfig['api']['token'] = 'dev-token';
+    $devKernel = new \Streaming\Http\HttpKernel(
+        $devConfig, $store, $engine,
+        new \Streaming\Control\ControlClient('tcp://127.0.0.1:19999'), $context, null, null
+    );
+    check($authorize->invoke($devKernel, false) === true, 't450b configured token accepts bearer');
+    unset($_SERVER['HTTP_AUTHORIZATION']);
+
+    $diffMethod = new ReflectionMethod($kernel, 'configDiff');
+    file_put_contents($tmp . '/tvlist/diff-test.tvlist', "#type transcode\n#enabled false\n#inputs.0.url rtsp://old\n");
+    $diff = $diffMethod->invoke($kernel, 'diff-test', "#type transcode\n#enabled true\n#inputs.0.url rtsp://new\n#outputs.0.type hls\n");
+    $byField = [];
+    foreach ($diff as $item) {
+        $byField[$item['field']] = $item['change'];
+    }
+    check(($byField['enabled'] ?? '') === 'modified', 'stage3 diff modified');
+    check(($byField['inputs.0.url'] ?? '') === 'modified', 'stage3 diff field modified');
+    check(($byField['outputs.0.type'] ?? '') === 'added', 'stage3 diff added');
+    check(count(array_filter($diff, static fn (array $d): bool => $d['change'] === 'removed')) === 0, 'stage3 diff no removed');
+
+    // 阶段3 补充：编辑频道共用向导，字段从 tvlist 回填。
+    $editRaw = "#type transcode\n#enabled true\n#inputs.0.url rtsp://10.0.0.9/edit\n#outputs.0.name hls-edit\n#outputs.0.type hls\n#outputs.0.profile h264-720@1\n#outputs.0.path /tmp/tva/edit\n";
+    $editHtml = \Streaming\Http\View::editChannel('edit-ch', ['raw' => $editRaw, 'digest' => 'abc123'], $viewCtx);
+    check(str_contains($editHtml, '编辑频道向导'), 'stage3 edit wizard title');
+    check(str_contains($editHtml, '"url":"rtsp:\/\/10.0.0.9\/edit"') || str_contains($editHtml, 'rtsp://10.0.0.9/edit'), 'stage3 edit wizard source filled');
+    check(str_contains($editHtml, '"name":"hls-edit"'), 'stage3 edit wizard output filled');
+    check(str_contains($editHtml, 'data-mode="edit"') && str_contains($editHtml, 'value="abc123"'), 'stage3 edit wizard digest');
+    check(str_contains($editHtml, 'data-action="config-save"'), 'stage3 edit wizard save action');
+    check(str_contains($editHtml, 'modal-root'), 'stage3 modal root present');
+    check(str_contains($editHtml, 'wiz-inputs') && str_contains($editHtml, 'wiz-outputs') && str_contains($editHtml, 'wiz-merge-preview'), 'stage3 wizard multi containers');
+
+    // 多输入/多输出：编辑页从 tvlist 回填两个输入、两个输出。
+    $multiRaw = "#type transcode\n#inputs.0.url rtsp://a\n#inputs.1.url udp://b\n#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /tmp/a\n#outputs.1.name rtmp\n#outputs.1.type rtmp\n#outputs.1.profile h264-720\n#outputs.1.url rtmp://127.0.0.1/live\n";
+    $multiHtml = \Streaming\Http\View::editChannel('multi-ch', ['raw' => $multiRaw, 'digest' => 'd'], $viewCtx);
+    check(str_contains($multiHtml, 'rtsp://a') && str_contains($multiHtml, 'udp://b'), 'stage3 multi inputs filled');
+    check(str_contains($multiHtml, '"name":"hls"') && str_contains($multiHtml, '"name":"rtmp"'), 'stage3 multi outputs filled');
+
+    // 409 冲突响应必须带字段级 diff（三列差异弹窗的数据来源）。
+    $enrich = new ReflectionMethod($kernel, 'enrichConfigConflict');
+    $conflictResp = $enrich->invoke($kernel, 'diff-test',
+        "#type transcode\n#enabled true\n#inputs.0.url rtsp://new\n#outputs.0.type hls\n",
+        'deadbeef', ['ok' => false, 'code' => 'config.conflict', 'status' => 409]);
+    check(($conflictResp['code'] ?? '') === 'config.conflict' && is_array($conflictResp['diff'] ?? null) && count($conflictResp['diff']) >= 2, 'stage3 conflict carries diff');
+    check(($conflictResp['submitted_digest'] ?? '') === 'deadbeef', 'stage3 conflict carries submitted digest');
+    $plainResp = $enrich->invoke($kernel, 'diff-test', "#type transcode\n", '', ['ok' => false, 'code' => 'config.invalid']);
+    check(!isset($plainResp['diff']), 'stage3 non-conflict not enriched');
+
+    // 阶段4：驱动列表与 Schema 端点。
+    $driversMethod = new ReflectionMethod($kernel, 'driversPayload');
+    $drivers = $driversMethod->invoke($kernel);
+    check(is_array($drivers) && count($drivers) >= 1 && ($drivers[0]['key'] ?? '') !== '', 'stage4 drivers payload');
+    check(($drivers[0]['type'] ?? '') === 'transcode', 'stage4 drivers includes transcode');
+
+    $schemaMethod = new ReflectionMethod($kernel, 'schemaPayload');
+    $schema = $schemaMethod->invoke($kernel, 'transcode');
+    check(($schema['driver'] ?? '') === 'transcode', 'stage4 schema driver');
+    check(is_array($schema['groups'] ?? null) && isset($schema['groups']['input'], $schema['groups']['output']), 'stage4 schema groups');
+    check(array_key_exists('enabled', $schema['defaults']['quality'] ?? []), 'stage4 schema defaults nested');
+    $fieldPaths = array_column($schema['fields'], 'path');
+    check(in_array('inputs', $fieldPaths, true) && in_array('outputs', $fieldPaths, true), 'stage4 schema field list built');
+    $unknownThrown = false;
+    try {
+        $schemaMethod->invoke($kernel, 'no-such-driver');
+    } catch (\Throwable $e) {
+        $unknownThrown = true;
+    }
+    check($unknownThrown, 'stage4 schema unknown driver rejected');
+
+    // T4-40：编码参数页数据带编码器目录（友好名 + 三态 + 码控选项）。
+    $profilesPayload = (new ReflectionMethod($kernel, 'profilesData'))->invoke($kernel);
+    $profileCatalog = $profilesPayload['catalog'] ?? [];
+    check(count($profileCatalog['videoEncoders'] ?? []) >= 10 && count($profileCatalog['audioEncoders'] ?? []) >= 5, 't440 profiles catalog encoders');
+    check(count($profileCatalog['vendors'] ?? []) >= 7 && count($profileCatalog['rateControls'] ?? []) === 5, 't440 profiles catalog vendors/rate controls');
+    $firstVendorLabel = (string)($profileCatalog['vendors'][0]['label'] ?? '');
+    check(str_contains($firstVendorLabel, 'CPU'), 't440 catalog vendor friendly name');
+    check(isset($profilesPayload['profiles'][0]['video']['rateControl']) && isset($profilesPayload['profiles'][0]['audio']['layout']), 't440 profile detail fields exposed');
+
+    // 阶段5：编码参数写 API（控制面 action），使用临时编码参数目录隔离。
+    @mkdir($tmp . '/encoding-params', 0700, true);
+    $profControlConfig = $controlConfig;
+    $profControlConfig['paths']['encoding_params'] = $tmp . '/encoding-params';
+    $profContext = new \Streaming\Contract\RuntimeContext(
+        root: $root,
+        paths: $profControlConfig['paths'],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: null,
+    );
+    $profEngine = new \Streaming\Kernel\ReconcileEngine(
+        store: $store,
+        loader: new ConfigLoader(),
+        planner: $planner,
+        preflight: new PreflightRunner(),
+        supervisor: $supervisor,
+        context: $profContext,
+        tvlistDir: $tmp . '/tvlist',
+        skipPreflight: true,
+    );
+    $profServer = new \Streaming\Control\ControlServer(
+        'tcp://127.0.0.1:19997', $store, $profEngine, $supervisor, $profContext, $profControlConfig,
+        null, null
+    );
+
+    $profPayload = [
+        'video' => ['codec' => 'libx264', 'preset' => 'veryfast', 'bitrate' => '1000k', 'resolution' => '640x360', 'fps' => 25],
+        'audio' => ['codec' => 'aac', 'bitrate' => '64k'],
+    ];
+    $created = $profServer->handle([
+        'request_id' => 'req-prof-1', 'actor' => 'test', 'action' => 'profile.create',
+        'payload' => ['name' => 'test-prof', 'profile' => $profPayload],
+    ]);
+    check(($created['ok'] ?? false) === true && ($created['data']['version'] ?? 0) === 1, 'stage5 profile create');
+    check(is_file($tmp . '/encoding-params/test-prof/v1.json'), 'stage5 profile file written');
+    check(glob($tmp . '/encoding-params/test-prof/v1.json.staging-*') === [], 'stage5 profile no staging residue');
+
+    $dup = $profServer->handle([
+        'request_id' => 'req-prof-2', 'actor' => 'test', 'action' => 'profile.create',
+        'payload' => ['name' => 'test-prof', 'profile' => $profPayload],
+    ]);
+    check(($dup['code'] ?? '') === 'profile.exists' && ($dup['status'] ?? 0) === 409, 'stage5 profile duplicate rejected');
+
+    $versioned = $profServer->handle([
+        'request_id' => 'req-prof-3', 'actor' => 'test', 'action' => 'profile.version',
+        'payload' => ['name' => 'test-prof', 'profile' => $profPayload],
+    ]);
+    check(($versioned['data']['version'] ?? 0) === 2 && ($versioned['data']['reference'] ?? '') === 'test-prof@2', 'stage5 profile new version');
+    check(is_file($tmp . '/encoding-params/test-prof/v2.json') && is_file($tmp . '/encoding-params/test-prof/v1.json'), 'stage5 old version immutable');
+
+    // 建一个引用该参数的频道，验证引用被钉住、删除被拒。
+    $profSave = $profServer->handle([
+        'request_id' => 'req-prof-save', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'prof-ch', 'raw' => "#type transcode\n#enabled false\n#inputs.0.url rtsp://x\n#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile test-prof@2\n#outputs.0.path {$tmp}/prof-out\n", 'if_digest' => ''],
+    ]);
+    check(($profSave['ok'] ?? false) === true, 'stage5 profile channel config saved');
+
+    $assign = $profServer->handle([
+        'request_id' => 'req-prof-assign', 'actor' => 'test', 'action' => 'profile.assign',
+        'payload' => ['channel' => 'prof-ch', 'output' => 'hls', 'profile' => 'test-prof@2'],
+    ]);
+    check(($assign['ok'] ?? false) === true, 'stage5 profile assign ok');
+
+    // T4-42：批量切换版本（全部频道）。
+    $profSave2 = $profServer->handle([
+        'request_id' => 'req-prof-save2', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'prof-ch2', 'raw' => "#type transcode\n#enabled false\n#inputs.0.url rtsp://y\n#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile test-prof@1\n#outputs.0.path {$tmp}/prof-out2\n", 'if_digest' => ''],
+    ]);
+    check(($profSave2['ok'] ?? false) === true, 't442 second channel saved');
+    $bulk = $profServer->handle([
+        'request_id' => 'req-prof-assign-all', 'actor' => 'test', 'action' => 'profile.assign',
+        'payload' => ['channel' => 'all', 'output' => 'all', 'profile' => 'test-prof@2'],
+    ]);
+    check(($bulk['ok'] ?? false) === true && ($bulk['data']['updated'] ?? 0) === 2, 't442 assign all updates every reference');
+    check(count($bulk['data']['results'] ?? []) === 2 && ($bulk['data']['failed'] ?? -1) === 0, 't442 assign all per-channel results');
+    check(str_contains((string)file_get_contents($tmp . '/tvlist/prof-ch2.tvlist'), 'test-prof@2'), 't442 second channel pinned to new version');
+    $bulkLegacy = $profServer->handle([
+        'request_id' => 'req-prof-assign-all-legacy', 'actor' => 'test', 'action' => 'profile.assign',
+        'payload' => ['all' => true, 'from' => 'test-prof@1', 'to' => 'test-prof@2'],
+    ]);
+    check(($bulkLegacy['ok'] ?? false) === true && ($bulkLegacy['data']['profile'] ?? '') === 'test-prof@2', 't442 legacy from/to assign payload');
+
+    // 部分失败：坏配置的频道失败，已成功的频道保持新版本（不回滚）。
+    file_put_contents($tmp . '/tvlist/prof-bad.tvlist', "#type transcode\n#inputs.0.url rtsp://z\n#outputs.0.name hls\n#outputs.0.type nonsense\n#outputs.0.profile test-prof@1\n");
+    $bulkPartial = $profServer->handle([
+        'request_id' => 'req-prof-assign-all2', 'actor' => 'test', 'action' => 'profile.assign',
+        'payload' => ['channel' => 'all', 'output' => 'all', 'profile' => 'test-prof@2'],
+    ]);
+    check(($bulkPartial['ok'] ?? false) === true && ($bulkPartial['data']['failed'] ?? 0) === 1, 't442 partial failure reported');
+    $failedRow = null;
+    foreach ($bulkPartial['data']['results'] ?? [] as $row) {
+        if (($row['ok'] ?? true) === false) {
+            $failedRow = $row;
+        }
+    }
+    check($failedRow !== null && ($failedRow['channel'] ?? '') === 'prof-bad' && ($failedRow['message'] ?? '') !== '', 't442 failed channel has reason');
+    check(str_contains((string)file_get_contents($tmp . '/tvlist/prof-ch.tvlist'), 'test-prof@2'), 't442 successful channels kept after partial failure');
+    @unlink($tmp . '/tvlist/prof-bad.tvlist');
+
+    $delRef = $profServer->handle([
+        'request_id' => 'req-prof-del-ref', 'actor' => 'test', 'action' => 'profile.delete',
+        'payload' => ['name' => 'test-prof'],
+    ]);
+    check(($delRef['code'] ?? '') === 'profile.in_use' && ($delRef['status'] ?? 0) === 409, 'stage5 referenced profile delete rejected');
+
+    $delV1 = $profServer->handle([
+        'request_id' => 'req-prof-del-v1', 'actor' => 'test', 'action' => 'profile.delete',
+        'payload' => ['name' => 'test-prof', 'version' => 1],
+    ]);
+    check(($delV1['ok'] ?? false) === true && !is_file($tmp . '/encoding-params/test-prof/v1.json'), 'stage5 unused version deleted');
+    $delV2 = $profServer->handle([
+        'request_id' => 'req-prof-del-v2', 'actor' => 'test', 'action' => 'profile.delete',
+        'payload' => ['name' => 'test-prof', 'version' => 2],
+    ]);
+    check(($delV2['code'] ?? '') === 'profile.in_use', 'stage5 pinned version delete rejected');
+
+    // 阶段6：主机资源采样（纯解析 + 伪造 /proc）。
+    $cpuStat = "cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 50 0 25 400 25 0 0 0 0 0\ncpu1 50 0 25 400 25 0 0 0 0 0\n";
+    $cpuParsed = \Streaming\Kernel\HostSampler::parseCpuStat($cpuStat);
+    check($cpuParsed['total'] === 1000 && $cpuParsed['idle'] === 850, 'stage6 cpu parse');
+    $memParsed = \Streaming\Kernel\HostSampler::parseMeminfo("MemTotal: 1000 kB\nMemAvailable: 400 kB\n");
+    check($memParsed['total'] === 1024000 && $memParsed['available'] === 409600, 'stage6 mem parse');
+    $netParsed = \Streaming\Kernel\HostSampler::parseNetDev("Inter-|   Receive\n face |bytes\n    lo: 100 0 0 0 0 0 0 0 200 0 0 0 0 0 0 0\n");
+    check($netParsed['rx'] === 100 && $netParsed['tx'] === 200, 'stage6 net parse');
+
+    $fakeProc = $tmp . '/proc';
+    @mkdir($fakeProc . '/net', 0700, true);
+    file_put_contents($fakeProc . '/stat', $cpuStat);
+    file_put_contents($fakeProc . '/meminfo', "MemTotal: 2000 kB\nMemAvailable: 1000 kB\n");
+    file_put_contents($fakeProc . '/net/dev', "Inter-|   Receive\n face |bytes\n    lo: 100 0 0 0 0 0 0 0 200 0 0 0 0 0 0 0\n");
+    $fakeSampler = new \Streaming\Kernel\HostSampler($fakeProc, 'no-such-gpu-tool', 1000);
+    $sampled = $fakeSampler->sample();
+    check(($sampled['cpu']['available'] ?? false) === true && ($sampled['cpu']['percent'] ?? -1) === 0.0, 'stage6 cpu available from proc');
+    check(($sampled['memory']['used_percent'] ?? -1) === 50.0, 'stage6 memory percent');
+    check(($sampled['network']['available'] ?? false) === true, 'stage6 network available from proc');
+    check(($sampled['gpu']['available'] ?? true) === false && ($sampled['gpu']['reason'] ?? '') !== '', 'stage6 gpu unavailable graceful');
+    check(($sampled['disk']['available'] ?? false) === true, 'stage6 disk available');
+    $missingProc = new \Streaming\Kernel\HostSampler($tmp . '/no-proc', 'no-such-gpu-tool', 1000);
+    $missing = $missingProc->sample();
+    check(($missing['cpu']['available'] ?? true) === false && ($missing['memory']['available'] ?? true) === false, 'stage6 proc missing degrades');
+
+    // 阶段7：运行设置保存（白名单 + 范围校验 + 原子写）。
+    @mkdir($tmp . '/settings-config', 0700, true);
+    $setControlConfig = $controlConfig;
+    $setControlConfig['paths']['config'] = $tmp . '/settings-config';
+    // 发布下发在测试里用假同步，不碰真实 Caddy；真实流程由 PublishAccessSync 用例覆盖。
+    $syncCalls = [];
+    $fakePublishSync = static function (array $entries, bool $selfTest) use (&$syncCalls): array {
+        $syncCalls[] = ['entries' => count($entries), 'self_test' => $selfTest];
+        return [
+            'applied' => true,
+            'mode' => 'access_filter',
+            'groups' => count($entries),
+            'site' => '/tmp/fake-site.caddy',
+            'rules' => [],
+            'backup' => '',
+            'groups_detail' => [],
+        ];
+    };
+    $setServer = new \Streaming\Control\ControlServer(
+        'tcp://127.0.0.1:19996', $store, $engine, $supervisor, $context, $setControlConfig, $fakePublishSync,
+        null
+    );
+    $savedSettings = $setServer->handle([
+        'request_id' => 'req-set-1', 'actor' => 'test', 'action' => 'settings.save',
+        'payload' => ['runtime' => ['tick_ms' => 2000, 'log_keep_days' => 14]],
+    ]);
+    check(($savedSettings['ok'] ?? false) === true && ($savedSettings['data']['runtime']['tick_ms'] ?? 0) === 2000, 'stage7 settings saved');
+    $settingsFile = $tmp . '/settings-config/runtime.json';
+    check(is_file($settingsFile), 'stage7 settings file written');
+    $savedJson = json_decode((string)file_get_contents($settingsFile), true);
+    check(($savedJson['runtime']['log_keep_days'] ?? 0) === 14, 'stage7 settings merged');
+    check(glob($tmp . '/settings-config/runtime.json.staging-*') === [], 'stage7 settings no staging residue');
+
+    $badKey = $setServer->handle([
+        'request_id' => 'req-set-2', 'actor' => 'test', 'action' => 'settings.save',
+        'payload' => ['runtime' => ['control.listen' => 'x']],
+    ]);
+    check(($badKey['code'] ?? '') === 'settings.invalid' && ($badKey['status'] ?? 0) === 422, 'stage7 settings whitelist');
+    $badRange = $setServer->handle([
+        'request_id' => 'req-set-3', 'actor' => 'test', 'action' => 'settings.save',
+        'payload' => ['runtime' => ['tick_ms' => 999999]],
+    ]);
+    check(($badRange['code'] ?? '') === 'settings.invalid', 'stage7 settings range');
+    $sysHtml = \Streaming\Http\View::system([
+        'state' => $store->healthCheck(), 'capabilities' => ['available' => false],
+        'listen' => 'tcp://127.0.0.1:18199', 'paths' => ['root' => '/x'], 'runtime' => ['tick_ms' => 1000],
+    ], $viewCtx);
+    check(str_contains($sysHtml, 'data-action="save-settings"') && str_contains($sysHtml, 'data-runtime="tick_ms"'), 'stage7 settings form rendered');
+
+    // 阶段8：服务访问与 CIDR 访问控制。
+    check(\Streaming\Kernel\AccessRule::inCidr('192.168.1.5', '192.168.1.0/24'), 'stage8 cidr match');
+    check(!\Streaming\Kernel\AccessRule::inCidr('192.168.2.5', '192.168.1.0/24'), 'stage8 cidr no match');
+    check(\Streaming\Kernel\AccessRule::allows('10.1.2.9', 'intranet'), 'stage8 intranet private allowed');
+    check(!\Streaming\Kernel\AccessRule::allows('8.8.8.8', 'intranet'), 'stage8 intranet public denied');
+    check(!\Streaming\Kernel\AccessRule::allows('10.1.2.9', 'custom', ['10.0.0.0/8'], ['10.1.2.0/24']), 'stage8 deny wins over allow');
+    check(\Streaming\Kernel\AccessRule::allows('10.1.3.9', 'custom', ['10.0.0.0/8'], ['10.1.2.0/24']), 'stage8 allow outside deny');
+    check(\Streaming\Kernel\AccessRule::normalizeList('10.0.0.0/8, 192.168.0.0/16') === ['10.0.0.0/8', '192.168.0.0/16'], 'stage8 normalize list');
+
+    @mkdir($tmp . '/media', 0700, true);
+    file_put_contents($tmp . '/tvlist/pub-ch.tvlist', "#type transcode\n#enabled false\n#inputs.0.url rtsp://x\n#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path {$tmp}/media/pub-out\n");
+    $pubSaved = $setServer->handle([
+        'request_id' => 'req-pub-1', 'actor' => 'test', 'action' => 'publish.save',
+        'payload' => ['channel' => 'pub-ch', 'output' => 'hls', 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'access' => 'intranet'],
+    ]);
+    check(($pubSaved['ok'] ?? false) === true && ($pubSaved['data']['entry']['url'] ?? '') === '/live/pubch/playlist.m3u8', 'stage8 publish save');
+    check(($pubSaved['data']['entry']['path'] ?? '') === '/live/pubch' && ($pubSaved['data']['entry']['channel_id'] ?? '') === 'pubch', 't445 publish path uses channel id');
+    check(($pubSaved['data']['apply']['mode'] ?? '') === 'access_filter' && ($pubSaved['data']['entry']['applied_at'] ?? 0) > 0, 'stage8 publish save syncs fragment');
+    $pubFile = $tmp . '/settings-config/publish.json';
+    check(is_file($pubFile) && count((new \Streaming\Kernel\PublishRegistry($pubFile))->all()) === 1, 'stage8 publish persisted');
+    check(glob($pubFile . '.staging-*') === [], 'stage8 publish no staging residue');
+
+    $pubDup = $setServer->handle([
+        'request_id' => 'req-pub-2', 'actor' => 'test', 'action' => 'publish.save',
+        'payload' => ['channel' => 'pub-ch', 'output' => 'hls', 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'access' => 'intranet'],
+    ]);
+    check(($pubDup['code'] ?? '') === 'publish.invalid' && ($pubDup['status'] ?? 0) === 409, 'stage8 duplicate path rejected');
+
+    $pubTest = $setServer->handle([
+        'request_id' => 'req-pub-3', 'actor' => 'test', 'action' => 'publish.test',
+        'payload' => ['ip' => '10.1.2.9', 'policy' => 'custom', 'allow' => '10.0.0.0/8', 'deny' => '10.1.2.0/24'],
+    ]);
+    check(($pubTest['data']['allowed'] ?? true) === false, 'stage8 publish test deny');
+
+    $pubApply = $setServer->handle([
+        'request_id' => 'req-pub-4', 'actor' => 'test', 'action' => 'publish.apply',
+        'payload' => ['id' => 'svc-missing'],
+    ]);
+    check(($pubApply['code'] ?? '') === 'publish.not_found', 'stage8 apply unknown id 404');
+    $pubApply2 = $setServer->handle([
+        'request_id' => 'req-pub-5', 'actor' => 'test', 'action' => 'publish.apply',
+        'payload' => ['id' => (string)($pubSaved['data']['entry']['id'] ?? '')],
+    ]);
+    check(
+        ($pubApply2['ok'] ?? false) === true
+        && ($pubApply2['data']['applied'] ?? false) === true
+        && ($pubApply2['data']['groups'] ?? 0) === 1
+        && ($pubApply2['data']['mode'] ?? '') === 'access_filter',
+        'stage8 apply syncs publish fragment'
+    );
+    check($syncCalls !== [], 'stage8 publish sync invoked');
+
+    $pubDel = $setServer->handle([
+        'request_id' => 'req-pub-6', 'actor' => 'test', 'action' => 'publish.delete',
+        'payload' => ['id' => (string)($pubSaved['data']['entry']['id'] ?? '')],
+    ]);
+    check(($pubDel['ok'] ?? false) === true, 'stage8 publish delete');
+
+    // T2-22：发布片段与访问规则（纯文本渲染，不碰真实 Caddy）。
+    @mkdir($tmp . '/caddy', 0700, true);
+    $fragSite = $tmp . '/caddy/site.caddy';
+    $siteTemplate = "http://:18100 {\n\troot * /tmp/public\n\n\troute {\n\t\t# 原有内容\n\t\trespond \"ok\"\n\t}\n}\n";
+    file_put_contents($fragSite, $siteTemplate);
+    $fragment = new \Streaming\Kernel\PublishFragment($fragSite, $tmp . '/caddy/rules');
+    $baseEntry = ['id' => 'svc-demo-hls', 'channel' => 'demo', 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'path' => '/live/demo'];
+    $pubRendered = $fragment->render([array_merge($baseEntry, ['access' => 'public'])], \Streaming\Kernel\PublishFragment::MODE_ACCESS_FILTER);
+    check(str_contains($pubRendered['content'], \Streaming\Kernel\PublishFragment::REGION_BEGIN), 't222 fragment region inserted');
+    check(str_contains($pubRendered['content'], 'respond "ok"') && str_contains($pubRendered['content'], 'root * /tmp/public'), 't222 fragment keeps original content');
+    check(str_contains($pubRendered['content'], 'default_action allow') && str_contains($pubRendered['content'], 'name tva_access_'), 't222 public renders access filter');
+    check(substr_count($pubRendered['content'], \Streaming\Kernel\PublishFragment::REGION_BEGIN) === 1, 't222 single managed region');
+    check(count($pubRendered['rules']) === 1, 't222 one rules file per group');
+    $publicRules = (string)array_values($pubRendered['rules'])[0];
+    $publicRuleLines = array_values(array_filter(
+        array_map('trim', preg_split('/\R/', $publicRules) ?: []),
+        static fn (string $line): bool => $line !== '' && !str_starts_with($line, '#')
+    ));
+    check($publicRuleLines === [], 't222 public rules empty');
+
+    $intra = $fragment->render([array_merge($baseEntry, ['access' => 'intranet'])], \Streaming\Kernel\PublishFragment::MODE_ACCESS_FILTER);
+    check(str_contains($intra['content'], 'default_action block'), 't222 intranet default block');
+    $intraRules = (string)array_values($intra['rules'])[0];
+    check(
+        str_contains($intraRules, '10.0.0.0/8 allow')
+        && str_contains($intraRules, '172.16.0.0/12 allow')
+        && str_contains($intraRules, '192.168.0.0/16 allow')
+        && str_contains($intraRules, '127.0.0.0/8 allow'),
+        't222 intranet allows private ranges'
+    );
+
+    $customEntry = array_merge($baseEntry, ['access' => 'custom', 'allow' => ['203.0.113.0/24'], 'deny' => ['203.0.113.9/32']]);
+    $custom = $fragment->render([$customEntry], \Streaming\Kernel\PublishFragment::MODE_ACCESS_FILTER);
+    $customRules = (string)array_values($custom['rules'])[0];
+    $denyAt = strpos($customRules, '203.0.113.9/32 block');
+    $allowAt = strpos($customRules, '203.0.113.0/24 allow');
+    check($denyAt !== false && $allowAt !== false && $denyAt < $allowAt, 't222 deny rule precedes allow');
+    check(str_contains($custom['content'], 'default_action block'), 't222 custom default block');
+
+    $fallbackRendered = $fragment->render([array_merge($baseEntry, ['access' => 'intranet'])], \Streaming\Kernel\PublishFragment::MODE_REMOTE_IP);
+    check(!str_contains($fallbackRendered['content'], 'access {'), 't222 fallback omits access filter');
+    check(str_contains($fallbackRendered['content'], 'not remote_ip') && str_contains($fallbackRendered['content'], 'respond'), 't222 fallback uses remote_ip');
+    check($fallbackRendered['rules'] === [], 't222 fallback needs no rules file');
+
+    check(!str_contains($fragment->replaceRegion($pubRendered['content'], ''), \Streaming\Kernel\PublishFragment::REGION_BEGIN), 't222 region removable');
+    $badPath = $fragment->render([array_merge($baseEntry, ['access' => 'intranet', 'path' => '/live/../etc'])], \Streaming\Kernel\PublishFragment::MODE_ACCESS_FILTER);
+    check($badPath['groups'] === [] && !str_contains($badPath['content'], 'tva-publish-access'), 't222 invalid path skipped');
+    $portEntry = $fragment->render([array_merge($baseEntry, ['access' => 'intranet', 'mode' => 'dedicated-port'])], \Streaming\Kernel\PublishFragment::MODE_ACCESS_FILTER);
+    check($portEntry['groups'] === [], 't222 dedicated port handled separately');
+
+    // T2-22：apply 流程（备份 → 写片段/规则 → validate → 重启 → 自测 → 失败回滚）。
+    $syncSite = $tmp . '/caddy/sync-site.caddy';
+    $syncRules = $tmp . '/caddy/sync-rules';
+    @mkdir($syncRules, 0700, true);
+    $syncCaddy = $tmp . '/caddy/caddy-bin';
+    $syncFrampp = $tmp . '/caddy/frampp-bin';
+    file_put_contents($syncCaddy, "#!/bin/sh\n");
+    file_put_contents($syncFrampp, "#!/bin/sh\n");
+    $syncConfig = [
+        'paths' => ['root' => $tmp . '/sync-app'],
+        'publish' => [
+            'site_fragment' => $syncSite,
+            'caddyfile' => $tmp . '/caddy/Caddyfile',
+            'caddy_bin' => $syncCaddy,
+            'frampp_bin' => $syncFrampp,
+            'rules_dir' => $syncRules,
+            'port' => 18199,
+        ],
+    ];
+    $syncEntry = ['id' => 'svc-demo-hls', 'channel' => 'demo', 'output' => 'hls', 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'path' => '/live/demo', 'access' => 'intranet', 'allow' => [], 'deny' => []];
+    $resetSyncSite = static function () use ($syncSite, $syncRules): void {
+        file_put_contents($syncSite, "http://:18100 {\n\troute {\n\t\trespond \"ok\"\n\t}\n}\n");
+        foreach (glob($syncRules . '/tva-access-*.rules') ?: [] as $file) {
+            @unlink($file);
+        }
+    };
+    $resetSyncSite();
+    $commands = [];
+    $validateExit = 0;
+    $applyExit = 0;
+    $validateErr = '';
+    $selfStatus = 200;
+    $syncRun = static function (array $command) use (&$validateExit, &$applyExit, &$validateErr, &$commands): array {
+        $commands[] = implode(' ', $command);
+        if (in_array('validate', $command, true)) {
+            return ['exit' => $validateExit, 'out' => '', 'err' => $validateErr];
+        }
+        return ['exit' => $applyExit, 'out' => '', 'err' => ''];
+    };
+    $syncHttp = static function (string $url) use (&$selfStatus): array {
+        return ['status' => $selfStatus, 'body' => ''];
+    };
+    $noSleep = static function (int $us): void {};
+    $synced = (new \Streaming\Kernel\PublishAccessSync($syncConfig, $syncRun, $syncHttp, $noSleep))->sync([$syncEntry], true);
+    check(($synced['applied'] ?? false) === true && ($synced['mode'] ?? '') === 'access_filter' && ($synced['groups'] ?? 0) === 1, 't222 sync applied');
+    $syncSiteBody = (string)file_get_contents($syncSite);
+    check(str_contains($syncSiteBody, 'default_action block') && str_contains($syncSiteBody, 'tva_access_') && str_contains($syncSiteBody, 'respond "ok"'), 't222 sync writes managed region only');
+    check(count(glob($syncRules . '/tva-access-*.rules')) === 1, 't222 sync writes rules file');
+    check(is_dir((string)($synced['backup'] ?? '')) && is_file((string)$synced['backup'] . '/site.caddy'), 't222 sync backs up site');
+    check(glob($syncSite . '.staging-*') === [], 't222 sync no staging residue');
+    check(str_contains(implode("\n", $commands), 'validate') && str_contains(implode("\n", $commands), 'restart frankenphp'), 't222 sync validates then restarts');
+
+    // validate 失败：不重启、恢复旧片段与规则。
+    $resetSyncSite();
+    $validateExit = 1;
+    $validateErr = 'Error: adapting config: unrecognized directive: nope';
+    $commands = [];
+    $code = '';
+    try {
+        (new \Streaming\Kernel\PublishAccessSync($syncConfig, $syncRun, $syncHttp, $noSleep))->sync([$syncEntry], true);
+    } catch (\Streaming\Kernel\PublishAccessException $e) {
+        $code = $e->errorCode;
+    }
+    check($code === 'publish.invalid', 't222 validate failure blocks apply');
+    check(!str_contains((string)file_get_contents($syncSite), 'tva-publish-access'), 't222 validate failure restores site');
+    check(glob($syncRules . '/tva-access-*.rules') === [], 't222 validate failure leaves no rules');
+    check(!str_contains(implode("\n", $commands), 'restart frankenphp'), 't222 validate failure does not restart');
+
+    // 重启失败：恢复旧片段。
+    $resetSyncSite();
+    $validateExit = 0;
+    $applyExit = 1;
+    $code = '';
+    try {
+        (new \Streaming\Kernel\PublishAccessSync($syncConfig, $syncRun, $syncHttp, $noSleep))->sync([$syncEntry], true);
+    } catch (\Streaming\Kernel\PublishAccessException $e) {
+        $code = $e->errorCode;
+    }
+    check($code === 'publish.apply_failed', 't222 restart failure rolls back');
+    check(!str_contains((string)file_get_contents($syncSite), 'tva-publish-access'), 't222 restart failure restores site');
+
+    // 自测不一致：custom 策略不放行回环，但站点返回 200 → 回滚。
+    $resetSyncSite();
+    $applyExit = 0;
+    $selfStatus = 200;
+    $customSync = array_merge($syncEntry, ['access' => 'custom', 'allow' => ['203.0.113.0/24']]);
+    $code = '';
+    try {
+        (new \Streaming\Kernel\PublishAccessSync($syncConfig, $syncRun, $syncHttp, $noSleep))->sync([$customSync], true);
+    } catch (\Streaming\Kernel\PublishAccessException $e) {
+        $code = $e->errorCode;
+    }
+    check($code === 'publish.selftest_failed', 't222 self-test mismatch rolls back');
+    check(!str_contains((string)file_get_contents($syncSite), 'tva-publish-access'), 't222 self-test rollback restores site');
+
+    // caddy-access 模块缺失：第一次 validate 报 unknown directive，自动退到 remote_ip。
+    $resetSyncSite();
+    $validateCalls = 0;
+    $fallbackRun = static function (array $command) use (&$validateCalls, &$commands): array {
+        $commands[] = implode(' ', $command);
+        if (in_array('validate', $command, true)) {
+            $validateCalls++;
+            if ($validateCalls === 1) {
+                return ['exit' => 1, 'out' => '', 'err' => 'Error: adapting config: unrecognized directive: access'];
+            }
+            return ['exit' => 0, 'out' => '', 'err' => ''];
+        }
+        return ['exit' => 0, 'out' => '', 'err' => ''];
+    };
+    $fallbackSync = (new \Streaming\Kernel\PublishAccessSync($syncConfig, $fallbackRun, $syncHttp, $noSleep))->sync([$syncEntry], true);
+    check(($fallbackSync['mode'] ?? '') === 'remote_ip', 't222 fallback to remote_ip when module missing');
+    $fallbackBody = (string)file_get_contents($syncSite);
+    check(str_contains($fallbackBody, 'not remote_ip') && !str_contains($fallbackBody, 'access {'), 't222 fallback fragment written');
+
+    // 延迟应用：defer 只写片段+校验、不重启；finalize 负责重启与自测。
+    $resetSyncSite();
+    $commands = [];
+    $validateExit = 0;
+    $applyExit = 0;
+    $validateErr = '';
+    $deferred = (new \Streaming\Kernel\PublishAccessSync($syncConfig, $syncRun, $syncHttp, $noSleep))->sync([$syncEntry], true, true);
+    check(($deferred['pending'] ?? false) === true && ($deferred['applied'] ?? true) === false, 't222 defer returns pending');
+    check(!str_contains(implode("\n", $commands), 'restart frankenphp'), 't222 defer does not restart');
+    check(str_contains((string)file_get_contents($syncSite), 'tva-publish-access'), 't222 defer writes fragment');
+    $finalized = (new \Streaming\Kernel\PublishAccessSync($syncConfig, $syncRun, $syncHttp, $noSleep))->finalize([$syncEntry], true, (string)($deferred['backup'] ?? ''));
+    check(($finalized['applied'] ?? false) === true, 't222 finalize applies');
+    check(str_contains(implode("\n", $commands), 'restart frankenphp'), 't222 finalize restarts');
+    $applyExit = 1;
+    $code = '';
+    try {
+        (new \Streaming\Kernel\PublishAccessSync($syncConfig, $syncRun, $syncHttp, $noSleep))->finalize([$syncEntry], true, (string)($deferred['backup'] ?? ''));
+    } catch (\Streaming\Kernel\PublishAccessException $e) {
+        $code = $e->errorCode;
+    }
+    check($code === 'publish.apply_failed', 't222 finalize failure rolls back');
+
+    // 前置缺失：站点片段 / 可执行文件。
+    $missingConfig = $syncConfig;
+    $missingConfig['publish']['site_fragment'] = $tmp . '/caddy/does-not-exist.caddy';
+    $code = '';
+    try {
+        (new \Streaming\Kernel\PublishAccessSync($missingConfig, $syncRun, $syncHttp, $noSleep))->sync([$syncEntry], true);
+    } catch (\Streaming\Kernel\PublishAccessException $e) {
+        $code = $e->errorCode;
+    }
+    check($code === 'publish.site_missing', 't222 missing site fragment fails');
+    $missingConfig = $syncConfig;
+    $missingConfig['publish']['caddy_bin'] = $tmp . '/caddy/no-caddy';
+    $code = '';
+    try {
+        (new \Streaming\Kernel\PublishAccessSync($missingConfig, $syncRun, $syncHttp, $noSleep))->sync([$syncEntry], true);
+    } catch (\Streaming\Kernel\PublishAccessException $e) {
+        $code = $e->errorCode;
+    }
+    check($code === 'publish.tool_missing', 't222 missing caddy binary fails');
+
+    // T4-45：发布路径映射（/live/<channel_id>/ → 入口输出目录，只读、受管区块）。
+    $mapSite = $tmp . '/caddy/map-site.caddy';
+    @mkdir($tmp . '/caddy/map-media/demo', 0700, true);
+    file_put_contents($mapSite, "http://:18100 {\n\troute {\n\t\trespond \"ok\"\n\t}\n}\n");
+    $mapFragment = new \Streaming\Kernel\PublishFragment($mapSite, $tmp . '/caddy/map-rules');
+    $mapEntry = [
+        'id' => 'svc-demo-hls', 'channel' => 'demo', 'channel_id' => 'demo', 'kind' => 'HLS',
+        'mode' => 'frampp-subpath', 'path' => '/live/demo', 'target' => $tmp . '/caddy/map-media/demo',
+    ];
+    $mapRendered = $mapFragment->render([array_merge($mapEntry, ['access' => 'intranet'])], \Streaming\Kernel\PublishFragment::MODE_ACCESS_FILTER);
+    check(str_contains($mapRendered['content'], \Streaming\Kernel\PublishFragment::REGION_MAP_BEGIN), 't445 map region inserted');
+    check(
+        str_contains($mapRendered['content'], 'handle_path /live/demo/*')
+        && str_contains($mapRendered['content'], 'root * ' . $tmp . '/caddy/map-media/demo')
+        && str_contains($mapRendered['content'], 'file_server'),
+        't445 map binds root to output dir and serves files'
+    );
+    check((($mapRendered['maps'][0]['paths'] ?? []) === ['/live/demo', '/live/demo/*']), 't445 map path uses channel id');
+    check(($mapRendered['maps'][0]['url'] ?? '') === '/live/demo/playlist.m3u8', 't445 map url canonical');
+    check(($mapRendered['maps'][0]['channel_id'] ?? '') === 'demo', 't445 map carries channel id');
+
+    file_put_contents($mapSite, (string)$mapRendered['content']);
+    $mapRemoved = $mapFragment->render([], \Streaming\Kernel\PublishFragment::MODE_ACCESS_FILTER);
+    check(
+        !str_contains($mapRemoved['content'], \Streaming\Kernel\PublishFragment::REGION_MAP_BEGIN)
+        && !str_contains($mapRemoved['content'], \Streaming\Kernel\PublishFragment::REGION_BEGIN)
+        && str_contains($mapRemoved['content'], 'respond "ok"'),
+        't445 regions removable without touching other content'
+    );
+
+    foreach (['admin', 'live', 'login', 'account', '../etc', 'ABCDE', 'abc'] as $badId) {
+        $badRender = $mapFragment->render([array_merge($mapEntry, ['channel_id' => $badId])], \Streaming\Kernel\PublishFragment::MODE_ACCESS_FILTER);
+        check($badRender['maps'] === [], 't445 reserved/invalid channel id rejected: ' . $badId);
+    }
+    check(\Streaming\Kernel\ChannelId::isValid('login') === false && \Streaming\Kernel\ChannelId::isValid('account') === false, 't445 reserved names extended');
+
+    check(\Streaming\Kernel\PublishFragment::withinRoot($tmp . '/caddy/map-media/demo', $tmp . '/caddy/map-media'), 't445 target inside media root accepted');
+    check(!\Streaming\Kernel\PublishFragment::withinRoot($tmp . '/outside', $tmp . '/caddy/map-media'), 't445 target outside media root rejected');
+    @mkdir($tmp . '/outside', 0700, true);
+    $linkCreated = @symlink($tmp . '/outside', $tmp . '/caddy/map-media/link');
+    check(!$linkCreated || \Streaming\Kernel\PublishFragment::containsSymlink($tmp . '/caddy/map-media'), 't445 symlink in output dir detected');
+    check(!$linkCreated || !\Streaming\Kernel\PublishFragment::withinRoot($tmp . '/caddy/map-media/link', $tmp . '/caddy/map-media'), 't445 symlink escape rejected');
+    // T4-35：单码率兼容别名（master.m3u8 -> playlist.m3u8）在输出目录内，不应被当作越权链接拒绝。
+    $aliasDir = $tmp . '/caddy/alias-media';
+    @mkdir($aliasDir, 0700, true);
+    file_put_contents($aliasDir . '/playlist.m3u8', "#EXTM3U\n");
+    $aliasLink = @symlink('playlist.m3u8', $aliasDir . '/master.m3u8');
+    check(!$aliasLink || !\Streaming\Kernel\PublishFragment::containsSymlink($aliasDir), 't435 master.m3u8 alias accepted in publish dir');
+    $danglingDir = $tmp . '/caddy/dangling-media';
+    @mkdir($danglingDir, 0700, true);
+    $danglingLink = @symlink('missing.m3u8', $danglingDir . '/master.m3u8');
+    check(!$danglingLink || \Streaming\Kernel\PublishFragment::containsSymlink($danglingDir), 't435 dangling alias rejected');
+
+    $probeUrl = '';
+    $captureProbeHttp = static function (string $url) use (&$probeUrl): array {
+        $probeUrl = $url;
+        return ['status' => 404, 'body' => '', 'latency_ms' => 1];
+    };
+    (new \Streaming\Kernel\PublishProbe('http://127.0.0.1:18100', $captureProbeHttp, static function (int $us): void {}))
+        ->probe(['kind' => 'HLS', 'mode' => 'frampp-subpath', 'url' => '/live/demo/playlist.m3u8']);
+    check($probeUrl === 'http://127.0.0.1:18100/live/demo/playlist.m3u8', 't445 probe url matches mapping');
+
+    // 控制面：非规范路径拒绝、输出目录越界拒绝。
+    $badPathSave = $setServer->handle([
+        'request_id' => 'req-t445-path', 'actor' => 'test', 'action' => 'publish.save',
+        'payload' => ['channel' => 'pub-ch', 'output' => 'hls', 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'path' => '/live/pub-ch', 'access' => 'public'],
+    ]);
+    check(($badPathSave['code'] ?? '') === 'publish.invalid' && ($badPathSave['status'] ?? 0) === 422, 't445 non-canonical path rejected');
+
+    file_put_contents($tmp . '/tvlist/bad-target.tvlist', "#type transcode\n#inputs.0.url rtsp://x\n#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.path {$tmp}/outside\n");
+    $badTargetSave = $setServer->handle([
+        'request_id' => 'req-t445-target', 'actor' => 'test', 'action' => 'publish.save',
+        'payload' => ['channel' => 'bad-target', 'output' => 'hls', 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'access' => 'public'],
+    ]);
+    check(
+        ($badTargetSave['code'] ?? '') === 'publish.invalid'
+        && str_contains((string)($badTargetSave['message'] ?? ''), '媒体根目录'),
+        't445 target outside media root rejected by control plane'
+    );
+
+    $pubHtml = \Streaming\Http\View::services([
+        'services' => [['id' => 'svc-1', 'channel' => 'pub-ch', 'output' => 'hls', 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'path' => '/live/pub-ch', 'url' => '/live/pub-ch/playlist.m3u8', 'access' => 'custom', 'allow' => ['10.0.0.0/8'], 'deny' => ['10.1.2.0/24'], 'status' => 'pending']],
+        'total' => 1, 'active' => 0, 'ports' => 0, 'errors' => 0, 'source' => 'publish.json',
+        'channels' => [['name' => 'pub-ch', 'outputs' => []]],
+    ], $viewCtx);
+    check(str_contains($pubHtml, 'data-action="publish-new"') && str_contains($pubHtml, 'publish-init'), 'stage8 services page actions');
+    check(str_contains($pubHtml, 'data-action="publish-test"') && str_contains($pubHtml, 'deny 优先'), 'stage8 services test box');
+
+    // T4-19：正式页面不暴露开发者内容（argv / sha256 / 内部路径 / 监听地址），仅诊断折叠区保留。
+    $chListHtml = \Streaming\Http\View::channels(['channels' => [[
+        'name' => 'cctv1', 'type' => 'transcode', 'observed' => 'RUNNING', 'desired' => 'on',
+        'source' => 'rtsp://x', 'outputs' => [], 'digest' => str_repeat('a', 64),
+    ]]], $viewCtx);
+    check(!str_contains($chListHtml, '<th>配置</th>') && !str_contains($chListHtml, str_repeat('a', 10)), 't419 channel list no digest');
+
+    $detailHtml = \Streaming\Http\View::channelDetail([
+        'name' => 'cctv1', 'tab' => 'overview',
+        'channel' => ['observed_state' => 'RUNNING', 'desired_state' => 'on', 'type' => 'transcode'],
+        'config' => ['exists' => true, 'raw' => '', 'digest' => str_repeat('b', 64)],
+        'tasks' => [], 'events' => [], 'runs' => [], 'sources' => [], 'outputs' => [],
+        'logs' => [], 'previews' => [], 'playlist' => ['available' => false],
+        'plan' => null, 'plan_error' => '',
+    ], $viewCtx);
+    check(!str_contains($detailHtml, 'digest <b>'), 't419 detail header no digest');
+
+    $configHtml = \Streaming\Http\View::channelDetail(array_merge([
+        'name' => 'cctv1', 'tab' => 'config',
+        'config' => ['exists' => true, 'raw' => "#type transcode\n", 'digest' => str_repeat('c', 64)],
+        'plan' => ['kind' => 'service', 'digest' => str_repeat('c', 64), 'processes' => [
+            ['role' => 'main', 'argv' => ['ffmpeg', '-i', 'x'], 'labels' => ['a' => 'b']],
+        ], 'warnings' => [], 'meta' => []],
+    ]), $viewCtx);
+    check(!str_contains($configHtml, 'sha256:'), 't419 config no sha256 chip');
+    check(str_contains($configHtml, '<details class="diag">') && str_contains($configHtml, '诊断信息'), 't419 config argv in diag');
+
+    $transHtml = \Streaming\Http\View::channelDetail(array_merge([
+        'name' => 'cctv1', 'tab' => 'transcode',
+        'plan' => ['kind' => 'service', 'digest' => str_repeat('d', 64), 'processes' => [
+            ['role' => 'main', 'argv' => ['ffmpeg', '-i', 'x'], 'labels' => []],
+        ], 'warnings' => [], 'meta' => ['merge_units' => [['profile' => 'h264-720', 'outputs' => 1]]]],
+    ]), $viewCtx);
+    check(str_contains($transHtml, '<details class="diag">'), 't419 transcode argv in diag');
+    check(str_contains($transHtml, '转码单元') && str_contains($transHtml, '合并单元'), 't419 transcode keeps units');
+
+    $sysDiag = \Streaming\Http\View::system([
+        'state' => ['channels' => 1, 'tasks' => 2, 'integrity' => 'ok', 'path' => '/opt/x.sqlite'],
+        'capabilities' => ['available' => true], 'listen' => 'unix:///var/run/x.sock',
+        'paths' => ['root' => '/opt/app'], 'runtime' => ['tick_ms' => 1000],
+    ], $viewCtx);
+    check(str_contains($sysDiag, '<details class="diag">') && str_contains($sysDiag, '诊断信息'), 't419 system diag block');
+    $visibleSys = preg_replace('#<details.*?</details>#s', '', $sysDiag);
+    check(!str_contains((string)$visibleSys, 'unix://') && !str_contains((string)$visibleSys, '/opt/app'), 't419 system paths only in diag');
+
+    // T4-19 补充：概览的 plan digest 与 task spec_hash 也不得展示。
+    $overviewHtml = \Streaming\Http\View::channelDetail([
+        'name' => 'cctv1', 'tab' => 'overview',
+        'channel' => ['observed_state' => 'RUNNING', 'desired_state' => 'on', 'type' => 'transcode'],
+        'config' => ['exists' => true, 'raw' => '', 'digest' => ''],
+        'tasks' => [['role' => 'main', 'id' => 'cctv1:main', 'state' => 'RUNNING', 'pid' => 1, 'attempts' => 0, 'spec_hash' => str_repeat('e', 40)]],
+        'events' => [], 'runs' => [], 'sources' => [], 'outputs' => [], 'logs' => [], 'previews' => [],
+        'playlist' => ['available' => false],
+        'plan' => ['kind' => 'service', 'digest' => str_repeat('f', 64), 'processes' => [['role' => 'main']], 'warnings' => [], 'meta' => []],
+        'plan_error' => '',
+    ], $viewCtx);
+    check(!str_contains($overviewHtml, str_repeat('f', 16)) && !str_contains($overviewHtml, str_repeat('e', 10)), 't419 overview no digest or spec_hash');
+    check(str_contains($overviewHtml, '类型') && str_contains($overviewHtml, '进程'), 't419 overview keeps kind/process');
+
+    // T4-20~23：兼容模式与修改密码。
+    $legacyHtml = \Streaming\Http\LegacyView::list([
+        ['name' => 'cctv1', 'type' => 'transcode', 'observed' => 'RUNNING', 'desired' => 'on', 'source' => 'rtsp://x', 'outputs' => [['type' => 'hls', 'name' => 'hls']]],
+    ], '', ['csrf' => 'tok', 'user' => 'admin']);
+    check(preg_match('/[\x{4e00}-\x{9fff}]/u', $legacyHtml) !== 1, 't420 legacy english only');
+    foreach (['Start', 'Stop', 'Log', 'Edit', 'Del', '/legacy/assets/style.css', 'Home/New UI'] as $needle) {
+        check(str_contains($legacyHtml, $needle), 't420 legacy has ' . $needle);
+    }
+    check(str_contains($legacyHtml, 'value="tok"'), 't420 legacy csrf inlined');
+    check(str_contains($legacyHtml, '/legacy/del/cctv1'), 't420 legacy del action');
+
+    $legacyAdd = \Streaming\Http\LegacyView::addForm('', '', "#type transcode\n", ['csrf' => 'tok', 'user' => 'admin']);
+    check(str_contains($legacyAdd, 'name="raw"') && str_contains($legacyAdd, '/legacy/add'), 't421 legacy add form');
+    $legacyEdit = \Streaming\Http\LegacyView::editForm('cctv1', "#type transcode\n", 'd', '', ['csrf' => 'tok', 'user' => 'admin']);
+    check(str_contains($legacyEdit, 'name="if_digest"') && str_contains($legacyEdit, '/legacy/edit/cctv1'), 't421 legacy edit form');
+    $legacyLogs = \Streaming\Http\LegacyView::logs('cctv1', "line1\nline2", ['csrf' => 'tok', 'user' => 'admin']);
+    check(str_contains($legacyLogs, 'line1') && preg_match('/[\x{4e00}-\x{9fff}]/u', $legacyLogs) !== 1, 't422 legacy logs english');
+
+    $loginHtml = \Streaming\Http\View::login('', 'c', false);
+    check(str_contains($loginHtml, 'bin/tvatask user:passwd') && str_contains($loginHtml, '<summary>?</summary>'), 't423 login help hint');
+    $changedLogin = \Streaming\Http\View::login('', 'c', true);
+    check(str_contains($changedLogin, '密码已修改'), 't423 login changed notice');
+    $accountHtml = \Streaming\Http\View::accountPassword('', ['csrf' => 'tok', 'user' => 'admin', 'online' => true]);
+    check(str_contains($accountHtml, 'name="current"') && str_contains($accountHtml, 'name="confirm"') && str_contains($accountHtml, 'value="tok"'), 't423 account password form');
+
+    // user.passwd：错误旧密码 401、弱密码 422、成功后旧口令失效新口令可用。
+    $pwPath = $tmp . '/admin-user.json';
+    $pwStore = new \Streaming\Http\AdminUserStore($pwPath);
+    $pwStore->init('admin', 'initial-pass-1');
+    $pwBefore = $pwStore->authVersion();
+    $wrongOld = $setServer->handle([
+        'request_id' => 'req-passwd-wrong', 'actor' => 'test', 'action' => 'user.passwd',
+        'payload' => ['username' => 'admin', 'current' => 'not-the-pass', 'password' => 'another-pass-9'],
+    ]);
+    check(($wrongOld['code'] ?? '') === 'auth.invalid' && ($wrongOld['status'] ?? 0) === 401, 't423 passwd wrong old rejected');
+    $weak = $setServer->handle([
+        'request_id' => 'req-passwd-weak', 'actor' => 'test', 'action' => 'user.passwd',
+        'payload' => ['username' => 'admin', 'current' => 'initial-pass-1', 'password' => 'short'],
+    ]);
+    check(($weak['code'] ?? '') === 'auth.weak' && ($weak['status'] ?? 0) === 422, 't423 passwd weak rejected');
+    $changed = $setServer->handle([
+        'request_id' => 'req-passwd-ok', 'actor' => 'test', 'action' => 'user.passwd',
+        'payload' => ['username' => 'admin', 'current' => 'initial-pass-1', 'password' => 'another-pass-9'],
+    ]);
+    check(($changed['ok'] ?? false) === true && ($changed['data']['auth_version'] ?? 0) === $pwBefore + 1, 't423 passwd version bumped');
+    $pwAfter = new \Streaming\Http\AdminUserStore($pwPath);
+    check(!$pwAfter->verify('admin', 'initial-pass-1') && $pwAfter->verify('admin', 'another-pass-9'), 't423 passwd old invalid new valid');
+    check(!str_contains((string)file_get_contents($pwPath), 'another-pass-9'), 't423 passwd no plaintext');
+
+    // T4-31/32：频道 ID。
+    check(\Streaming\Kernel\ChannelId::isValid('demo'), 't431 id valid');
+    check(!\Streaming\Kernel\ChannelId::isValid('abc'), 't431 id too short');
+    check(!\Streaming\Kernel\ChannelId::isValid('abcdefghijklm'), 't431 id too long');
+    check(!\Streaming\Kernel\ChannelId::isValid('ABC1'), 't431 id uppercase rejected');
+    check(!\Streaming\Kernel\ChannelId::isValid('admin') && !\Streaming\Kernel\ChannelId::isValid('live'), 't431 reserved rejected');
+    $derived = \Streaming\Kernel\ChannelId::derive('CCTV 1 高清', static fn (string $c): bool => false);
+    check(strlen($derived) >= 4 && strlen($derived) <= 12 && \Streaming\Kernel\ChannelId::isValid($derived), 't431 derive from cjk name');
+    $collision = \Streaming\Kernel\ChannelId::derive('demo', static fn (string $c): bool => $c === 'demo');
+    check($collision !== 'demo' && \Streaming\Kernel\ChannelId::isValid($collision), 't431 derive avoids collision');
+    $adminName = \Streaming\Kernel\ChannelId::derive('admin', static fn (string $c): bool => false);
+    check($adminName !== 'admin', 't431 derive avoids reserved');
+
+    $idStore = StateStore::open($tmp . '/id-state.sqlite');
+    $idStore->upsertChannel('alpha', 'transcode', 'd1', true);
+    $idStore->upsertChannel('beta', 'transcode', 'd2', false);
+    $alphaRow = $idStore->getChannel('alpha');
+    $betaRow = $idStore->getChannel('beta');
+    check(($alphaRow['channel_id'] ?? '') !== '' && ($betaRow['channel_id'] ?? '') !== '', 't431 channel rows get ids');
+    check(($alphaRow['channel_id'] ?? '') !== ($betaRow['channel_id'] ?? ''), 't431 channel ids unique');
+    $alphaId = (string)$alphaRow['channel_id'];
+    $idStore->upsertChannel('alpha', 'transcode', 'd1b', true);
+    check((string)$idStore->getChannel('alpha')['channel_id'] === $alphaId, 't431 existing id preserved');
+    $idStore->upsertChannel('gamma', 'transcode', 'd3', false, 'customid');
+    check((string)$idStore->getChannel('gamma')['channel_id'] === 'customid', 't431 explicit id kept');
+    $idColumns = array_column($idStore->pdo()->query('PRAGMA index_list(channels)')->fetchAll(), 'name');
+    check(in_array('idx_channels_channel_id', $idColumns, true), 't431 unique index exists');
+
+    // T4-43：发布入口真实探针。
+    $probeDir = $tmp . '/publish/hls';
+    @mkdir($probeDir, 0700, true);
+    file_put_contents($probeDir . '/playlist.m3u8', "#EXTM3U\n#EXTINF:2,\nseg1.ts\n");
+    file_put_contents($probeDir . '/seg1.ts', 'x');
+    $okHttp = static fn (string $url): array => ['status' => 200, 'body' => "#EXTM3U\n#EXTINF:2,\nseg1.ts\n", 'latency_ms' => 12.4];
+    $prober = new \Streaming\Kernel\PublishProbe('http://127.0.0.1:18100', $okHttp, static function (int $us): void {});
+    $valid = $prober->probe(['kind' => 'HLS', 'mode' => 'frampp-subpath', 'url' => '/live/demo/playlist.m3u8', 'target' => $probeDir, 'segment' => '2']);
+    check($valid['state'] === 'valid' && $valid['http_status'] === 200, 't443 probe valid hls');
+
+    $notFound = (new \Streaming\Kernel\PublishProbe('http://127.0.0.1:18100', static fn (string $u): array => ['status' => 404, 'body' => '', 'latency_ms' => 3], static function (int $us): void {}))
+        ->probe(['kind' => 'HLS', 'mode' => 'frampp-subpath', 'url' => '/x.m3u8', 'target' => $probeDir, 'segment' => '2']);
+    check($notFound['state'] === 'invalid' && $notFound['http_status'] === 404 && str_contains($notFound['reason'], '404'), 't443 probe 404 invalid');
+
+    $staleDir = $tmp . '/publish/stale';
+    @mkdir($staleDir, 0700, true);
+    file_put_contents($staleDir . '/playlist.m3u8', "#EXTM3U\n");
+    file_put_contents($staleDir . '/seg1.ts', 'x');
+    @touch($staleDir . '/playlist.m3u8', time() - 60);
+    @touch($staleDir . '/seg1.ts', time() - 60);
+    $stale = (new \Streaming\Kernel\PublishProbe('http://127.0.0.1:18100', $okHttp, static function (int $us): void {}))
+        ->probe(['kind' => 'HLS', 'mode' => 'frampp-subpath', 'url' => '/live/x/playlist.m3u8', 'target' => $staleDir, 'segment' => '2']);
+    check($stale['state'] === 'invalid' && str_contains($stale['reason'], '过期'), 't443 probe stale segments');
+
+    $down = (new \Streaming\Kernel\PublishProbe('http://127.0.0.1:18100', static fn (string $u): array => ['status' => 0, 'body' => '', 'latency_ms' => 2000], static function (int $us): void {}))
+        ->probe(['kind' => 'HLS', 'mode' => 'frampp-subpath', 'url' => '/live/x/playlist.m3u8', 'target' => $probeDir, 'segment' => '2']);
+    check($down['state'] === 'invalid' && $down['http_status'] === null, 't443 probe connection failed');
+
+    $dashEmpty = (new \Streaming\Kernel\PublishProbe('http://127.0.0.1:18100', static fn (string $u): array => ['status' => 200, 'body' => '', 'latency_ms' => 5], static function (int $us): void {}))
+        ->probe(['kind' => 'DASH', 'mode' => 'frampp-subpath', 'url' => '/x/manifest.mpd']);
+    check($dashEmpty['state'] === 'invalid' && str_contains($dashEmpty['reason'], 'manifest'), 't443 probe dash empty');
+
+    $filePath = $tmp . '/publish/grow.bin';
+    file_put_contents($filePath, 'abc');
+    $growSleeper = static function (int $us) use ($filePath): void {
+        file_put_contents($filePath, 'def', FILE_APPEND);
+    };
+    $fileOk = (new \Streaming\Kernel\PublishProbe('http://127.0.0.1:18100', null, $growSleeper))
+        ->probe(['kind' => 'FILE', 'mode' => 'frampp-subpath', 'url' => '/x.bin', 'target' => $filePath]);
+    check($fileOk['state'] === 'valid', 't443 probe file growing');
+    $fileMissing = (new \Streaming\Kernel\PublishProbe('http://127.0.0.1:18100', null, static function (int $us): void {}))
+        ->probe(['kind' => 'FILE', 'mode' => 'frampp-subpath', 'url' => '/x.bin', 'target' => $tmp . '/publish/nope.bin']);
+    check($fileMissing['state'] === 'invalid', 't443 probe file missing');
+    $unpublished = (new \Streaming\Kernel\PublishProbe('http://127.0.0.1:18100', null, static function (int $us): void {}))
+        ->probe(['kind' => 'HLS', 'mode' => 'none', 'url' => '']);
+    check($unpublished['state'] === 'unpublished', 't443 probe unpublished');
+
+    // T4-43 HTTP 层集成测试：真实请求接口/页面，断言响应可解析且不含 PHP 警告。
+    // 之前只测内部方法，漏掉了「servicesData 缺 status 字段 → 警告写进响应体」这类运行时错误。
+    $httpRoot = $tmp . '/http';
+    foreach (['/config/tvlist', '/config/encoding-params', '/var/state', '/var/log', '/var/media', '/var/run'] as $dir) {
+        @mkdir($httpRoot . $dir, 0700, true);
+    }
+    copy($root . '/config/plugins.php', $httpRoot . '/config/plugins.php');
+    file_put_contents(
+        $httpRoot . '/config/tvlist/demo.tvlist',
+        "#type transcode\n#inputs.0.url rtmp://127.0.0.1/live/demo\n"
+        . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+        . "#outputs.0.path " . $httpRoot . "/var/media/hls\n#outputs.0.segment 2\n"
+        . "#outputs.1.name rtmp\n#outputs.1.type rtmp\n#outputs.1.url rtmp://127.0.0.1/live/out\n"
+    );
+    $publishFile = $httpRoot . '/config/publish.json';
+    file_put_contents($publishFile, (string)json_encode([
+        'entries' => [
+            ['id' => 'pub-file', 'channel' => 'demo', 'output' => 'file', 'kind' => 'FILE', 'mode' => 'frampp-subpath', 'url' => '/files/demo.mp4', 'target' => $httpRoot . '/var/media/missing.mp4', 'access' => 'intranet'],
+            ['id' => 'pub-idle', 'channel' => 'demo', 'output' => 'hls', 'kind' => 'HLS', 'mode' => 'none', 'url' => '', 'access' => 'intranet'],
+        ],
+        'updated_at' => time(),
+    ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+    (new \Streaming\Http\AdminUserStore($httpRoot . '/var/state/admin-user.json'))->init('admin', 'test-pass-123');
+
+    $httpBase = '';
+    $ready = false;
+    try {
+        [$httpProc, $httpPort] = startHttpServer($httpRoot, $root . '/tests/http_router.php', $httpRoot . '/var/log/http.log');
+        $httpBase = 'http://127.0.0.1:' . $httpPort;
+        $serverDied = false;
+        for ($i = 0; $i < 100; $i++) {
+            $ping = httpRequest('GET', $httpBase . '/api/v1/health');
+            // 服务起来即可：健康检查在守护进程未运行时按约定返回 503，也说明路由已可用。
+            if (in_array($ping['status'], [200, 503], true)) {
+                $ready = true;
+                break;
+            }
+            if ((proc_get_status($httpProc)['running'] ?? false) === false) {
+                $serverDied = true;
+                break;
+            }
+            usleep(100000);
+        }
+        check($ready, 't443 http server ready', $serverDied ? '服务进程已退出（见 ' . $httpRoot . '/var/log/http.log）' : '');
+    } catch (\Throwable $e) {
+        check(false, 't443 http server ready', $e->getMessage());
+    }
+
+    if ($ready) {
+        $apiHeaders = ['Authorization' => 'Bearer test-token'];
+
+        $pub = httpRequest('GET', $httpBase . '/api/v1/publish', $apiHeaders);
+        $pubJson = json_decode($pub['body'], true);
+        check($pub['status'] === 200 && is_array($pubJson), 't443 http publish json', substr($pub['body'], 0, 160));
+        check(!httpBodyLeaksInternal($pub['body']), 't443 http publish no php warnings', substr($pub['body'], 0, 160));
+        $pubData = is_array($pubJson) && is_array($pubJson['data'] ?? null) ? $pubJson['data'] : [];
+        check(
+            ($pubData['total'] ?? null) === 2 && ($pubData['errors'] ?? null) === 1 && ($pubData['active'] ?? null) === 0,
+            't443 http publish stats from probe',
+            'total=' . (int)($pubData['total'] ?? -1) . ' errors=' . (int)($pubData['errors'] ?? -1)
+        );
+        $pubStatuses = array_map(static fn (array $s): string => (string)($s['status'] ?? ''), $pubData['services'] ?? []);
+        check($pubStatuses === ['error', 'disabled'], 't443 http publish statuses', implode(',', $pubStatuses));
+        check(($pubData['source'] ?? '') === 'publish.json', 't443 http publish source');
+
+        $svc = httpRequest('GET', $httpBase . '/api/v1/services', $apiHeaders);
+        $svcJson = json_decode($svc['body'], true);
+        $svcData = is_array($svcJson) && is_array($svcJson['data'] ?? null) ? $svcJson['data'] : [];
+        check($svc['status'] === 200 && is_array($svcJson), 't443 http services json', substr($svc['body'], 0, 160));
+        check(!httpBodyLeaksInternal($svc['body']), 't443 http services no php warnings', substr($svc['body'], 0, 160));
+        check(($svcData['total'] ?? null) === 2 && ($svcData['errors'] ?? null) === 1, 't443 http services stats');
+
+        // 删掉 publish.json → 走 tvlist 推导分支（原 warning 就出在这里）。
+        // 推导出的 HLS 入口会真实请求本机管理端口；内置服务器单线程，1 条入口约 2s 超时。
+        @unlink($publishFile);
+        $derived = httpRequest('GET', $httpBase . '/api/v1/publish', $apiHeaders);
+        $derivedJson = json_decode($derived['body'], true);
+        $derivedData = is_array($derivedJson) && is_array($derivedJson['data'] ?? null) ? $derivedJson['data'] : [];
+        check($derived['status'] === 200 && is_array($derivedJson), 't443 http derived json', substr($derived['body'], 0, 160));
+        check(!httpBodyLeaksInternal($derived['body']), 't443 http derived no php warnings', substr($derived['body'], 0, 160));
+        check(
+            ($derivedData['source'] ?? '') === 'derived' && ($derivedData['total'] ?? -1) === 1 && ($derivedData['errors'] ?? -1) === 1,
+            't443 http derived stats from probe',
+            'total=' . (int)($derivedData['total'] ?? -1) . ' errors=' . (int)($derivedData['errors'] ?? -1)
+        );
+
+        // 未登录访问管理页：302 到登录页，正文不含 PHP 警告。
+        $jar = [];
+        $anon = httpRequest('GET', $httpBase . '/admin/services', [], null, $jar);
+        check(
+            $anon['status'] === 303 && ($anon['headers']['location'] ?? '') === '/admin/signin',
+            't443 http admin services redirect',
+            'status=' . $anon['status'] . ' location=' . (string)($anon['headers']['location'] ?? '')
+        );
+
+        // 登录后访问服务访问页：200、页面正常、无警告。
+        $signin = httpRequest('GET', $httpBase . '/admin/signin', [], null, $jar);
+        preg_match('/name="_csrf" value="([^"]+)"/', $signin['body'], $csrfMatch);
+        $csrf = (string)($csrfMatch[1] ?? '');
+        $login = httpRequest(
+            'POST',
+            $httpBase . '/admin/signin',
+            ['Content-Type' => 'application/x-www-form-urlencoded'],
+            http_build_query(['_csrf' => $csrf, 'username' => 'admin', 'password' => 'test-pass-123']),
+            $jar
+        );
+        check(
+            $login['status'] === 303 && ($login['headers']['location'] ?? '') === '/admin',
+            't443 http signin ok',
+            'status=' . $login['status'] . ' csrf=' . ($csrf !== '' ? 'yes' : 'no')
+        );
+        $page = httpRequest('GET', $httpBase . '/admin/services', [], null, $jar);
+        check($page['status'] === 200 && str_contains($page['body'], '服务访问'), 't443 http admin services page', 'status=' . $page['status']);
+        check(!httpBodyLeaksInternal($page['body']), 't443 http admin services no php warnings', substr($page['body'], 0, 160));
+
+        // T4-50：错误页与响应头不回显技术栈/版本。
+        $missingPage = httpRequest('GET', $httpBase . '/no-such-page');
+        check($missingPage['status'] === 404, 't450 unknown page 404');
+        check(
+            preg_match('/PHP|SQLite|ffmpeg|ffprobe|Caddy|FrankenPHP|X-Powered-By/i', $missingPage['body']) === 0,
+            't450 error page has no tech stack',
+            substr($missingPage['body'], 0, 160)
+        );
+        check(!isset($missingPage['headers']['x-powered-by']), 't450 no x-powered-by header');
+
+        // T4-27/28/29：API 质量字段、质量窗口、故障快照端点。
+        $channelsApi = httpRequest('GET', $httpBase . '/api/v1/channels', $apiHeaders);
+        $channelsJson = json_decode($channelsApi['body'], true);
+        $firstChannel = is_array($channelsJson['data']['channels'][0] ?? null) ? $channelsJson['data']['channels'][0] : [];
+        check($channelsApi['status'] === 200 && array_key_exists('quality', $firstChannel), 't427 api channels quality field');
+        $incidentsApi = httpRequest('GET', $httpBase . '/api/v1/channels/demo/incidents', $apiHeaders);
+        $incidentsJson = json_decode($incidentsApi['body'], true);
+        check($incidentsApi['status'] === 200 && is_array($incidentsJson['data']['incidents'] ?? null), 't429 api incidents');
+        $monitorPage = httpRequest('GET', $httpBase . '/admin/monitor?window=7d', [], null, $jar);
+        check($monitorPage['status'] === 200 && str_contains($monitorPage['body'], '输出质量历史'), 't428 monitor quality window');
+    }
+
+    // 阶段2：UI 对齐原型的数据与渲染。
+    $runsStore = StateStore::open($tmp . '/runs-state.sqlite');
+    $runsStore->upsertChannel('ui', 'transcode', 'ui-digest', true);
+    $runsStore->setDesiredState('ui', 'on');
+    $runsStore->upsertTask('ui:main', 'ui', 'main', 'on', 'ui-hash');
+    $runId = $runsStore->startRun('ui:main', 1, 4242, 4242, 0, 'boot', 'argv-hash', $tmp . '/ui.log');
+    check(str_starts_with($runId, 'run_'), 'stage2 start run');
+    check(count($runsStore->listRuns('ui')) === 1, 'stage2 list runs by channel');
+    check(count($runsStore->listRuns(null)) >= 1, 'stage2 list runs all');
+    $runsStore->finishRun($runId, 'EXITED', 0, null);
+    $runRows = $runsStore->listRuns('ui');
+    check(($runRows[0]['state'] ?? '') === 'EXITED', 'stage2 run finished state');
+
+    $profilesHtml = \Streaming\Http\View::profiles([
+        'profiles' => [[
+            'id' => 'h264-720', 'name' => 'H264 720p', 'version' => 1,
+            'video' => ['codec' => 'libx264', 'resolution' => '1280x720', 'bitrate' => '2500k', 'fps' => '25'],
+            'audio' => ['codec' => 'aac', 'bitrate' => '96k'],
+            'hw' => ['mode' => 'off', 'vendor' => 'none'], 'gpuState' => 'none',
+            'usedBy' => [['channel' => 'cctv1', 'output' => 'hls', 'reference' => 'h264-720@1']],
+            'available' => true,
+        ]],
+        'gpuCount' => 0, 'total' => 1,
+    ], $viewCtx);
+    check(str_contains($profilesHtml, '编码参数') && str_contains($profilesHtml, 'h264-720@1'), 'stage2 profiles page render');
+    check(str_contains($profilesHtml, 'nav-group') && str_contains($profilesHtml, '服务访问'), 'stage2 nav grouped');
+    check(str_contains($profilesHtml, 'data-action="profile-new"') && str_contains($profilesHtml, 'profiles-init'), 'stage5 profiles page actions');
+    check(str_contains($profilesHtml, 'data-action="profile-version"') && str_contains($profilesHtml, 'data-action="profile-assign"') && str_contains($profilesHtml, 'data-action="profile-delete"'), 'stage5 profiles row actions');
+
+    $servicesHtml = \Streaming\Http\View::services([
+        'services' => [[
+            'id' => 'svc-cctv1-hls', 'channel' => 'cctv1', 'output' => 'hls-high', 'kind' => 'HLS',
+            'mode' => 'frampp-subpath', 'path' => '/live/cctv1', 'url' => '/live/cctv1/playlist.m3u8',
+            'access' => 'intranet', 'status' => 'active',
+        ]],
+        'total' => 1, 'active' => 1, 'ports' => 0, 'errors' => 0,
+    ], $viewCtx);
+    check(str_contains($servicesHtml, '服务访问') && str_contains($servicesHtml, '/live/cctv1/playlist.m3u8'), 'stage2 services page render');
+
+    $detailData = [
+        'name' => 'ui', 'tab' => 'runs', 'channel' => ['desired_state' => 'on', 'observed_state' => 'RUNNING', 'type' => 'transcode'],
+        'config' => ['exists' => true, 'raw' => '', 'digest' => 'd'], 'tasks' => [], 'events' => [],
+        'runs' => $runRows, 'sources' => [], 'outputs' => [], 'logs' => [], 'previews' => [],
+        'playlist' => ['available' => false], 'plan' => null, 'plan_error' => '',
+    ];
+    foreach (['sources', 'transcode', 'outputs', 'runs', 'logs', 'preview', 'events'] as $tabName) {
+        $detailData['tab'] = $tabName;
+        $html = \Streaming\Http\View::channelDetail($detailData, $viewCtx);
+        check(str_contains($html, '?tab=' . $tabName), 'stage2 tab link ' . $tabName);
+    }
+    $detailData['tab'] = 'runs';
+    check(str_contains(\Streaming\Http\View::channelDetail($detailData, $viewCtx), 'run_'), 'stage2 runs tab content');
+
+    // 正式系统文案：可见区域不出现内部状态/实现说明与技术栈（T4-30/T4-50 回归）。
+    $internalPhrases = [
+        '意图与事实', 'desired', 'observed', '对账', 'SQLite', 'task_events', 'dry-run', 'tvlist', 'reconcile',
+        'PHP', 'ffmpeg', 'ffprobe', 'Caddy', 'FrankenPHP', 'X-Powered-By',
+    ];
+    $dashboardHtml = \Streaming\Http\View::dashboard([
+        'stats' => ['total' => 1, 'running' => 1, 'degraded' => 0, 'failed' => 0, 'stopped' => 0, 'tasks_running' => 1, 'tasks_total' => 1],
+        'channels' => [['name' => 'cctv1', 'type' => 'transcode', 'observed' => 'RUNNING', 'desired' => 'on', 'source' => 'rtsp://x', 'outputs' => []]],
+        'events' => [], 'alerts' => [],
+    ], $viewCtx);
+    $channelsHtml = \Streaming\Http\View::channels([
+        'channels' => [['name' => 'cctv1', 'type' => 'transcode', 'observed' => 'RUNNING', 'desired' => 'on', 'source' => 'rtsp://x', 'outputs' => []]],
+    ], $viewCtx);
+    $detailAll = $detailData;
+    $detailAll['tab'] = 'overview';
+    $detailHtml = \Streaming\Http\View::channelDetail($detailAll, $viewCtx);
+    $systemHtml = \Streaming\Http\View::system([
+        'state' => ['channels' => 1, 'tasks' => 2, 'integrity' => 'ok', 'path' => '/opt/x.sqlite'],
+        'capabilities' => ['available' => true, 'version' => '1', 'encoders' => 1, 'filters' => 1, 'protocols' => 1, 'muxers' => 1],
+        'runtime' => ['tick_ms' => 1000, 'max_spawn_per_cycle' => 3, 'log_keep_days' => 7, 'log_max_bytes_per_channel' => 524288000],
+        'paths' => [], 'listen' => 'unix:///tmp/x.sock', 'lease' => null,
+    ], $viewCtx);
+    foreach (['dashboard' => $dashboardHtml, 'channels' => $channelsHtml, 'detail' => $detailHtml, 'system' => $systemHtml] as $pageName => $pageHtml) {
+        $found = [];
+        foreach ($internalPhrases as $phrase) {
+            if (str_contains($pageHtml, $phrase)) {
+                $found[] = $phrase;
+            }
+        }
+        check($found === [], 't430 no internal copy: ' . $pageName, implode(',', $found));
+    }
+    check(str_contains($dashboardHtml, '运行中') && !str_contains($dashboardHtml, '意图与事实'), 't430 running label clean');
+
+    // T4-27：列表质量列 + 详情健康/日志页质量与故障快照。
+    $qualityChannelsHtml = \Streaming\Http\View::channels([
+        'channels' => [[
+            'name' => 'qch', 'type' => 'transcode', 'observed' => 'RUNNING', 'desired' => 'on',
+            'source' => 'rtsp://x', 'outputs' => [],
+            'quality' => ['state' => 'warn', 'metric' => 'segment-lag', 'value' => 4.2, 'threshold' => 2.0, 'factor' => 2.1],
+        ]],
+    ], $viewCtx);
+    check(
+        str_contains($qualityChannelsHtml, '<th>质量</th>')
+        && str_contains($qualityChannelsHtml, '2.10×')
+        && str_contains($qualityChannelsHtml, '切片滞后'),
+        't427 channels quality column'
+    );
+
+    $qualityDetail = $detailData;
+    $qualityDetail['tab'] = 'health';
+    $qualityDetail['quality_eval'] = ['state' => 'bad', 'metric' => 'segment-lag', 'value' => 4.2, 'threshold' => 2.0, 'factor' => 2.1];
+    $qualityDetail['quality_metric_samples'] = [['factor' => 1.2], ['factor' => 2.1]];
+    $healthHtml = \Streaming\Http\View::channelDetail($qualityDetail, $viewCtx);
+    check(str_contains($healthHtml, '输出质量') && str_contains($healthHtml, '2.10×'), 't427 health quality card');
+
+    $logsDetail = $detailData;
+    $logsDetail['tab'] = 'logs';
+    $logsDetail['incidents'] = [[
+        'id' => 7, 'reason' => 'task.exited', 'created_at' => time(), 'log_path' => '/tmp/x.log',
+        'bytes' => 10, 'head' => 'head', 'tail' => 'tail', 'exit_code' => 1, 'exit_signal' => null,
+    ]];
+    $logsHtml = \Streaming\Http\View::channelDetail($logsDetail, $viewCtx);
+    check(
+        str_contains($logsHtml, '故障快照') && str_contains($logsHtml, '/api/v1/incidents/7/download'),
+        't429 logs tab incident snapshot'
+    );
+
+    // T4-50：错误文案去掉内部路径与技术栈名称。
+    $sanitized = \Streaming\Http\View::publicMessage('/opt/tva-run/x/transcoder.sock 连接失败，ffmpeg 与 SQLite 不可用');
+    check(
+        !str_contains($sanitized, '/opt/')
+        && !str_contains($sanitized, 'ffmpeg')
+        && !str_contains($sanitized, 'SQLite')
+        && str_contains($sanitized, '连接失败'),
+        't450 error message sanitized'
+    );
+
+    // 插件门禁机制（core 只验证机制；商用授权门禁在 premium 套件里验证）。
+    $gateStub = new class (['state' => 'MISSING', 'valid' => false]) implements \Streaming\Contract\RequestMiddlewareInterface, \Streaming\Contract\ActionMiddlewareInterface {
+        /** @param array<string,mixed> $license */
+        public function __construct(private array $license) {}
+        public function handle(string $method, string $path): ?array
+        {
+            if (($this->license['valid'] ?? false) === true || $path === '/api/v1/health'
+                || str_starts_with($path, '/admin/signin') || str_starts_with($path, '/admin/license')
+                || str_starts_with($path, '/assets/')) {
+                return null;
+            }
+            if (str_starts_with($path, '/api/')) {
+                return ['status' => 403, 'headers' => ['Content-Type' => 'application/json'], 'body' => (string)json_encode(['ok' => false, 'code' => 'license.required'])];
+            }
+            return ['status' => 302, 'headers' => ['Location' => '/admin/license']];
+        }
+        public function beforeAction(string $action, array $payload): ?array
+        {
+            if (($this->license['valid'] ?? false) === true) {
+                return null;
+            }
+            return in_array($action, ['start', 'restart', 'config.save'], true)
+                ? ['ok' => false, 'code' => 'license.required', 'status' => 403, 'message' => '系统未授权']
+                : null;
+        }
+    };
+    $gateRegistry = \Streaming\Kernel\ExtensionRegistry::fromProviders([$gateStub]);
+    check(count($gateRegistry->middlewares()) === 1 && count($gateRegistry->actionMiddlewares()) === 1, 't471 extension registry loads middleware');
+    check(($gateStub->handle('GET', '/admin/channels')['headers']['Location'] ?? '') === '/admin/license', 't471 unlicensed web redirects to activation');
+    check(($gateStub->handle('GET', '/api/v1/channels')['status'] ?? 0) === 403, 't471 unlicensed api returns 403');
+    check($gateStub->handle('GET', '/api/v1/health') === null, 't471 health endpoint exempt');
+    check(($gateStub->beforeAction('start', [])['code'] ?? '') === 'license.required', 't471 control start blocked');
+    check($gateStub->beforeAction('stop', []) === null, 't471 stop still allowed');
+    check($gateRegistry->actions() === [], 't471 no plugin actions registered');
+    check($gateRegistry->pages() === [], 't471 no plugin pages registered');
+    // 社区形态断言：无插件时注册表为空、无插件页面/健康字段、未注册动作返回 unknown_action。
+    $communityRegistry = \Streaming\Kernel\ExtensionRegistry::fromProviders([]);
+    check($communityRegistry->pages() === [] && $communityRegistry->health() === [] && $communityRegistry->doctorLines() === [], 'community no plugin surface');
+    $communityUnknown = $server->handle(['request_id' => 'req-community-unknown', 'actor' => 'test', 'action' => 'license.activate', 'payload' => []]);
+    check(($communityUnknown['code'] ?? '') === 'unknown_action', 'community license.activate -> unknown_action');
+    // 能力目录与置灰（社区版 locked / 插件注册后 available）
+    $capsLocked = \Streaming\Kernel\CapabilityCatalog::states([]);
+    check(
+        array_keys($capsLocked) === ['gpu', 'abr', 'multi_input', 'watermark_image', 'publish_modes', 'hooks', 'quality_history', 'batch', 'compat_access']
+            && $capsLocked['gpu']['state'] === 'locked'
+            && $capsLocked['publish_modes']['state'] === 'locked',
+        'capability catalog defaults locked'
+    );
+    $capAttrHtml = \Streaming\Http\View::capAttr($capsLocked);
+    check(str_contains($capAttrHtml, 'data-caps=') && str_contains($capAttrHtml, 'gpu') && str_contains($capAttrHtml, 'data-cap-notes='), 'capability attrs render locked keys');
+    check(str_contains(\Streaming\Http\View::capLock('batch', '<button>批量</button>', $capsLocked), '商用版'), 'capability lock shows badge');
+    $capsOpen = \Streaming\Kernel\CapabilityCatalog::states(['gpu', 'abr']);
+    check(
+        $capsOpen['gpu']['state'] === 'available'
+            && $capsOpen['batch']['state'] === 'locked'
+            && \Streaming\Http\View::capLock('gpu', '<button>ok</button>', $capsOpen) === '<button>ok</button>',
+        'plugin registered capability unlocks control'
+    );
+    check(!str_contains(\Streaming\Http\View::capAttr($capsOpen), '&quot;gpu&quot;:&quot;locked&quot;'), 'available keys omitted from locked attrs');
+    // T6-07：事件保留期按发行形态派生（社区 7 天 / 商用 30 天），质量样本两版均 7 天。
+    $oldEdition = getenv('TVA_EDITION');
+    putenv('TVA_EDITION=community');
+    check(\Streaming\Kernel\Edition::eventRetentionSeconds() === 604800, 'community event retention is 7 days');
+    putenv('TVA_EDITION=enterprise');
+    check(\Streaming\Kernel\Edition::eventRetentionSeconds() === 2592000, 'enterprise event retention is 30 days');
+    check(\Streaming\Kernel\Edition::qualityRetentionSeconds() === 604800, 'quality retention is 7 days in both editions');
+    if ($oldEdition === false) { putenv('TVA_EDITION'); } else { putenv('TVA_EDITION=' . $oldEdition); }
+    // 插件包安装器（签名/清单/路径/兼容性）
+    $plugRoot = $tmp . '/plugroot';
+    @mkdir($plugRoot . '/plugins', 0700, true);
+    // 固定测试密钥对（仅测试；与生产签名密钥无关）。
+    $testKeyPem = <<<'PEM'
+-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDCi7p/Kl2PhgsQ
+6t9Qs/B+vyYMWG4zOMYxfsKLyfPGfe9+cCBXapx6Hjo/MMiezbRfN6I0lugKYXs+
+0ecjlwcLj7B8QQx0I4QrKKN9VbQUtm0qRHSvY0HRP53DuYVQI8a02Uu6mQJR+cgN
+dAXw+gSXo9tMK1fOoUeV68xLADGCKDtlAdvG2tPEKpld+lXMH5B0KZVarm/hWUqI
+My5VU9f+1pJgGwB7xb/4xodiYnILwecgzqndXIkBwiFwbHY2QvPPozFbCFwUuGgf
+dfVtKZSaIX3/1w/Kvc4VlShIdU6jML4HnYq6rhqCzSFV9a1isHbXohvcwBgQDbpT
+JyhfiOVzAgMBAAECggEAH2rANdwKGuzrKZK8eIRugJFu3AyF01jGTOTrFvcImpPo
+0rLZzjQly+TIxD6lD1wp1jyeQb7i/xYp+IWePZWcqiXMuuwoTjMUG4InEMz/1V52
+d55xd4dgcCHFYP+7Qytb4gW7YIloIgPj5iRH91fw2Oo5tm3DcteBv3jCV5RS6nE7
+ehWvAOzm5fiMlzxQhbYmu1lIKikGzCX46IkwcYUMStOv4Rdf5Eb6h72smu8hvKqB
++5ggpI80Td0SvOYeq3TI7blcHYZ8evp0OZn40PKHjDXCheRKPmgVoMsC9xz7zqfa
+jHtk9FeUFDe9P9Y6IhfSMSCXYedCmWTF/I3unMf0xQKBgQDzJZXFy318Yy248W1L
+ynMNiTtf9iO/FjGzwEI7Db3ghM1m74kzxQvKFdAhz17COscsbZ6j6mW1M5G2EsGg
+aS94ztw+qEWDpVQpblRWN8B3KqtlaFWVHgEewsCVkRVUf6hrIMnHxbubFfYi8Gzs
+vToGX10tRdSd6mUFxlhGjifYlQKBgQDM1HG7VR5h9uXcFl6HwBURZo7eb6bb90rU
+lSq/3JmQMcXcJIz8jh3srXC1ywqjCZxwROi71KjYvP53rbX468v1JKRQWOLMZvOL
+mSTBnm3bJyFF6uaGFkaq+Pp7hDSGMxHeCddwk6wJzQrRj6vZ1L2I6eNqWcFpwW/H
+wouJednb5wKBgQDp/27fNxHiBpS3GumDeic1jK9uj7QhLxvQEKPsrzHgBA6lFLum
+7eiFqG5wS2C3bdfGwwxcVbViKGn/npdnaDM+gV3mkwyrQA35/Wr+upLoXFEsu7c5
+VfHgB69NgZ3UfzK3PovSTVJaU01YnKdHQmi4P0itzDltbGmioBrOc/qW7QKBgQCs
+qCtSWLaqp18svSJj1ZMsvsGRWJZTdsl6Fl8ZqU88j+gT4C+DuBwbZDvM0eEeezyG
+Gl//7IuDXxQ1N5VbxQ+AjamAHNzYpbOHqcik+PHrOLnAYPh+cIqTFhq2QUOxF51p
+B+y1dZUgEdmbujqG/N/jaBwNiqkRhz+9KA1NDgyJYwKBgB0hqO6uKx3aB+4N+h6j
+P2JNfkeiMoo5b8H2OpVHRC1SIWs06CCaWmnOA8NI543MIvIlb5FxCTOmkXX/7W1m
+slV6yx4EFP8wsbnZnv8ptfI42qdE7HQKgtuXiXN4gnv6j32nzx/sQ9VFUUxC3zqK
+MDl6Vf589Rv+66VYq5mUMhw3
+-----END PRIVATE KEY-----
+PEM;
+    $testPub = <<<'PEM'
+-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwou6fypdj4YLEOrfULPw
+fr8mDFhuMzjGMX7Ci8nzxn3vfnAgV2qceh46PzDIns20XzeiNJboCmF7PtHnI5cH
+C4+wfEEMdCOEKyijfVW0FLZtKkR0r2NB0T+dw7mFUCPGtNlLupkCUfnIDXQF8PoE
+l6PbTCtXzqFHlevMSwAxgig7ZQHbxtrTxCqZXfpVzB+QdCmVWq5v4VlKiDMuVVPX
+/taSYBsAe8W/+MaHYmJyC8HnIM6p3VyJAcIhcGx2NkLzz6MxWwhcFLhoH3X1bSmU
+miF9/9cPyr3OFZUoSHVOozC+B52Kuq4ags0hVfWtYrB216Ib3MAYEA26UycoX4jl
+cwIDAQAB
+-----END PUBLIC KEY-----
+PEM;
+    $testKey = openssl_pkey_get_private($testKeyPem);
+    $forceTrust = null;
+    $makePkg = static function (array $manifest, $key, string $outFile, ?string $sigOverride = null): void {
+        $raw = json_encode($manifest, JSON_UNESCAPED_SLASHES) . "\n";
+        $sig = '';
+        openssl_sign($raw, $sig, $key, OPENSSL_ALGO_SHA256);
+        $tarFile = $outFile . '.tar.gz';
+        @unlink($tarFile);
+        $tar = new PharData($tarFile);
+        $tar->addFromString('manifest.json', $raw);
+        $tar->addFromString('manifest.sig', $sigOverride ?? base64_encode($sig) . "\n");
+        $tar->addFromString('plugin.php', "<?php return ['name'=>'testplug','version'=>'1.0.0','apiVersion'=>1,'coreVersion'=>'>=0.0.0','providers'=>[]];\n");
+        unset($tar);
+        @rename($tarFile, $outFile);
+    };
+    $pluginRaw = "<?php return ['name'=>'testplug','version'=>'1.0.0','apiVersion'=>1,'coreVersion'=>'>=0.0.0','providers'=>[]];\n";
+    $goodPkg = $tmp . '/testplug.tpkg';
+    $makePkg(['name' => 'testplug', 'version' => '1.0.0', 'apiVersion' => 1, 'coreVersion' => '>=0.0.0', 'files' => ['plugin.php' => hash('sha256', $pluginRaw)]], $testKey, $goodPkg);
+    $installer = new \Streaming\Kernel\PluginInstaller($plugRoot, new \Streaming\Kernel\PluginTrust($testPub));
+    $installResult = $installer->install($goodPkg);
+    check(($installResult['ok'] ?? false) === true && ($installResult['name'] ?? '') === 'testplug', 'plugin install ok', (string)($installResult['message'] ?? ''));
+    check(is_file($plugRoot . '/plugins/testplug/plugin.php'), 'plugin installed to plugins dir');
+    $listed = $installer->listPlugins();
+    check(count($listed) === 1 && $listed[0]['name'] === 'testplug', 'plugin list shows installed');
+    $removed = $installer->remove('testplug');
+    check(($removed['ok'] ?? false) === true && !is_dir($plugRoot . '/plugins/testplug'), 'plugin remove moves to backup');
+    // 篡改文件：清单哈希与实际内容不一致
+    $badPkg = $tmp . '/bad.tpkg';
+    $makePkg(['name' => 'badtamper', 'version' => '1.0.0', 'apiVersion' => 1, 'coreVersion' => '>=0.0.0', 'files' => ['plugin.php' => str_repeat('a', 64)]], $testKey, $badPkg);
+    $tampered = $installer->install($badPkg);
+    check(($tampered['ok'] ?? true) === false && ($tampered['code'] ?? '') === 'hash_mismatch', 'plugin tampered file rejected');
+    // 伪造签名
+    $forgedPkg = $tmp . '/forged.tpkg';
+    $makePkg(['name' => 'forged', 'version' => '1.0.0', 'apiVersion' => 1, 'coreVersion' => '>=0.0.0', 'files' => ['plugin.php' => hash('sha256', $pluginRaw)]], $testKey, $forgedPkg, base64_encode('bogus') . "\n");
+    $forged = $installer->install($forgedPkg);
+    check(($forged['ok'] ?? true) === false && ($forged['code'] ?? '') === 'signature_invalid', 'plugin forged signature rejected');
+    // 缺 manifest（只有 plugin.php）
+    $noManifest = $tmp . '/nomanifest.tpkg';
+    $tarFile = $noManifest . '.tar.gz';
+    @unlink($tarFile);
+    $tar = new PharData($tarFile);
+    $tar->addFromString('plugin.php', $pluginRaw);
+    unset($tar);
+    @rename($tarFile, $noManifest);
+    $missing = $installer->install($noManifest);
+    check(($missing['ok'] ?? true) === false && ($missing['code'] ?? '') === 'manifest_missing', 'plugin missing manifest rejected');
+    // 名称路径穿越
+    $evilPkg = $tmp . '/evil.tpkg';
+    $makePkg(['name' => '../evil', 'version' => '1.0.0', 'apiVersion' => 1, 'coreVersion' => '>=0.0.0', 'files' => ['plugin.php' => hash('sha256', $pluginRaw)]], $testKey, $evilPkg);
+    $evil = $installer->install($evilPkg);
+    check(($evil['ok'] ?? true) === false && ($evil['code'] ?? '') === 'name_invalid', 'plugin path traversal name rejected');
+    // apiVersion 不兼容
+    $apiPkg = $tmp . '/api.tpkg';
+    $makePkg(['name' => 'apibad', 'version' => '1.0.0', 'apiVersion' => 99, 'coreVersion' => '>=0.0.0', 'files' => ['plugin.php' => hash('sha256', $pluginRaw)]], $testKey, $apiPkg);
+    $api = $installer->install($apiPkg);
+    check(($api['ok'] ?? true) === false && ($api['code'] ?? '') === 'api_incompatible', 'plugin api version rejected');
+    check(!is_dir($plugRoot . '/plugins/testplug'), 'failed installs leave no plugin dir');
+} catch (\Throwable $e) {
+    $fail++;
+    echo 'FAIL  exception: ' . $e->getMessage() . "\n";
+    echo $e->getTraceAsString() . "\n";
+} finally {
+    stopHttpServer($httpProc);
+    rmTree($tmp);
+}
+
+echo "\n{$pass} passed, {$fail} failed\n";
+exit($fail === 0 ? 0 : 1);

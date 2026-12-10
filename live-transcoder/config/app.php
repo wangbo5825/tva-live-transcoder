@@ -1,0 +1,64 @@
+<?php
+
+declare(strict_types=1);
+
+$root = dirname(__DIR__);
+$defaultControl = DIRECTORY_SEPARATOR === '\\'
+    ? 'tcp://127.0.0.1:18199'
+    : 'unix://' . $root . '/var/run/transcoder.sock';
+// 生产环境不提供可预测默认令牌：未配置时为空，HTTP 层直接拒绝 API 鉴权；
+// 开发/测试环境需显式 TVA_ENV=dev，或使用安装期写入的 var/state/api-token.txt。
+$apiToken = \Streaming\Kernel\ApiToken::resolve($root);
+
+return [
+    'paths' => [
+        'root' => $root,
+        'config' => $root . '/config',
+        'tvlist' => $root . '/config/tvlist',
+        'encoding_params' => $root . '/config/encoding-params',
+        'hooks' => getenv('TVA_HOOKS_DIR') ?: $root . '/config/hooks',
+        'tools_work' => $root . '/var/tmp',
+        'state' => $root . '/var/state/transcoder.sqlite',
+        'logs' => $root . '/var/log',
+        'media' => $root . '/var/media',
+        'socket' => $root . '/var/run/transcoder.sock',
+    ],
+    'ffmpeg' => getenv('TVA_FFMPEG') ?: '/usr/bin/ffmpeg',
+    'ffprobe' => getenv('TVA_FFPROBE') ?: '/usr/bin/ffprobe',
+    // 配置期工具（T4-38/T4-48）：tcpdump 抓包、tshark 解析、ip 网卡信息；缺失只禁用对应功能。
+    'tools' => [
+        'tcpdump' => getenv('TVA_TCPDUMP') ?: '/usr/bin/tcpdump',
+        'tshark' => getenv('TVA_TSHARK') ?: '',
+        'ip' => getenv('TVA_IP') ?: '/usr/bin/ip',
+    ],
+    'control' => [
+        'listen' => getenv('TVA_CONTROL') ?: $defaultControl,
+    ],
+    'api' => [
+        // Bearer Token 仅用于 API 鉴权，与管理台登录口令完全分离（不共用明文）。
+        // 来源见 ApiToken::resolve()：TVA_API_TOKEN → var/state/api-token.txt → 仅开发模式 dev-token。
+        'token' => $apiToken['token'],
+        'token_source' => $apiToken['source'],
+        'session' => 'tva_admin',
+        // 管理台登录用户名/密码存 var/state/admin-user.json，由 CLI user:init / user:passwd 管理。
+        'max_config_bytes' => 1048576,
+    ],
+    'runtime' => [
+        'tick_ms' => 1000,
+        'lease_ttl' => 5,
+        'max_spawn_per_cycle' => 3,
+        'log_keep_days' => 7,
+        'log_max_bytes_per_channel' => 524288000,
+    ],
+    // 发布片段与访问规则（T2-22/T4-45）：控制面生成站点受管区块 + 规则文件，
+    // validate 通过后重启 frankenphp 生效，失败自动回滚。
+    'publish' => [
+        'frampp_home' => getenv('TVA_FRAMPP_HOME') ?: dirname($root) . '/tva_run/frampp',
+        'site_fragment' => getenv('TVA_CADDY_SITE') ?: dirname($root) . '/tva_run/frampp/etc/caddy.d/tva-transcoder.caddy',
+        'caddyfile' => getenv('TVA_CADDYFILE') ?: dirname($root) . '/tva_run/frampp/etc/Caddyfile',
+        'caddy_bin' => getenv('TVA_CADDY_BIN') ?: dirname($root) . '/tva_run/frampp/modules/frankenphp/frankenphp',
+        'frampp_bin' => getenv('TVA_FRAMPP_BIN') ?: dirname($root) . '/tva_run/frampp/bin/frampp',
+        'rules_dir' => getenv('TVA_PUBLISH_RULES_DIR') ?: $root . '/var/state/caddy',
+        'port' => (int)(getenv('TVA_SITE_PORT') ?: 18100),
+    ],
+];

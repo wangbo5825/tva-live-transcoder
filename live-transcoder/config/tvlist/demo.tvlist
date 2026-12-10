@@ -1,0 +1,15 @@
+#type transcode
+#enabled true
+#inputs.0.url udp://127.0.0.1:5000
+#inputs.0.priority 10
+#outputs.0.name hls-main
+#outputs.0.type hls
+#outputs.0.profile h264-720
+#outputs.0.path /opt/tva-run/live-transcoder/var/media/hls/demo
+#outputs.0.segment 2
+#outputs.0.list 6
+#lifecycle.restartInterval 12h
+#quality.enabled true
+#quality.interval 60s
+#preview.enabled true
+#preview.interval 10s

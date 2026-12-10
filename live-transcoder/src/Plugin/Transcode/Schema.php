@@ -1,0 +1,35 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Streaming\Plugin\Transcode;
+
+use Streaming\Contract\ConfigField;
+use Streaming\Contract\ConfigSchema;
+
+final class Schema
+{
+    public static function build(): ConfigSchema
+    {
+        return new ConfigSchema([
+            new ConfigField('enabled', 'bool', false, false, null, null, null, null, '启用', 'general'),
+            new ConfigField('inputs', 'array', [], true, null, null, null, null, '输入源', 'input'),
+            new ConfigField('outputs', 'array', [], true, null, null, null, null, '输出', 'output'),
+            new ConfigField('execution.mode', 'enum', 'encode-unit', false, ['per-output', 'encode-unit', 'single-process'], null, null, null, '执行模式', 'output'),
+            new ConfigField('gpu.mode', 'enum', 'auto', false, ['auto', 'off', 'force'], null, null, null, 'GPU 策略', 'transcode'),
+            new ConfigField('gpu.vendor', 'enum', 'none', false, ['none', 'nvidia', 'qsv', 'vaapi', 'videotoolbox'], null, null, null, 'GPU 厂商', 'transcode'),
+            new ConfigField('lifecycle.restartInterval', 'string', 'off', false, null, null, null, '/^(off|\d+[smhd])$/', '定期重启', 'resilience'),
+            new ConfigField('lifecycle.restartJitter', 'string', '5m', false, null, null, null, '/^\d+[smhd]$/', '重启抖动', 'resilience'),
+            new ConfigField('quality.enabled', 'bool', false, false, null, null, null, null, '深度质量检查', 'quality'),
+            new ConfigField('quality.interval', 'string', '300s', false, null, null, null, '/^\d+[smhd]$/', '质量检查间隔', 'quality'),
+            new ConfigField('preview.enabled', 'bool', false, false, null, null, null, null, '预览图', 'preview'),
+            new ConfigField('preview.interval', 'string', '60s', false, null, null, null, '/^\d+[smhd]$/', '预览间隔', 'preview'),
+            new ConfigField('preview.retention', 'string', '6h', false, null, null, null, '/^\d+[smhd]$/', '预览保留', 'preview'),
+            new ConfigField('preview.size', 'string', '320x180', false, null, null, null, '/^\d+x\d+$/', '预览尺寸', 'preview'),
+            new ConfigField('preview.format', 'enum', 'jpg', false, ['jpg', 'png', 'webp'], null, null, null, '预览格式', 'preview'),
+            new ConfigField('storage.type', 'enum', 'disk', false, ['disk', 'tmpfs'], null, null, null, '存储类型', 'storage'),
+            new ConfigField('storage.maxBytes', 'int', 0, false, null, 0, null, null, '存储配额', 'storage'),
+            new ConfigField('health.stallTimeout', 'int', 10, false, null, 1, 300, null, 'stall 阈值（秒）', 'resilience'),
+        ]);
+    }
+}

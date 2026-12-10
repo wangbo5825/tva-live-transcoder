@@ -1,0 +1,2020 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Streaming\Http;
+
+/**
+ * 服务端渲染视图。仅依赖数组数据，便于 API 与页面复用同一份状态。
+ */
+final class View
+{
+    public static function e(mixed $value): string
+    {
+        return htmlspecialchars((string)$value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    }
+
+    /**
+     * @param array<string,mixed> $ctx
+     */
+    /**
+     * 页面根节点的能力状态属性（JSON 安全转义）。只输出 locked 项。
+     *
+     * @param array<string,array<string,mixed>> $caps
+     */
+    public static function capAttr(array $caps): string
+    {
+        $states = [];
+        $notes = [];
+        foreach ($caps as $key => $row) {
+            if (!is_array($row) || ($row['state'] ?? '') === 'available') {
+                continue;
+            }
+            $states[(string)$key] = 'locked';
+            $notes[(string)$key] = (string)($row['upgrade_text'] ?? '');
+        }
+        if ($states === []) {
+            return '';
+        }
+        return ' data-caps="' . self::e((string)json_encode($states, JSON_UNESCAPED_UNICODE))
+            . '" data-cap-notes="' . self::e((string)json_encode($notes, JSON_UNESCAPED_UNICODE)) . '"';
+    }
+
+    /**
+     * 能力锁标记（不可用时包裹内容并加「商用版」标签）。
+     *
+     * @param array<string,array<string,mixed>> $caps
+     */
+    public static function capLock(string $key, string $inner, array $caps): string
+    {
+        $row = $caps[$key] ?? null;
+        if (!is_array($row) || ($row['state'] ?? '') === 'available') {
+            return $inner;
+        }
+        return '<span class="cap-lock" data-cap="' . self::e($key) . '" title="' . self::e((string)($row['upgrade_text'] ?? '')) . '">'
+            . $inner . self::capBadge($key, $caps) . '</span>';
+    }
+
+    /**
+     * @param array<string,array<string,mixed>> $caps
+     */
+    public static function capBadge(string $key, array $caps): string
+    {
+        $row = $caps[$key] ?? null;
+        if (!is_array($row) || ($row['state'] ?? '') === 'available') {
+            return '';
+        }
+        return '<span class="cap-badge">商用版</span>';
+    }
+
+    /**
+     * 插件管理页：已安装插件、上传安装、卸载。
+     *
+     * @param array<string,mixed> $data
+     * @param array<string,mixed> $ctx
+     */
+    public static function plugins(array $data, array $ctx): string
+    {
+        $plugins = is_array($data['plugins'] ?? null) ? $data['plugins'] : [];
+        $message = (string)($data['message'] ?? '');
+        $csrf = self::e((string)($ctx['csrf'] ?? ''));
+        $rows = '';
+        foreach ($plugins as $plugin) {
+            $name = (string)($plugin['name'] ?? '');
+            $rows .= '<tr><td class="mono">' . self::e($name) . '</td>'
+                . '<td>' . self::e((string)($plugin['version'] ?? '')) . '</td>'
+                . '<td class="mono">' . self::e((string)($plugin['coreVersion'] ?? '')) . '</td>'
+                . '<td><span class="pill ok">已加载</span></td>'
+                . '<td class="right"><form method="post" action="/admin/plugins/remove" class="inline-form"'
+                . ' onsubmit="return confirm(\'确认卸载 ' . self::e($name) . ' ？\')">'
+                . '<input type="hidden" name="_csrf" value="' . $csrf . '">'
+                . '<input type="hidden" name="name" value="' . self::e($name) . '">'
+                . '<button class="btn btn-sm btn-danger" type="submit">卸载</button></form></td></tr>';
+        }
+        if ($rows === '') {
+            $rows = '<tr><td colspan="5"><div class="empty">（未安装插件）</div></td></tr>';
+        }
+        $note = $message !== ''
+            ? '<div class="inline-note ' . (str_starts_with($message, '已') ? 'ok' : 'bad') . '">' . self::e($message) . '</div>'
+            : '';
+        $body = '<div class="page-head"><div><h1 class="page-title">插件</h1>'
+            . '<div class="page-sub">上传厂商签名的插件包；安装与卸载后需重启站点生效</div></div></div>'
+            . $note
+            . '<section class="card"><div class="card-hd"><div><h3 class="card-title">已安装插件</h3></div></div>'
+            . '<div class="table-wrap"><table><thead><tr><th>名称</th><th>版本</th><th>所需核心</th><th>状态</th><th class="right">操作</th></tr></thead>'
+            . '<tbody>' . $rows . '</tbody></table></div></section>'
+            . '<section class="card" style="margin-top:16px"><div class="card-hd"><div><h3 class="card-title">安装插件</h3>'
+            . '<div class="card-sub">.tpkg 包，最大 20MB</div></div></div>'
+            . '<form method="post" action="/admin/plugins/install" enctype="multipart/form-data" class="stack-form">'
+            . '<input type="hidden" name="_csrf" value="' . $csrf . '">'
+            . '<div class="field"><label for="pkg">插件包</label><input id="pkg" type="file" name="pkg" accept=".tpkg" required></div>'
+            . '<button class="btn btn-primary" type="submit">上传并安装</button></form>'
+            . '<p class="hint">重启命令：<code>bin/frampp restart frankenphp</code>（或 systemctl restart 对应服务）。</p></section>';
+        return self::layout('插件', 'plugins', $body, $ctx + ['crumb' => '插件', 'sub' => '签名插件安装与卸载']);
+    }
+
+    public static function layout(string $title, string $active, string $body, array $ctx = []): string
+    {
+        $csrf = self::e($ctx['csrf'] ?? '');
+        $user = self::e($ctx['user'] ?? 'admin');
+        $crumb = self::e($ctx['crumb'] ?? $title);
+        $sub = self::e($ctx['sub'] ?? '');
+        $online = (bool)($ctx['online'] ?? false);
+
+        // 导航按原型分组：观测（总览/监控）、直播（频道/编码参数/服务访问）、系统。
+        $nav = [
+            ['group' => '观测', 'key' => 'dashboard', 'href' => '/', 'label' => '总览', 'icon' => 'grid'],
+            ['group' => '观测', 'key' => 'monitor', 'href' => '/monitor', 'label' => '监控与告警', 'icon' => 'bell'],
+            ['group' => '直播', 'key' => 'channels', 'href' => '/channels', 'label' => '频道', 'icon' => 'list'],
+            ['group' => '直播', 'key' => 'profiles', 'href' => '/profiles', 'label' => '编码参数', 'icon' => 'layers'],
+            ['group' => '直播', 'key' => 'services', 'href' => '/services', 'label' => '服务访问', 'icon' => 'globe'],
+            ['group' => '系统', 'key' => 'system', 'href' => '/system', 'label' => '系统', 'icon' => 'sliders'],
+            ['group' => '系统', 'key' => 'plugins', 'href' => '/plugins', 'label' => '插件', 'icon' => 'layers'],
+        ];
+
+        $navHtml = '';
+        $lastGroup = null;
+        foreach ($nav as $item) {
+            if ($item['group'] !== $lastGroup) {
+                $navHtml .= '<div class="nav-group">' . self::e($item['group']) . '</div>';
+                $lastGroup = $item['group'];
+            }
+            $isActive = $active === $item['key'] ? ' active' : '';
+            $navHtml .= '<a class="nav-item' . $isActive . '" href="' . self::e($item['href']) . '">'
+                . self::icon($item['icon'])
+                . '<span class="nav-label">' . self::e($item['label']) . '</span></a>';
+        }
+
+        // 插件追加的导航项（与核心导航并列，按 group 分组）。
+        foreach ((array)($ctx['navItems'] ?? []) as $item) {
+            if (!is_array($item) || (string)($item['href'] ?? '') === '') {
+                continue;
+            }
+            $group = (string)($item['group'] ?? '');
+            if ($group !== '' && $group !== $lastGroup) {
+                $navHtml .= '<div class="nav-group">' . self::e($group) . '</div>';
+                $lastGroup = $group;
+            }
+            $isActive = $active === (string)($item['key'] ?? '') ? ' active' : '';
+            $navHtml .= '<a class="nav-item' . $isActive . '" href="' . self::e((string)$item['href']) . '">'
+                . self::icon((string)($item['icon'] ?? 'grid'))
+                . '<span class="nav-label">' . self::e((string)($item['label'] ?? '')) . '</span></a>';
+        }
+
+        $caps = (array)($ctx['caps'] ?? []);
+        if (($caps['compat_access']['state'] ?? '') !== 'available') {
+            $navHtml .= '<div class="nav-group">兼容与权限</div>';
+            $navHtml .= '<a class="nav-item cap-lock" data-cap="compat_access" href="#" aria-disabled="true" onclick="return false">'
+                . self::icon('sliders')
+                . '<span class="nav-label">兼容模式与权限</span><span class="cap-badge">商用版</span></a>';
+        }
+
+        $health = $online
+            ? '<span class="health-pill"><span class="dot"></span>服务正常</span>'
+            : '<span class="health-pill warn"><span class="dot"></span>服务异常</span>';
+
+        return '<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="' . $csrf . '">
+<meta name="app-base" content="/admin">
+<title>' . self::e($title) . ' · Live Transcoder</title>
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body data-page="' . self::e($active) . '"' . self::capAttr((array)($ctx['caps'] ?? [])) . '>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">' . self::icon('play') . '</div>
+      <div>
+        <div class="brand-title">Live Transcoder</div>
+        <div class="brand-sub">streaming2026</div>
+      </div>
+    </div>
+    <nav class="nav" aria-label="主导航">
+      <div class="nav-group">控制台</div>
+      ' . $navHtml . '
+    </nav>
+    <div class="sidebar-foot">
+      live-transcoder 0.1<br>
+      <a href="/legacy">兼容模式（旧版界面）</a>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <div class="crumb"><strong>' . $crumb . '</strong><span>' . $sub . '</span></div>
+      <div class="top-actions">
+        ' . $health . '
+        <button class="btn btn-sm" data-action="refresh">刷新</button>
+        <a class="btn btn-sm" href="/account/password">改密</a>
+        <span class="avatar" title="' . $user . '">' . self::e(strtoupper(substr((string)($ctx['user'] ?? 'a'), 0, 1))) . '</span>
+        <form method="post" action="/logout" class="inline-form">
+          <input type="hidden" name="_csrf" value="' . $csrf . '">
+          <button class="btn btn-sm btn-ghost" type="submit">退出</button>
+        </form>
+      </div>
+    </header>
+    <main class="content">' . $body . '</main>
+  </div>
+</div>
+<div class="toast" id="toast" aria-live="polite"></div>
+<div id="modal-root"></div>
+<script src="/assets/app.js"></script>
+</body>
+</html>';
+    }
+
+    public static function login(string $error = '', string $csrf = '', bool $changed = false): string
+    {
+        $errorHtml = $error !== '' ? '<div class="inline-note warn">' . self::e($error) . '</div>' : '';
+        $changedHtml = $changed ? '<div class="inline-note ok">密码已修改，请使用新密码重新登录。</div>' : '';
+        return '<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · Live Transcoder</title>
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body class="login-body">
+  <div class="login-card">
+    <div class="login-brand">
+      <div class="brand-mark">' . self::icon('play') . '</div>
+      <div>
+        <div class="brand-title">Live Transcoder</div>
+        <div class="brand-sub">streaming2026 管理台</div>
+      </div>
+    </div>
+    <p class="login-hint">请输入管理员用户名与密码。账号由命令行 <code>tvatask user:init</code> 初始化，不提供页面自助注册。</p>
+    ' . $changedHtml . $errorHtml . '
+    <form method="post" action="/login" class="stack-form">
+      <input type="hidden" name="_csrf" value="' . self::e($csrf) . '">
+      <div class="field">
+        <label for="username">用户名</label>
+        <input id="username" name="username" type="text" autocomplete="username" autofocus required>
+      </div>
+      <div class="field">
+        <label for="password">密码 <span class="login-help"><details><summary>?</summary><div class="hint">忘记密码可在服务器执行 <code>bin/tvatask user:passwd</code>；守护进程未运行也可用。</div></details></span></label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+      </div>
+      <button class="btn btn-primary btn-block" type="submit">登录</button>
+    </form>
+  </div>
+</body>
+</html>';
+    }
+
+    /**
+     * 修改密码页（新界面，中文）。
+     *
+     * @param array<string,mixed> $ctx
+     */
+    public static function accountPassword(string $error, array $ctx): string
+    {
+        $errorHtml = $error !== '' ? '<div class="inline-note bad">' . self::e($error) . '</div>' : '';
+        $csrf = self::e($ctx['csrf'] ?? '');
+        $body = '
+<div class="page-head">
+  <div><h1 class="page-title">修改密码</h1><div class="page-sub">修改后当前会话失效，需重新登录</div></div>
+  <div class="page-actions"><a class="btn" href="/">返回总览</a></div>
+</div>
+' . $errorHtml . '
+<section class="card" style="max-width:520px">
+  <div class="card-hd"><div><h3 class="card-title">管理员密码</h3><div class="card-sub">至少 8 位；忘记密码可用 CLI 重置</div></div></div>
+  <div class="card-bd">
+    <form method="post" action="/account/password" class="stack-form">
+      <input type="hidden" name="_csrf" value="' . $csrf . '">
+      <div class="field"><label for="current">当前密码</label>
+        <input id="current" name="current" type="password" autocomplete="current-password" required></div>
+      <div class="field"><label for="newpass">新密码</label>
+        <input id="newpass" name="password" type="password" autocomplete="new-password" minlength="8" required></div>
+      <div class="field"><label for="confirm">确认新密码</label>
+        <input id="confirm" name="confirm" type="password" autocomplete="new-password" minlength="8" required></div>
+      <button class="btn btn-primary" type="submit">保存新密码</button>
+    </form>
+  </div>
+</section>';
+        return self::layout('修改密码', 'dashboard', $body, $ctx + ['crumb' => '账户 / 修改密码', 'sub' => '安全']);
+    }
+
+    /**
+     * @param array<string,mixed> $data
+     * @param array<string,mixed> $ctx
+     */
+
+    /**
+     * 授权激活页（未登录可访问；T4-71）。
+     *
+     * @param array<string,mixed> $data
+     */
+    public static function dashboard(array $data, array $ctx): string
+    {
+        $stats = $data['stats'] ?? [];
+        $events = $data['events'] ?? [];
+        $channels = $data['channels'] ?? [];
+
+        $rows = '';
+        foreach (array_slice($channels, 0, 8) as $channel) {
+            $rows .= self::channelRowCompact($channel);
+        }
+        if ($rows === '') {
+            $rows = '<tr><td colspan="5"><div class="empty">还没有频道，创建后会自动出现在这里。</div></td></tr>';
+        }
+
+        $body = '
+<div class="page-head">
+  <div><h1 class="page-title">总览</h1><div class="page-sub">频道状态、任务与最近事件</div></div>
+  <div class="page-actions"><a class="btn" href="/channels">频道列表</a><a class="btn btn-primary" href="/system">系统状态</a></div>
+</div>
+<div class="kpi-grid">
+  <div class="kpi"><div class="kpi-label">频道总数</div><div class="kpi-value">' . (int)($stats['total'] ?? 0) . '</div><div class="kpi-foot">已配置</div></div>
+  <div class="kpi green"><div class="kpi-label">运行中</div><div class="kpi-value">' . (int)($stats['running'] ?? 0) . '</div><div class="kpi-foot">当前运行</div></div>
+  <div class="kpi amber"><div class="kpi-label">降级</div><div class="kpi-value">' . (int)($stats['degraded'] ?? 0) . '</div><div class="kpi-foot">输出异常</div></div>
+  <div class="kpi red"><div class="kpi-label">失败</div><div class="kpi-value">' . (int)($stats['failed'] ?? 0) . '</div><div class="kpi-foot">启动失败或已暂停</div></div>
+  <div class="kpi gray"><div class="kpi-label">已停止</div><div class="kpi-value">' . (int)($stats['stopped'] ?? 0) . '</div><div class="kpi-foot">当前停止</div></div>
+  <div class="kpi"><div class="kpi-label">任务运行</div><div class="kpi-value">' . (int)($stats['tasks_running'] ?? 0) . ' / ' . (int)($stats['tasks_total'] ?? 0) . '</div><div class="kpi-foot">转码任务</div></div>
+</div>
+
+<div class="grid-2">
+  <section class="card">
+    <div class="card-hd"><div><h3 class="card-title">频道概览</h3><div class="card-sub">最高 8 个频道</div></div><a class="btn btn-sm" href="/channels">全部频道</a></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>频道</th><th>状态</th><th>主源</th><th>输出</th><th class="right">操作</th></tr></thead>
+      <tbody>' . $rows . '</tbody>
+    </table></div>
+  </section>
+  <section class="card">
+    <div class="card-hd"><div><h3 class="card-title">最近事件</h3><div class="card-sub">最近 8 条</div></div></div>
+    <div class="card-bd" style="padding-top:4px">' . self::eventList($events, 8) . '</div>
+  </section>
+</div>';
+
+        return self::layout('总览', 'dashboard', $body, $ctx + ['crumb' => '总览', 'sub' => '系统与任务健康']);
+    }
+
+    /**
+     * @param array<string,mixed> $data
+     * @param array<string,mixed> $ctx
+     */
+    public static function channels(array $data, array $ctx): string
+    {
+        $channels = $data['channels'] ?? [];
+        $rows = '';
+        foreach ($channels as $channel) {
+            $name = (string)$channel['name'];
+            $key = self::stateKey((string)$channel['observed']);
+            $outputs = implode(' / ', array_map(
+                static fn (array $output): string => (string)($output['type'] ?: $output['name']),
+                $channel['outputs'] ?? []
+            ));
+            $quality = is_array($channel['quality'] ?? null) ? $channel['quality'] : null;
+            $rows .= '<tr data-status="' . self::e($key) . '" data-quality="' . self::e((string)($quality['state'] ?? 'none')) . '" data-search="' . self::e(strtolower($name . ' ' . ($channel['source'] ?? ''))) . '">'
+                . '<td><a class="name" href="/channels/' . rawurlencode($name) . '">' . self::e($name) . '</a><div class="sub">' . self::e($channel['type']) . '</div></td>'
+                . '<td>' . self::statePill((string)$channel['observed']) . '<div class="sub">' . self::e(self::comboInfo((string)$channel['desired'], (string)$channel['observed'])['text']) . '</div></td>'
+                . '<td>' . self::qualityCell($quality) . '</td>'
+                . '<td><span class="source-url" title="' . self::e($channel['source']) . '">' . self::e($channel['source'] ?: '—') . '</span></td>'
+                . '<td>' . self::e($outputs ?: '—') . '<div class="sub">' . count($channel['outputs'] ?? []) . ' 路输出</div></td>'
+                . '<td class="right"><div class="row-actions">'
+                . self::actionButtons($name, (string)$channel['observed'], (string)$channel['desired'])
+                . '<a class="btn btn-sm" href="/channels/' . rawurlencode($name) . '">详情</a></div></td></tr>';
+        }
+        if ($rows === '') {
+            $rows = '<tr><td colspan="6"><div class="empty">暂无频道</div></td></tr>';
+        }
+
+        $body = '
+<div class="page-head">
+  <div><h1 class="page-title">频道</h1><div class="page-sub">' . count($channels) . ' 个频道 · 实时状态</div></div>
+  <div class="page-actions"><a class="btn btn-primary" href="/channels/new">新建频道</a></div>
+</div>
+<div class="toolbar">
+  <div class="seg" id="status-filter">
+    <button class="active" data-filter="all">全部</button>
+    <button data-filter="running">运行</button>
+    <button data-filter="degraded">降级</button>
+    <button data-filter="failed">失败</button>
+    <button data-filter="stopped">停止</button>
+  </div>
+  <div class="search">
+    ' . self::icon('search') . '
+    <input id="channel-search" type="text" placeholder="搜索频道或源地址">
+  </div>
+</div>
+<section class="card">
+  <div class="table-wrap"><table>
+    <thead><tr><th>频道</th><th>状态</th><th>质量</th><th>主源</th><th>输出</th><th class="right">操作</th></tr></thead>
+    <tbody id="channel-rows">' . $rows . '</tbody>
+  </table></div>
+</section>
+<div class="empty" id="channel-empty" style="display:none">没有匹配的频道</div>';
+
+        $body = '<div class="toolbar">'
+            . self::capLock('batch', '<button class="btn" type="button" disabled>批量切换版本</button>', (array)($ctx['caps'] ?? []))
+            . '</div>' . $body;
+
+        return self::layout('频道', 'channels', $body, $ctx + ['crumb' => '频道', 'sub' => '列表与批量操作']);
+    }
+
+    /**
+     * @param array<string,mixed> $ctx
+     */
+    public static function newChannel(array $ctx): string
+    {
+        $values = [
+            'channel' => '', 'type' => 'transcode', 'enabled' => 'false', 'desc' => '',
+            'inputs' => [['url' => 'rtsp://127.0.0.1/live/new-channel', 'proto' => 'auto', 'priority' => '10']],
+            'outputs' => [['name' => 'hls', 'type' => 'hls', 'profile' => 'h264-720',
+                'target' => '/data/streaming/live-transcoder/new-channel', 'segment' => '2', 'list' => '6']],
+        ];
+        $template = "#type transcode\n#enabled false\n#inputs.0.url rtsp://127.0.0.1/live/new-channel\n#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /data/streaming/live-transcoder/new-channel\n";
+        return self::layout('新建频道', 'channels', self::wizard('new', $values, $template, '', $ctx),
+            $ctx + ['crumb' => '频道 / 新建', 'sub' => '新建与预检']);
+    }
+
+    /**
+     * 编辑频道：与新建共用同一向导，字段从现有 tvlist 回填（支持多输入/多输出）。
+     *
+     * @param array<string,mixed> $info
+     * @param array<string,mixed> $ctx
+     */
+    public static function editChannel(string $name, array $info, array $ctx): string
+    {
+        $raw = (string)($info['raw'] ?? '');
+        $fields = self::wizardArrays($raw);
+        $fields['channel'] = $name;
+        $digest = (string)($info['digest'] ?? '');
+        $caps = (array)($ctx['caps'] ?? []);
+        $hooksCard = '';
+        $lockedCards = [
+            'hooks' => ['运行期钩子', '启动前 / 启动后 / 停止前脚本', '社区版不提供钩子执行。'],
+            'abr' => ['ABR 多码率', '输出档位 / 主从关系', '社区版不支持多档位主从与自适应切换。'],
+            'multi_input' => ['多输入与故障切换', '添加输入 / 角色 / 优先级', '社区版仅支持单输入；多路输入与顺序重试为商用能力。'],
+        ];
+        foreach ($lockedCards as $capKey => [$capTitle, $capSub, $capNote]) {
+            if (($caps[$capKey]['state'] ?? '') === 'available') {
+                continue;
+            }
+            $hooksCard .= '<section class="card" style="margin-top:16px" data-cap="' . self::e($capKey) . '"><div class="card-hd"><div>'
+                . '<h3 class="card-title">' . self::e($capTitle) . '</h3><div class="card-sub">' . self::e($capSub) . '</div></div>'
+                . self::capBadge($capKey, $caps) . '</div>'
+                . '<div class="card-bd"><div class="hint">' . self::e($capNote) . '了解商用版请联系维护方。</div></div></section>';
+        }
+        return self::layout('编辑频道', 'channels', self::wizard('edit', $fields, $raw, $digest, $ctx) . $hooksCard,
+            $ctx + ['crumb' => '频道 / ' . $name . ' / 编辑', 'sub' => '编辑与预检']);
+    }
+
+    /**
+     * 从 tvlist 原文提取向导字段与输入/输出数组。
+     *
+     * @return array{channel:string,type:string,enabled:string,desc:string,inputs:list<array<string,string>>,outputs:list<array<string,string>>}
+     */
+    private static function wizardArrays(string $raw): array
+    {
+        $map = [];
+        $desc = '';
+        foreach (preg_split('/\R/', $raw) ?: [] as $line) {
+            $line = trim($line);
+            if ($line === '') {
+                continue;
+            }
+            if (str_starts_with($line, '//')) {
+                if ($desc === '') {
+                    $desc = trim(substr($line, 2));
+                }
+                continue;
+            }
+            if (!str_starts_with($line, '#')) {
+                continue;
+            }
+            $parts = preg_split('/\s+/', trim(substr($line, 1)), 2) ?: [];
+            if (isset($parts[1])) {
+                $map[trim($parts[0])] = trim($parts[1]);
+            }
+        }
+
+        $inputs = [];
+        $outputs = [];
+        foreach ($map as $key => $value) {
+            if (preg_match('/^inputs\.(\d+)\.(.+)$/', $key, $m) === 1) {
+                $inputs[(int)$m[1]][$m[2]] = $value;
+            } elseif (preg_match('/^outputs\.(\d+)\.(.+)$/', $key, $m) === 1) {
+                $outputs[(int)$m[1]][$m[2]] = $value;
+            }
+        }
+        ksort($inputs);
+        ksort($outputs);
+
+        $inList = [];
+        foreach ($inputs as $row) {
+            $kind = strtolower((string)($row['kind'] ?? 'url')) === 'test' ? 'test' : 'url';
+            $inList[] = [
+                'url' => (string)($row['url'] ?? ''),
+                'proto' => (string)($row['format'] ?? ($row['protocol'] ?? 'auto')),
+                'format' => (string)($row['format'] ?? 'auto'),
+                'role' => (string)($row['role'] ?? 'video'),
+                'rtspTransport' => (string)($row['rtspTransport'] ?? 'tcp'),
+                'bufferSize' => (string)($row['bufferSize'] ?? '0'),
+                'timeout' => (string)($row['timeout'] ?? '0'),
+                'priority' => (string)($row['priority'] ?? '10'),
+                'kind' => $kind,
+                'loop' => filter_var($row['loop'] ?? false, FILTER_VALIDATE_BOOLEAN) ? 'true' : 'false',
+                'pattern' => (string)($row['test.pattern'] ?? 'smptebars'),
+                'size' => (string)($row['test.size'] ?? '1280x720'),
+                'rate' => (string)($row['test.rate'] ?? '25'),
+                'duration' => (string)($row['test.duration'] ?? ''),
+                'audio' => (string)($row['test.audio'] ?? 'sine'),
+                'frequency' => (string)($row['test.frequency'] ?? '1000'),
+                'timecode' => filter_var($row['test.timecode'] ?? true, FILTER_VALIDATE_BOOLEAN) ? 'true' : 'false',
+                'font' => (string)($row['test.fontFile'] ?? ''),
+            ];
+        }
+        $outList = [];
+        foreach ($outputs as $row) {
+            $outList[] = [
+                'name' => (string)($row['name'] ?? ''),
+                'type' => (string)($row['type'] ?? 'hls'),
+                'profile' => (string)($row['profile'] ?? ''),
+                'target' => (string)($row['path'] ?? ($row['url'] ?? '')),
+                'segment' => (string)($row['segment'] ?? '2'),
+                'list' => (string)($row['list'] ?? '6'),
+            ];
+        }
+        if ($inList === []) {
+            $inList[] = [
+                'url' => '', 'proto' => 'auto', 'priority' => '10', 'kind' => 'url', 'loop' => 'false',
+                'pattern' => 'smptebars', 'size' => '1280x720', 'rate' => '25', 'duration' => '',
+                'audio' => 'sine', 'frequency' => '1000', 'timecode' => 'true', 'font' => '',
+            ];
+        }
+        if ($outList === []) {
+            $outList[] = ['name' => 'hls', 'type' => 'hls', 'profile' => '', 'target' => '', 'segment' => '2', 'list' => '6'];
+        }
+
+        $enabled = $map['enabled'] ?? 'false';
+        return [
+            'channel' => '',
+            'type' => $map['type'] ?? 'transcode',
+            'enabled' => in_array(strtolower($enabled), ['true', 'yes', 'on'], true) ? 'true' : 'false',
+            'desc' => $desc,
+            'inputs' => $inList,
+            'outputs' => $outList,
+        ];
+    }
+
+    /**
+     * 新建/编辑共用的 4 步向导（多输入/多输出）。
+     *
+     * @param array<string,mixed> $v
+     */
+    private static function wizard(string $mode, array $v, string $raw, string $digest, array $ctx = []): string
+    {
+        $isEdit = $mode === 'edit';
+        $title = $isEdit ? '编辑频道' : '新建频道';
+        $submitLabel = $isEdit ? '保存并校验' : '创建频道';
+        $action = $isEdit ? 'config-save' : 'create-channel';
+        $hidden = $isEdit
+            ? '<input type="hidden" id="wiz-digest" value="' . self::e($digest) . '">'
+            : '';
+        $nameReadonly = $isEdit ? ' readonly' : '';
+        $profiles = [];
+        foreach ((array)($ctx['profiles'] ?? []) as $profile) {
+            if (is_array($profile) && (string)($profile['name'] ?? '') !== '') {
+                $profiles[] = ['name' => (string)$profile['name'], 'latest' => (int)($profile['latest'] ?? 0)];
+            }
+        }
+        $init = json_encode(
+            ['inputs' => $v['inputs'], 'outputs' => $v['outputs'], 'profiles' => $profiles],
+            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP
+        ) ?: '{"inputs":[],"outputs":[],"profiles":[]}';
+
+        return '
+<div class="page-head">
+  <div><h1 class="page-title">' . $title . '</h1><div class="page-sub">分步填写，保存前可预览与校验</div></div>
+  <div class="page-actions"><a class="btn" href="/channels">返回</a>'
+  . ($isEdit ? '<a class="btn" href="/channels/' . rawurlencode((string)$v['channel']) . '">频道详情</a>' : '') . '</div>
+</div>
+<div class="inline-note">表单会自动生成配置内容；' . ($isEdit ? '保存前会检查配置是否已被他人修改，' : '') . '也可在最后一步直接编辑（高级模式）。</div>
+<section class="card">
+  <div class="card-hd"><div><h3 class="card-title">' . $title . '向导</h3><div class="card-sub">基本信息 → 输入 → 输出 → 预检保存</div></div>
+    <span class="pill info">4 步</span></div>
+  <div class="card-bd">
+    <form id="new-channel-form" data-mode="' . $mode . '" data-digest="' . self::e($digest) . '">
+      ' . $hidden . '
+      <script type="application/json" id="wiz-init">' . $init . '</script>
+      <div class="wizard-steps" id="wizard-steps">
+        <button type="button" class="wizard-step active" data-step="0">1 基本信息</button>
+        <button type="button" class="wizard-step" data-step="1">2 输入</button>
+        <button type="button" class="wizard-step" data-step="2">3 输出</button>
+        <button type="button" class="wizard-step" data-step="3">4 预检保存</button>
+      </div>
+
+      <div class="wizard-pane active" data-pane="0">
+        <div class="form-grid">
+          <div class="field"><label for="new-channel-name">频道名</label>
+            <input id="new-channel-name" name="channel" type="text" value="' . self::e((string)$v['channel']) . '"' . $nameReadonly . ' placeholder="例如 cctv1" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" required></div>
+          <div class="field"><label for="wiz-type">插件类型</label>
+            <select id="wiz-type"><option value="transcode"' . ($v['type'] === 'transcode' ? ' selected' : '') . '>transcode</option><option value="hls"' . ($v['type'] === 'hls' ? ' selected' : '') . '>hls（legacy）</option></select></div>
+          <div class="field"><label for="wiz-enabled">启用状态</label>
+            <select id="wiz-enabled"><option value="false"' . ($v['enabled'] !== 'true' ? ' selected' : '') . '>停用（推荐，创建后手动启动）</option><option value="true"' . ($v['enabled'] === 'true' ? ' selected' : '') . '>启用</option></select></div>
+          <div class="field"><label for="wiz-desc">描述（写入注释，不参与解析）</label>
+            <input id="wiz-desc" type="text" value="' . self::e((string)$v['desc']) . '" placeholder="可选"></div>
+        </div>
+      </div>
+
+      <div class="wizard-pane" data-pane="1">
+        <div id="wiz-inputs"></div>
+        <button type="button" class="btn btn-sm" data-wiz-add="input" style="margin-top:8px">+ 添加输入</button>
+        <div class="inline-note" style="margin-top:12px">支持多个输入（例如独立音频源）。</div>
+      </div>
+
+      <div class="wizard-pane" data-pane="2">
+        <div id="wiz-outputs"></div>
+        <button type="button" class="btn btn-sm" data-wiz-add="output" style="margin-top:8px">+ 添加输出</button>
+        <div id="wiz-merge-preview" class="inline-note" style="margin-top:12px"></div>
+      </div>
+
+      <div class="wizard-pane" data-pane="3">
+        <div class="field" style="margin-bottom:12px"><label for="config-raw">配置内容（可直接编辑）</label>
+          <textarea id="config-raw" name="raw" spellcheck="false" rows="16">' . self::e($raw) . '</textarea></div>
+        <div class="config-actions">
+          <button class="btn" type="button" data-action="validate-config">预检</button>
+          <button class="btn btn-primary" type="button" data-action="' . $action . '">' . $submitLabel . '</button>
+          <span class="hint">' . ($isEdit ? '若配置已被他人修改，保存时会提示冲突' : '预检不会保存；保存前会自动再校验一次') . '</span>
+        </div>
+        <div data-feedback></div>
+      </div>
+
+      <div class="config-actions" id="wizard-nav">
+        <button class="btn" type="button" data-wizard="prev" disabled>上一步</button>
+        <button class="btn btn-primary" type="button" data-wizard="next">下一步</button>
+        <span class="hint">切换步骤时会按当前填写内容重新生成配置</span>
+      </div>
+    </form>
+  </div>
+</section>
+<section class="card" id="tools-card" style="margin-top:16px">
+  <div class="card-hd"><div><h3 class="card-title">从流生成草稿</h3><div class="card-sub">解析节目/流/PID 或抓取网卡 UDP 会话；由服务端执行，结果不自动保存</div></div></div>
+  <div class="card-bd">
+    <div class="form-grid">
+      <div class="field"><label for="tool-probe-target">解析地址</label><input id="tool-probe-target" type="text" placeholder="udp://@239.1.1.1:5000 或本地 .ts 文件"></div>
+      <div class="field"><label for="tool-capture-iface">网卡</label><input id="tool-capture-iface" type="text" placeholder="eth0"></div>
+      <div class="field"><label for="tool-capture-seconds">抓包秒数</label><input id="tool-capture-seconds" type="number" min="5" max="300" value="30"></div>
+    </div>
+    <div class="config-actions">
+      <button class="btn" type="button" data-action="tool-probe">解析流</button>
+      <button class="btn" type="button" data-action="tool-capture">开始抓包</button>
+      <span class="hint" id="tool-hint">需要抓包工具权限；缺少解析工具时会明确提示</span>
+    </div>
+    <div id="tool-result"></div>
+  </div>
+</section>';
+    }
+
+    /**
+     * @param array<string,mixed> $data
+     * @param array<string,mixed> $ctx
+     */
+    public static function channelDetail(array $data, array $ctx): string
+    {
+        $name = (string)$data['name'];
+        $channel = $data['channel'] ?? [];
+        $tab = (string)($data['tab'] ?? 'overview');
+        $observed = (string)($channel['observed_state'] ?? 'STOPPED');
+        $desired = (string)($channel['desired_state'] ?? 'off');
+        $type = (string)($channel['type'] ?? '');
+        $attempts = 0;
+        foreach (($data['tasks'] ?? []) as $task) {
+            $attempts += (int)($task['attempts'] ?? 0);
+        }
+        $combo = self::comboInfo($desired, $observed, $attempts);
+
+        // 原型 10 tab；quality 为现状附加 tab（原型健康页含质量检查），保留以免丢失既有能力。
+        $tabs = [
+            'overview' => '概览',
+            'health' => '健康',
+            'quality' => '质量',
+            'config' => '配置',
+            'sources' => '输入源',
+            'transcode' => '转码',
+            'outputs' => '输出',
+            'runs' => '运行实例',
+            'logs' => '日志',
+            'preview' => '预览',
+            'events' => '事件',
+        ];
+        $tabHtml = '';
+        foreach ($tabs as $key => $label) {
+            $tabHtml .= '<a class="tab' . ($tab === $key ? ' active' : '') . '" href="/channels/' . rawurlencode($name) . '?tab=' . $key . '">' . $label . '</a>';
+        }
+
+        $content = match ($tab) {
+            'health' => self::detailHealth($data),
+            'quality' => self::detailQuality($data),
+            'config' => self::detailConfig($data),
+            'sources' => self::detailSources($data),
+            'transcode' => self::detailTranscode($data),
+            'outputs' => self::detailOutputs($data),
+            'runs' => self::detailRuns($data),
+            'logs' => self::detailLogs($data),
+            'preview' => self::detailPreview($data),
+            'events' => self::detailEvents($data),
+            default => self::detailOverview($data),
+        };
+
+        $body = '
+<div class="detail-head">
+  <div>
+    <div class="detail-title">
+      <a class="btn btn-sm" href="/channels">返回</a>
+      <h1>' . self::e($name) . '</h1>
+      ' . self::statePill($observed) . '
+      <span class="pill ' . $combo['cls'] . '">目标 ' . self::e(self::desiredLabel($desired)) . '</span>
+      <span class="pill info">' . self::e(self::typeLabel($type)) . '</span>
+    </div>
+    <div class="detail-meta">
+      <span>状态 <b>' . self::e($combo['text']) . '</b></span>
+      <span>目标 <b>' . self::e(self::desiredLabel($desired)) . '</b></span>
+      <span>实际 <b>' . self::e(self::stateLabel($observed)) . '</b></span>
+    </div>
+  </div>
+  <div class="page-actions">
+    ' . self::actionButtons($name, $observed, $desired)
+    . '<a class="btn" href="/channels/' . rawurlencode($name) . '/edit">编辑</a>'
+    . '<button class="btn" data-action="quality-check" data-channel="' . self::e($name) . '">质量检查</button>'
+    . '<button class="btn btn-danger" data-action="config-delete" data-channel="' . self::e($name) . '">删除频道</button>'
+    . '</div>
+</div>
+<div class="tabs">' . $tabHtml . '</div>
+<div id="tab-content">' . $content . '</div>';
+
+        return self::layout($name, 'channels', $body, $ctx + ['crumb' => '频道 / ' . $name, 'sub' => $type]);
+    }
+
+    /**
+     * @param array<string,mixed> $data
+     * @param array<string,mixed> $ctx
+     */
+    public static function monitor(array $data, array $ctx): string
+    {
+        $metrics = $data['metrics'] ?? [];
+        $alerts = $data['alerts'] ?? [];
+        $events = $data['events'] ?? [];
+        $channels = $metrics['channels'] ?? [];
+        $tasks = $metrics['tasks'] ?? [];
+        $disk = $metrics['disk'] ?? [];
+        $details = $metrics['details'] ?? [];
+        $daemon = (bool)($metrics['daemon'] ?? false);
+
+        $counts = ['critical' => 0, 'warning' => 0, 'total' => count($alerts)];
+        foreach ($alerts as $alert) {
+            $level = (string)($alert['level'] ?? 'warning');
+            $counts[$level] = ($counts[$level] ?? 0) + 1;
+        }
+
+        $alertRows = '';
+        foreach ($alerts as $alert) {
+            $level = (string)($alert['level'] ?? 'warning');
+            $since = (int)($alert['since'] ?? 0);
+            $alertRows .= '<tr>'
+                . '<td><span class="pill ' . ($level === 'critical' ? 'bad' : 'warn') . '"><span class="dot"></span>' . ($level === 'critical' ? '严重' : '警告') . '</span></td>'
+                . '<td class="mono">' . self::e((string)($alert['rule'] ?? '')) . '</td>'
+                . '<td>' . self::e((string)($alert['target'] ?? '')) . '</td>'
+                . '<td>' . self::e((string)($alert['message'] ?? '')) . '</td>'
+                . '<td class="num">' . self::e($since > 0 ? date('m-d H:i:s', $since) : '—') . '</td>'
+                . '</tr>';
+        }
+        if ($alertRows === '') {
+            $alertRows = '<tr><td colspan="5"><div class="empty">当前无告警，系统运行正常</div></td></tr>';
+        }
+
+        $channelRows = '';
+        foreach ($details as $detail) {
+            $health = is_array($detail['health'] ?? null) ? $detail['health'] : null;
+            $quality = is_array($detail['quality'] ?? null) ? $detail['quality'] : null;
+            $name = (string)($detail['name'] ?? '');
+            $channelRows .= '<tr>'
+                . '<td><a class="name" href="/channels/' . rawurlencode($name) . '">' . self::e($name) . '</a></td>'
+                . '<td>' . self::statePill((string)($detail['observed'] ?? 'STOPPED')) . '</td>'
+                . '<td class="num">' . self::e($health === null ? '—' : round(((int)($health['stall_ms'] ?? 0)) / 1000, 1) . 's') . '</td>'
+                . '<td class="num">' . self::e($health === null || $health['bitrate_kbps'] === null ? '—' : (int)$health['bitrate_kbps'] . ' kbps') . '</td>'
+                . '<td>' . ($quality === null
+                    ? '<span class="pill idle">未检查</span>'
+                    : self::qualityCell([
+                        'state' => (string)($quality['state'] ?? (($quality['ok'] ?? false) ? 'ok' : 'bad')),
+                        'metric' => (string)($quality['metric'] ?? ''),
+                        'value' => $quality['value'] ?? null,
+                        'threshold' => $quality['threshold'] ?? null,
+                        'factor' => $quality['factor'] ?? null,
+                    ])) . '</td>'
+                . '<td class="num">' . self::e($health === null ? '—' : date('m-d H:i:s', (int)($health['at'] ?? 0))) . '</td>'
+                . '</tr>';
+        }
+        if ($channelRows === '') {
+            $channelRows = '<tr><td colspan="6"><div class="empty">暂无频道</div></td></tr>';
+        }
+
+        $diskValue = !empty($disk['available'])
+            ? number_format((int)$disk['free_bytes'] / 1073741824, 1) . ' GB'
+            : '不可用';
+        $diskFoot = !empty($disk['available'])
+            ? '总 ' . number_format((int)$disk['total_bytes'] / 1073741824, 0) . ' GB · 已用 ' . self::e((string)($disk['used_percent'] ?? '')) . '%'
+            : '无法读取磁盘容量';
+
+        $alertKpi = $counts['critical'] > 0 ? 'kpi red' : ($counts['warning'] > 0 ? 'kpi amber' : 'kpi green');
+
+        $host = is_array($metrics['host'] ?? null) ? $metrics['host'] : [];
+        $cpu = is_array($host['cpu'] ?? null) ? $host['cpu'] : [];
+        $mem = is_array($host['memory'] ?? null) ? $host['memory'] : [];
+        $net = is_array($host['network'] ?? null) ? $host['network'] : [];
+        $gpu = is_array($host['gpu'] ?? null) ? $host['gpu'] : [];
+        $fmtBytes = static fn (?int $bytes): string => $bytes === null
+            ? '—'
+            : number_format($bytes / 1073741824, 1) . ' GB';
+        $fmtRate = static fn (?float $rate): string => $rate === null
+            ? '—'
+            : number_format($rate / 1048576, 2) . ' MB/s';
+        $hostCard = static function (string $label, string $value, string $foot, bool $available): string {
+            return '<div class="metric-card"><div class="metric-top"><span>' . self::e($label) . '</span><span>'
+                . ($available ? '实时' : '不可用') . '</span></div>'
+                . '<div class="metric-val" style="font-size:19px">' . self::e($value) . '</div>'
+                . '<div class="res-meta">' . self::e($foot) . '</div></div>';
+        };
+        $hostCards = '<section class="card" style="margin-top:16px"><div class="card-hd"><div><h3 class="card-title">主机资源</h3>'
+            . '<div class="card-sub">CPU / 内存 / 网络 / GPU · 实时采样</div></div></div><div class="card-bd"><div class="monitor-grid">'
+            . $hostCard('CPU', !empty($cpu['available']) ? (string)($cpu['percent'] ?? '—') . '%' : '—',
+                !empty($cpu['available']) ? '逻辑核 ' . (int)($cpu['cores'] ?? 0) : (string)($cpu['reason'] ?? ''), !empty($cpu['available']))
+            . $hostCard('内存', !empty($mem['available']) ? (string)($mem['used_percent'] ?? '—') . '%' : '—',
+                !empty($mem['available']) ? $fmtBytes($mem['available_bytes'] ?? null) . ' 可用 / ' . $fmtBytes($mem['total_bytes'] ?? null) : (string)($mem['reason'] ?? ''), !empty($mem['available']))
+            . $hostCard('网络', !empty($net['available']) ? $fmtRate($net['rx_bytes_per_sec'] ?? null) : '—',
+                !empty($net['available']) ? 'tx ' . $fmtRate($net['tx_bytes_per_sec'] ?? null) : (string)($net['reason'] ?? ''), !empty($net['available']))
+            . $hostCard('GPU', !empty($gpu['available']) ? (string)($gpu['util_percent'] ?? '—') . '%' : '—',
+                !empty($gpu['available']) ? '显存 ' . number_format((float)($gpu['memory_used_mb'] ?? 0)) . ' / ' . number_format((float)($gpu['memory_total_mb'] ?? 0)) . ' MB' : (string)($gpu['reason'] ?? ''), !empty($gpu['available']))
+            . '</div></div></section>';
+
+        // 历史曲线：stall / 码率来自真实健康采样。
+        $series = is_array($data['series'] ?? null) ? $data['series'] : [];
+        $stallSeries = is_array($series['stall'] ?? null) ? $series['stall'] : [];
+        $bitrateSeries = is_array($series['bitrate'] ?? null) ? $series['bitrate'] : [];
+        $chartCards = '<section class="card" style="margin-top:16px"><div class="card-hd"><div><h3 class="card-title">历史曲线</h3>'
+            . '<div class="card-sub">24h 健康采样 · 采样间隔 ' . (int)($data['sample_interval'] ?? 10) . 's · 保留 ' . (int)($data['retention_hours'] ?? 72) . 'h</div></div>'
+            . '<span class="pill info">自动刷新 10s</span></div><div class="card-bd"><div class="grid-2 equal">'
+            . '<div><div class="metric-top"><span>输出停滞（秒）</span><span>全部频道聚合</span></div>'
+            . self::sparkline($stallSeries, '#dc2626') . '</div>'
+            . '<div><div class="metric-top"><span>输出码率（kbps）</span><span>全部频道聚合</span></div>'
+            . self::sparkline($bitrateSeries, '#2563eb') . '</div>'
+            . '</div><div class="inline-note" style="margin-top:12px">主机资源与 GPU 状态按实际采样显示，暂不可用的指标会明确标注。</div></div></section>';
+
+        $body = '
+<div class="page-head">
+  <div><h1 class="page-title">监控与告警</h1><div class="page-sub">告警与运行指标 · 10 秒自动刷新</div></div>
+  <div class="page-actions"><button class="btn btn-primary" data-action="refresh">刷新</button></div>
+</div>
+<div class="kpi-grid">
+  <div class="' . $alertKpi . '"><div class="kpi-label">告警</div><div class="kpi-value">' . (int)$counts['total'] . '</div><div class="kpi-foot">严重 ' . (int)$counts['critical'] . ' · 警告 ' . (int)$counts['warning'] . '</div></div>
+  <div class="kpi ' . ($daemon ? 'green' : 'red') . '"><div class="kpi-label">服务状态</div><div class="kpi-value" style="font-size:18px">' . ($daemon ? '正常' : '异常') . '</div><div class="kpi-foot">' . ($daemon ? '运行中' : '未响应') . '</div></div>
+  <div class="kpi"><div class="kpi-label">运行频道</div><div class="kpi-value">' . (int)($channels['running'] ?? 0) . ' / ' . (int)($channels['total'] ?? 0) . '</div><div class="kpi-foot">降级 ' . (int)($channels['degraded'] ?? 0) . ' · 失败 ' . (int)($channels['failed'] ?? 0) . '</div></div>
+  <div class="kpi"><div class="kpi-label">任务运行</div><div class="kpi-value">' . (int)($tasks['running'] ?? 0) . ' / ' . (int)($tasks['total'] ?? 0) . '</div><div class="kpi-foot">失败 ' . (int)($tasks['failed'] ?? 0) . '</div></div>
+  <div class="kpi ' . (!empty($disk['available']) ? '' : 'amber') . '"><div class="kpi-label">磁盘可用</div><div class="kpi-value" style="font-size:20px">' . self::e($diskValue) . '</div><div class="kpi-foot">' . $diskFoot . '</div></div>
+  <div class="kpi ' . (($metrics['integrity'] ?? '') === 'ok' ? 'green' : 'red') . '"><div class="kpi-label">数据存储</div><div class="kpi-value" style="font-size:18px">' . (($metrics['integrity'] ?? '') === 'ok' ? '正常' : '异常') . '</div><div class="kpi-foot">自动校验</div></div>
+</div>
+' . $hostCards . '
+' . $chartCards . '
+<section class="card" style="margin-top:16px">
+  <div class="card-hd"><div><h3 class="card-title">告警</h3><div class="card-sub">按规则实时评估</div></div><span class="pill ' . ($counts['total'] > 0 ? ($counts['critical'] > 0 ? 'bad' : 'warn') : 'ok') . '">' . (int)$counts['total'] . ' 条</span></div>
+  <div class="table-wrap"><table>
+    <thead><tr><th>级别</th><th>规则</th><th>目标</th><th>说明</th><th class="right">起始</th></tr></thead>
+    <tbody>' . $alertRows . '</tbody>
+  </table></div>
+</section>
+<div class="grid-2" style="margin-top:16px">
+  <section class="card">
+    <div class="card-hd"><div><h3 class="card-title">频道指标</h3><div class="card-sub">最新健康与质量采样</div></div></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>频道</th><th>状态</th><th class="right">停滞</th><th class="right">码率</th><th>质量</th><th class="right">采样时间</th></tr></thead>
+      <tbody>' . $channelRows . '</tbody>
+    </table></div>
+  </section>
+  <section class="card">
+    <div class="card-hd"><div><h3 class="card-title">最近事件</h3><div class="card-sub">最近 12 条</div></div></div>
+    <div class="card-bd" style="padding-top:4px">' . self::eventList($events, 12) . '</div>
+  </section>
+</div>
+' . self::qualityHistoryCard(is_array($data['quality'] ?? null) ? $data['quality'] : []);
+
+        return self::layout('监控', 'monitor', $body, $ctx + ['crumb' => '监控', 'sub' => '告警与运行指标']);
+    }
+
+    /**
+     * 长期质量历史（T4-28）：24h/7d/30d/90d 窗口，断档显示为断点。
+     *
+     * @param array<string,mixed> $quality
+     */
+    private static function qualityHistoryCard(array $quality): string
+    {
+        $window = (string)($quality['window'] ?? '24h');
+        $bucket = (int)($quality['bucket'] ?? 60);
+        $overall = is_array($quality['overall'] ?? null) ? $quality['overall'] : [];
+        $channels = is_array($quality['channels'] ?? null) ? $quality['channels'] : [];
+        $windows = ['24h' => '24 小时', '7d' => '7 天', '30d' => '30 天', '90d' => '90 天'];
+        $links = '';
+        foreach ($windows as $key => $label) {
+            $links .= '<a class="btn btn-sm' . ($key === $window ? ' btn-primary' : '') . '" href="?window=' . $key . '">' . $label . '</a>';
+        }
+        $max = $overall === [] ? null : max($overall);
+        $critical = 0;
+        $bucketCount = 0;
+        foreach ($channels as $points) {
+            foreach ($points as $point) {
+                if (!empty($point['gap'])) {
+                    continue;
+                }
+                $bucketCount++;
+                if (($point['max'] ?? 0) >= 3.0) {
+                    $critical++;
+                }
+            }
+        }
+        $chart = $overall === [] ? '<div class="empty">暂无质量数据</div>' : self::sparkline($overall, '#0ea5e9');
+        $detail = $overall === []
+            ? '<div class="res-meta">还没有聚合样本，运行频道后按 ' . ($bucket === 60 ? '1 分钟' : '1 小时') . '桶记录</div>'
+            : '<div class="res-meta">桶 ' . ($bucket === 60 ? '1 分钟' : '1 小时') . ' · ' . $bucketCount . ' 个桶 · 最高 ' . number_format((float)$max, 2) . '× · 严重桶 ' . $critical . ' 个 · 断档以断点表示</div>';
+        return '<section class="card" style="margin-top:16px" data-cap="quality_history"><div class="card-hd">'
+            . '<div><h3 class="card-title">输出质量历史</h3><div class="card-sub">最高倍数（max factor）</div></div>'
+            . '<div class="page-actions">' . $links . '</div></div>'
+            . '<div class="card-bd">' . $chart . $detail . '</div></section>';
+    }
+
+    /**
+     * @param array<string,mixed> $data
+     * @param array<string,mixed> $ctx
+     */
+    public static function system(array $data, array $ctx): string
+    {
+        $state = $data['state'] ?? [];
+        $capabilities = $data['capabilities'] ?? [];
+        $lease = $state['lease'] ?? null;
+        $leaseText = is_array($lease)
+            ? ((int)($lease['expires_at'] ?? 0) > time() ? '运行中' : '已停止')
+            : '未运行';
+        $available = (bool)($capabilities['available'] ?? false);
+        $paths = $data['paths'] ?? [];
+
+        $pathLabels = [
+            'root' => '程序目录',
+            'config' => '配置目录',
+            'tvlist' => '频道配置目录',
+            'encoding_params' => '编码参数目录',
+            'state' => '数据文件',
+            'logs' => '日志目录',
+            'media' => '媒体目录',
+            'socket' => '通信文件',
+        ];
+        $pathRows = '';
+        foreach ($paths as $key => $value) {
+            if (!is_scalar($value)) {
+                continue;
+            }
+            $label = (string)($pathLabels[(string)$key] ?? (string)$key);
+            $pathRows .= '<div class="k">' . self::e($label) . '</div><div class="v mono">' . self::e($value) . '</div>';
+        }
+        $diagBlock = '<details class="diag"><summary>诊断信息</summary><div class="diag-body"><div class="kv">'
+            . '<div class="k">服务监听地址</div><div class="v mono">' . self::e((string)($data['listen'] ?? '')) . '</div>'
+            . '<div class="k">数据文件</div><div class="v mono">' . self::e((string)($state['path'] ?? '')) . '</div>'
+            . $pathRows
+            . '</div></div></details>';
+
+        $runtime = is_array($data['runtime'] ?? null) ? $data['runtime'] : [];
+        $runtimeField = static function (string $key, string $label, string $hint) use ($runtime): string {
+            return '<div class="field"><label for="rt-' . self::e($key) . '">' . self::e($label) . '</label>'
+                . '<input id="rt-' . self::e($key) . '" data-runtime="' . self::e($key) . '" type="number" value="' . self::e((string)($runtime[$key] ?? '')) . '">'
+                . '<div class="hint">' . self::e($hint) . '</div></div>';
+        };
+
+        $body = '
+<div class="page-head">
+  <div><h1 class="page-title">系统</h1><div class="page-sub">运行状态、参数设置与诊断</div></div>
+</div>
+<div class="stat-row">
+  <div class="stat"><div class="stat-k">频道 / 任务</div><div class="stat-v" style="font-size:15px">' . (int)($state['channels'] ?? 0) . ' / ' . (int)($state['tasks'] ?? 0) . '</div></div>
+  <div class="stat"><div class="stat-k">服务</div><div class="stat-v" style="font-size:15px">' . self::e($leaseText) . '</div></div>
+  <div class="stat"><div class="stat-k">转码能力</div><div class="stat-v" style="font-size:15px">' . ($available ? '<span class="pill ok">可用</span>' : '<span class="pill bad">不可用</span>') . '</div></div>
+  <div class="stat"><div class="stat-k">数据存储</div><div class="stat-v" style="font-size:15px">' . (($state['integrity'] ?? '') === 'ok' ? '正常' : '异常') . '</div></div>
+</div>
+<div class="grid-2 equal">
+  <section class="card">
+    <div class="card-hd"><div><h3 class="card-title">媒体能力</h3><div class="card-sub">探测引擎版本 ' . self::e((string)($capabilities['version'] ?? '—')) . '</div></div></div>
+    <div class="card-bd">
+      <div class="kv">
+        <div class="k">可用</div><div class="v">' . ($available ? '是' : '否') . '</div>
+        <div class="k">错误</div><div class="v">' . self::e((string)($capabilities['error'] ?? '—')) . '</div>
+        <div class="k">编码器</div><div class="v">' . (int)($capabilities['encoders'] ?? 0) . '</div>
+        <div class="k">滤镜</div><div class="v">' . (int)($capabilities['filters'] ?? 0) . '</div>
+        <div class="k">协议</div><div class="v">' . (int)($capabilities['protocols'] ?? 0) . '</div>
+        <div class="k">封装器</div><div class="v">' . (int)($capabilities['muxers'] ?? 0) . '</div>
+      </div>
+    </div>
+  </section>
+  <section class="card">
+    <div class="card-hd"><div><h3 class="card-title">数据存储</h3><div class="card-sub">运行数据</div></div></div>
+    <div class="card-bd"><div class="kv">
+      <div class="k">频道</div><div class="v">' . (int)($state['channels'] ?? 0) . '</div>
+      <div class="k">任务</div><div class="v">' . (int)($state['tasks'] ?? 0) . '</div>
+      <div class="k">校验</div><div class="v">' . (($state['integrity'] ?? '') === 'ok' ? '正常' : '异常') . '</div>
+    </div></div>
+  </section>
+</div>
+<section class="card" style="margin-top:16px">
+  <div class="card-hd"><div><h3 class="card-title">运行设置</h3><div class="card-sub">修改后重新启动服务生效</div></div></div>
+  <div class="card-bd">
+    <div class="form-grid">
+      ' . $runtimeField('tick_ms', '调度周期（毫秒）', '100-60000') . '
+      ' . $runtimeField('max_spawn_per_cycle', '单轮最大拉起数', '0-64，0 表示不自动拉起') . '
+      ' . $runtimeField('log_keep_days', '日志保留天数', '1-365') . '
+      ' . $runtimeField('log_max_bytes_per_channel', '每频道日志上限（字节）', '≥ 1 MiB') . '
+    </div>
+    <div class="config-actions">
+      <button class="btn btn-primary" data-action="save-settings">保存设置</button>
+      <span class="hint">修改后重新启动服务生效</span>
+    </div>
+  </div>
+</section>
+<section class="card" style="margin-top:16px">
+  <div class="card-hd"><div><h3 class="card-title">诊断</h3><div class="card-sub">排查用信息，日常操作无需关注</div></div></div>
+  <div class="card-bd">' . $diagBlock . '</div>
+</section>';
+
+        $caps = (array)($ctx['caps'] ?? []);
+        $availableCaps = 0;
+        foreach ($caps as $capRow) {
+            if (is_array($capRow) && ($capRow['state'] ?? '') === 'available') {
+                $availableCaps++;
+            }
+        }
+        $body .= '<section class="card" style="margin-top:16px"><div class="card-hd"><div>'
+            . '<h3 class="card-title">版本与能力</h3>'
+            . '<div class="card-sub">' . self::e(\Streaming\Kernel\Edition::value() === 'enterprise' ? '商用版' : '社区版')
+            . ' · 已启用 ' . $availableCaps . ' 项商用能力</div></div></div>'
+            . '<p class="hint">GPU 硬件编码、ABR 多码率、多输入故障切换、图片/动态水印、发布模式与访问策略、运行期钩子、质量历史与故障快照、批量操作、兼容模式与权限，均为商用能力；了解商用版请联系维护方。</p></section>';
+
+        return self::layout('系统', 'system', $body, $ctx + ['crumb' => '系统', 'sub' => '运行状态与诊断']);
+    }
+
+    /**
+     * 编码参数页：展示真实参数与引用关系，并提供新建/新版本/切换版本/删除（写走控制面）。
+     *
+     * @param array<string,mixed> $data
+     * @param array<string,mixed> $ctx
+     */
+    public static function profiles(array $data, array $ctx): string
+    {
+        $profiles = $data['profiles'] ?? [];
+        $gpuLabels = ['verified' => '已实测', 'detected' => '已检测·未验证', 'absent' => '不可用', 'unknown' => '未检测'];
+        $rows = '';
+        foreach ($profiles as $profile) {
+            $gpu = (string)($profile['gpuState'] ?? 'none');
+            $gpuPill = $gpu === 'none'
+                ? '<span class="pill idle">CPU</span>'
+                : '<span class="pill ' . ($gpu === 'detected' ? 'warn' : ($gpu === 'absent' ? 'bad' : 'ok')) . '">'
+                    . self::e((string)($profile['hw']['vendorLabel'] ?? $profile['hw']['vendor'] ?? $gpu)) . ' · ' . self::e($gpuLabels[$gpu] ?? $gpu) . '</span>';
+            $refs = [];
+            foreach (($profile['usedBy'] ?? []) as $ref) {
+                $refs[] = self::e(($ref['channel'] ?? '') . '/' . ($ref['output'] ?? '') . '@' . ($ref['reference'] ?? ''));
+            }
+            $id = (string)($profile['id'] ?? '');
+            $watermark = is_array($profile['watermark'] ?? null) ? $profile['watermark'] : [];
+            $wmCount = 0;
+            if (!empty($watermark['enabled'])) {
+                $wmCount = is_array($watermark['items'] ?? null) && $watermark['items'] !== []
+                    ? count($watermark['items'])
+                    : (count((array)($watermark['files'] ?? [])) > 0 ? 1 : 0);
+            }
+            $video = $profile['video'] ?? [];
+            $detail = trim((string)($video['preset'] ?? ''));
+            if (trim((string)($video['profile'] ?? '')) !== '') {
+                $detail .= ($detail !== '' ? ' · ' : '') . (string)$video['profile'];
+            }
+            if (trim((string)($video['rateControl'] ?? '')) !== '') {
+                $detail .= ($detail !== '' ? ' · ' : '') . (string)$video['rateControl'];
+            }
+            $rows .= '<tr>'
+                . '<td><span class="name">' . self::e($profile['name'] ?? '') . '</span><div class="sub">' . self::e($id . '@v' . ($profile['version'] ?? 1)) . '</div></td>'
+                . '<td>' . self::e(($video['codec'] ?? '—')) . ($detail !== '' ? '<div class="sub">' . self::e($detail) . '</div>' : '') . '</td>'
+                . '<td>' . self::e(($video['resolution'] ?? '—') . ' · ' . ($video['bitrate'] ?? '—')) . '</td>'
+                . '<td>' . self::e(($profile['audio']['codec'] ?? '—') . ' ' . ($profile['audio']['bitrate'] ?? '')) . '</td>'
+                . '<td>' . $gpuPill . '</td>'
+                . '<td>' . ($wmCount > 0 ? '<span class="pill info">' . $wmCount . ' 项</span>' : '<span class="pill idle">无</span>') . '</td>'
+                . '<td>' . ($refs !== [] ? '<div class="chips"><span class="chip">' . implode('</span><span class="chip">', $refs) . '</span></div>' : '<span class="pill idle">无引用</span>') . '</td>'
+                . '<td>' . (!empty($profile['available']) ? '<span class="pill ok">可用</span>' : '<span class="pill bad">不可用</span>') . '</td>'
+                . '<td class="right"><div class="row-actions">'
+                . '<button class="btn btn-sm" data-action="profile-version" data-profile="' . self::e($id) . '">新版本</button>'
+                . '<button class="btn btn-sm" data-action="profile-assign" data-profile="' . self::e($id) . '">切换版本</button>'
+                . '<button class="btn btn-sm btn-danger" data-action="profile-delete" data-profile="' . self::e($id) . '">删除</button>'
+                . '</div></td>'
+                . '</tr>';
+        }
+        if ($rows === '') {
+            $rows = '<tr><td colspan="9"><div class="empty">还没有编码参数</div></td></tr>';
+        }
+
+        $init = json_encode(
+            ['profiles' => $profiles, 'channels' => $data['channels'] ?? [], 'catalog' => $data['catalog'] ?? []],
+            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP
+        ) ?: '{"profiles":[],"channels":[],"catalog":{}}';
+
+        $body = '<div class="page-head">'
+            . '<div><h1 class="page-title">编码参数</h1><div class="page-sub">' . count($profiles) . ' 个参数 · GPU 参数 ' . (int)($data['gpuCount'] ?? 0) . ' 个 · 修改会生成新版本</div></div>'
+            . '<div class="page-actions"><button class="btn btn-primary" data-action="profile-new">新建编码参数</button></div>'
+            . '</div>'
+            . '<script type="application/json" id="profiles-init">' . $init . '</script>'
+            . '<div class="kpi-grid" style="grid-template-columns:repeat(4,minmax(0,1fr))">'
+            . '<div class="kpi"><div class="kpi-label">参数总数</div><div class="kpi-value">' . count($profiles) . '</div><div class="kpi-foot">可复用的编码设置</div></div>'
+            . '<div class="kpi green"><div class="kpi-label">GPU 参数</div><div class="kpi-value">' . (int)($data['gpuCount'] ?? 0) . '</div><div class="kpi-foot">按当前机器能力标注</div></div>'
+            . '<div class="kpi"><div class="kpi-label">被引用输出</div><div class="kpi-value">' . array_sum(array_map(static fn ($p): int => count($p['usedBy'] ?? []), $profiles)) . '</div><div class="kpi-foot">被频道引用</div></div>'
+            . '<div class="kpi gray"><div class="kpi-label">版本</div><div class="kpi-value" style="font-size:18px">名称@版本</div><div class="kpi-foot">已有频道继续使用原版本</div></div>'
+            . '</div>'
+            . '<section class="card"><div class="card-hd"><div><h3 class="card-title">参数列表</h3><div class="card-sub">按名称与版本管理 · 正在使用的参数不能删除</div></div></div>'
+            . '<div class="table-wrap"><table><thead><tr><th>参数</th><th>视频</th><th>分辨率/码率</th><th>音频</th><th>GPU</th><th>水印</th><th>被引用</th><th>状态</th><th class="right">操作</th></tr></thead><tbody>' . $rows . '</tbody></table></div></section>';
+
+        return self::layout('编码参数', 'profiles', $body, $ctx + ['crumb' => '编码参数', 'sub' => '命名参数 · 版本与引用']);
+    }
+
+    /**
+     * 服务访问页：展示/编辑发布入口（config/publish.json），并提供 IP 访问测试。
+     * 规则实际下发依赖 frampp caddy-access，页面明确标注未接入。
+     *
+     * @param array<string,mixed> $data
+     * @param array<string,mixed> $ctx
+     */
+    public static function services(array $data, array $ctx): string
+    {
+        $services = $data['services'] ?? [];
+        $modeLabel = static fn (string $mode): string => match ($mode) {
+            'frampp-subpath' => 'frampp 子路径',
+            'dedicated-port' => '独立端口',
+            'none' => '不发布',
+            default => $mode,
+        };
+        $listText = static function (mixed $value): string {
+            if (is_array($value)) {
+                return implode(', ', array_map('strval', $value));
+            }
+            return (string)$value;
+        };
+        $rows = '';
+        foreach ($services as $service) {
+            $status = (string)($service['status'] ?? 'disabled');
+            $statusPill = match ($status) {
+                'active' => '<span class="pill ok"><span class="dot"></span>active</span>',
+                'error' => '<span class="pill bad"><span class="dot"></span>error</span>',
+                'pending' => '<span class="pill warn"><span class="dot"></span>pending</span>',
+                default => '<span class="pill idle"><span class="dot"></span>disabled</span>',
+            };
+            $id = (string)($service['id'] ?? '');
+            $rows .= '<tr>'
+                . '<td><span class="name">' . self::e($service['channel'] ?? '') . '</span><div class="sub">' . self::e($service['output'] ?? '') . '</div></td>'
+                . '<td><span class="pill ' . (($service['kind'] ?? '') === 'DASH' ? 'info' : 'idle') . '">' . self::e($service['kind'] ?? '') . '</span></td>'
+                . '<td>' . self::e($modeLabel((string)($service['mode'] ?? ''))) . '<div class="sub">' . self::e((string)($service['path'] ?? ($service['port'] ?? ''))) . '</div></td>'
+                . '<td><span class="source-url" title="' . self::e($service['url'] ?? '') . '">' . self::e($service['url'] ?? '') . '</span></td>'
+                . '<td><span class="pill idle">' . self::e((string)($service['access'] ?? '')) . '</span>'
+                . ((string)($service['access'] ?? '') === 'custom'
+                    ? '<div class="sub">allow ' . self::e($listText($service['allow'] ?? '')) . ' / deny ' . self::e($listText($service['deny'] ?? '')) . '</div>'
+                    : '') . '</td>'
+                . '<td>' . $statusPill . self::probeMeta($service) . '</td>'
+                . '<td class="right"><div class="row-actions">'
+                . ($id !== '' ? '<button class="btn btn-sm" data-action="publish-edit" data-publish="' . self::e($id) . '">编辑</button>'
+                    . '<button class="btn btn-sm btn-danger" data-action="publish-delete" data-publish="' . self::e($id) . '">删除</button>' : '')
+                . '</div></td>'
+                . '</tr>';
+        }
+        if ($rows === '') {
+            $rows = '<tr><td colspan="7"><div class="empty">还没有 HLS/DASH 输出可发布</div></td></tr>';
+        }
+
+        $init = json_encode(
+            ['services' => $services, 'channels' => $data['channels'] ?? []],
+            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP
+        ) ?: '{"services":[],"channels":[]}';
+        $source = (string)($data['source'] ?? 'derived');
+        $sourceLabel = $source === 'publish.json' ? '发布配置' : '频道输出';
+
+        $body = '<div class="page-head">'
+            . '<div><h1 class="page-title">服务访问</h1><div class="page-sub">' . count($services) . ' 个入口 · HLS/DASH 静态发布 · 来源 ' . self::e($sourceLabel) . '</div></div>'
+            . '<div class="page-actions"><button class="btn btn-primary" data-action="publish-new">新建访问入口</button></div>'
+            . '</div>'
+            . '<script type="application/json" id="publish-init">' . $init . '</script>'
+            . '<div class="kpi-grid" style="grid-template-columns:repeat(4,minmax(0,1fr))">'
+            . '<div class="kpi"><div class="kpi-label">入口</div><div class="kpi-value">' . count($services) . '</div><div class="kpi-foot">HLS / DASH</div></div>'
+            . '<div class="kpi green"><div class="kpi-label">已发布</div><div class="kpi-value">' . (int)($data['active'] ?? 0) . '</div><div class="kpi-foot">探针通过</div></div>'
+            . '<div class="kpi"><div class="kpi-label">独立端口</div><div class="kpi-value">' . (int)($data['ports'] ?? 0) . '</div><div class="kpi-foot">静态文件服务</div></div>'
+            . '<div class="kpi gray"><div class="kpi-label">异常</div><div class="kpi-value">' . (int)($data['errors'] ?? 0) . '</div><div class="kpi-foot">探针失败</div></div>'
+            . '</div>'
+            . '<div class="inline-note">状态来自本机真实探针：HTTP 可访问 + 本地切片新鲜度。规则下发在下一阶段接入。</div>'
+            . '<section class="card"><div class="card-hd"><div><h3 class="card-title">发布入口</h3><div class="card-sub">输出目录 → frampp 子路径或独立端口</div></div></div>'
+            . '<div class="table-wrap"><table><thead><tr><th>频道/输出</th><th>类型</th><th>模式</th><th>访问 URL</th><th>访问策略</th><th>状态</th><th class="right">操作</th></tr></thead><tbody>' . $rows . '</tbody></table></div></section>'
+            . '<section class="card" style="margin-top:16px" data-cap="publish_modes"><div class="card-hd"><div><h3 class="card-title">访问测试</h3><div class="card-sub">deny 优先 · IPv4/CIDR</div></div></div>'
+            . '<div class="card-bd"><div class="form-grid">'
+            . '<div class="field"><label>客户端 IP</label><input id="pub-test-ip" type="text" placeholder="10.1.2.9"></div>'
+            . '<div class="field"><label>策略</label><select id="pub-test-policy"><option value="public">public</option><option value="intranet" selected>intranet</option><option value="custom">custom</option></select></div>'
+            . '<div class="field"><label>allow（逗号分隔）</label><input id="pub-test-allow" type="text" placeholder="10.0.0.0/8"></div>'
+            . '<div class="field"><label>deny（优先）</label><input id="pub-test-deny" type="text" placeholder="10.1.2.0/24"></div>'
+            . '</div><div class="config-actions"><button class="btn" data-action="publish-test">测试</button>'
+            . '<span class="hint" id="pub-test-result">输入 IP 测试是否被允许</span></div></div></section>';
+
+        return self::layout('服务访问', 'services', $body, $ctx + ['crumb' => '服务访问', 'sub' => 'HLS/DASH 发布与访问控制']);
+    }
+
+    /**
+     * 发布入口探针结果（状态/原因/HTTP/延迟/时间）。
+     *
+     * @param array<string,mixed> $service
+     */
+    private static function probeMeta(array $service): string
+    {
+        $probe = is_array($service['probe'] ?? null) ? $service['probe'] : null;
+        if ($probe === null) {
+            return '';
+        }
+        $parts = [(string)($probe['reason'] ?? '')];
+        if (!empty($probe['http_status'])) {
+            $parts[] = 'HTTP ' . (int)$probe['http_status'];
+        }
+        if (($probe['latency_ms'] ?? null) !== null) {
+            $parts[] = (int)$probe['latency_ms'] . 'ms';
+        }
+        if (!empty($probe['probed_at'])) {
+            $parts[] = date('H:i:s', (int)$probe['probed_at']);
+        }
+        return '<div class="sub">' . self::e(implode(' · ', array_filter($parts))) . '</div>';
+    }
+
+    /**
+     * @param array<string,mixed> $data
+     */
+    private static function detailOverview(array $data): string
+    {
+        $name = (string)$data['name'];
+        $channel = $data['channel'] ?? [];
+        $config = $data['config'] ?? [];
+        $tasks = $data['tasks'] ?? [];
+        $plan = $data['plan'] ?? null;
+
+        $taskRows = '';
+        foreach ($tasks as $task) {
+            $taskRows .= '<tr>'
+                . '<td><span class="name">' . self::e($task['role'] ?? '') . '</span><div class="sub">' . self::e($task['id'] ?? '') . '</div></td>'
+                . '<td>' . self::statePill((string)($task['state'] ?? '')) . '</td>'
+                . '<td class="num">' . self::e($task['pid'] ?? '—') . '</td>'
+                . '<td class="num">' . (int)($task['attempts'] ?? 0) . '</td>'
+                . '</tr>';
+        }
+        if ($taskRows === '') {
+            $taskRows = '<tr><td colspan="4"><div class="empty">还没有任务，启动频道后生成</div></td></tr>';
+        }
+
+        $planHtml = $plan !== null
+            ? '<div class="kv">'
+                . '<div class="k">类型</div><div class="v">' . self::e(self::typeLabel((string)($plan['kind'] ?? ''))) . '</div>'
+                . '<div class="k">进程</div><div class="v">' . count($plan['processes'] ?? []) . '</div>'
+                . '</div>'
+            : '<div class="inline-note warn">' . self::e((string)($data['plan_error'] ?? '无法生成计划')) . '</div>';
+
+        return '
+<div class="stat-row">
+  <div class="stat"><div class="stat-k">目标 / 实际</div><div class="stat-v" style="font-size:15px">' . self::e(self::desiredLabel((string)($channel['desired_state'] ?? ''))) . ' / ' . self::e(self::stateLabel((string)($channel['observed_state'] ?? ''))) . '</div></div>
+  <div class="stat"><div class="stat-k">输入</div><div class="stat-v">' . count($config['inputs'] ?? []) . '</div></div>
+  <div class="stat"><div class="stat-k">输出</div><div class="stat-v">' . count($config['outputs'] ?? []) . '</div></div>
+  <div class="stat"><div class="stat-k">任务</div><div class="stat-v">' . count($tasks) . '</div></div>
+</div>
+<div class="grid-2">
+  <section class="card">
+    <div class="card-hd"><div><h3 class="card-title">任务</h3><div class="card-sub">运行状态</div></div></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>角色</th><th>状态</th><th class="right">PID</th><th class="right">尝试</th></tr></thead>
+      <tbody>' . $taskRows . '</tbody>
+    </table></div>
+  </section>
+  <section class="card">
+    <div class="card-hd"><div><h3 class="card-title">计划</h3><div class="card-sub">保存前预览</div></div><a class="btn btn-sm" href="/channels/' . rawurlencode($name) . '?tab=config">查看配置</a></div>
+    <div class="card-bd">' . $planHtml . '</div>
+  </section>
+</div>
+<section class="card" style="margin-top:16px">
+  <div class="card-hd"><div><h3 class="card-title">最近事件</h3><div class="card-sub">' . self::e($name) . '</div></div></div>
+  <div class="card-bd" style="padding-top:4px">' . self::eventList($data['events'] ?? [], 10) . '</div>
+</section>';
+    }
+
+    /**
+     * @param array<string,mixed> $data
+     */
+    private static function detailHealth(array $data): string
+    {
+        $health = $data['health'] ?? [];
+        $latest = $health['latest'] ?? null;
+        $samples = $health['samples'] ?? [];
+        $stall = array_map(static fn (array $row): float => ((int)($row['stall_ms'] ?? 0)) / 1000, $samples);
+        $current = is_array($latest) ? (((int)($latest['stall_ms'] ?? 0)) / 1000) . 's' : '—';
+
+        $rows = '';
+        foreach (array_slice(array_reverse($samples), 0, 20) as $sample) {
+            $rows .= '<tr><td class="num">' . self::e(date('m-d H:i:s', (int)($sample['at'] ?? 0))) . '</td>'
+                . '<td class="num">' . ((int)($sample['stall_ms'] ?? 0)) . ' ms</td>'
+                . '<td>' . self::statePill((string)($sample['state'] ?? '')) . '</td>'
+                . '<td class="right num">' . self::e($sample['bitrate_kbps'] ?? '—') . '</td></tr>';
+        }
+        if ($rows === '') {
+            $rows = '<tr><td colspan="4"><div class="empty">暂无健康采样</div></td></tr>';
+        }
+
+        $quality = is_array($data['quality_eval'] ?? null) ? $data['quality_eval'] : null;
+        $qSamples = is_array($data['quality_metric_samples'] ?? null) ? $data['quality_metric_samples'] : [];
+        $factors = [];
+        foreach ($qSamples as $sample) {
+            if (isset($sample['factor']) && $sample['factor'] !== null) {
+                $factors[] = round((float)$sample['factor'], 2);
+            }
+        }
+        $qualityCard = self::qualityCard($quality, $factors);
+
+        return $qualityCard . '
+<div class="grid-2 equal">
+  <section class="card">
+    <div class="card-hd"><div><h3 class="card-title">24 小时停滞</h3><div class="card-sub">运行采样</div></div><span class="pill ok">当前 ' . self::e($current) . '</span></div>
+    <div class="card-bd">' . self::sparkline($stall, '#dc2626') . '<div class="res-meta">依据播放列表与最新切片时间判断，超过阈值视为异常</div></div>
+  </section>
+  <section class="card">
+    <div class="card-hd"><div><h3 class="card-title">最近采样</h3><div class="card-sub">' . count($samples) . ' 条（24h）</div></div></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>时间</th><th>停滞</th><th>状态</th><th class="right">码率</th></tr></thead>
+      <tbody>' . $rows . '</tbody>
+    </table></div>
+  </section>
+</div>';
+    }
+
+    /**
+     * @param array<string,mixed> $data
+     */
+    private static function detailQuality(array $data): string
+    {
+        $quality = $data['quality'] ?? [];
+        $latest = $quality['latest'] ?? null;
+        $samples = $quality['samples'] ?? [];
+        $checks = is_array($latest['checks'] ?? null) ? $latest['checks'] : [];
+
+        $checkRows = '';
+        foreach ($checks as $check) {
+            $ok = (bool)($check['ok'] ?? false);
+            $checkRows .= '<tr><td>' . self::e($check['name'] ?? '') . '</td>'
+                . '<td>' . ($ok ? '<span class="pill ok"><span class="dot"></span>通过</span>' : '<span class="pill bad"><span class="dot"></span>异常</span>') . '</td>'
+                . '<td class="hint">' . self::e($check['detail'] ?? '') . '</td></tr>';
+        }
+        if ($checkRows === '') {
+            $checkRows = '<tr><td colspan="3"><div class="empty">还没有质量检查结果</div></td></tr>';
+        }
+
+        $history = '';
+        foreach (array_slice(array_reverse($samples), 0, 20) as $sample) {
+            $history .= '<tr><td class="num">' . self::e(date('m-d H:i:s', (int)($sample['at'] ?? 0))) . '</td>'
+                . '<td>' . (!empty($sample['ok']) ? '<span class="pill ok">通过</span>' : '<span class="pill bad">异常</span>') . '</td>'
+                . '<td class="hint">' . self::e($sample['detail'] ?? '') . '</td></tr>';
+        }
+        if ($history === '') {
+            $history = '<tr><td colspan="3"><div class="empty">暂无历史</div></td></tr>';
+        }
+
+        return '
+<div class="inline-note">质量检查会读取最新切片，检查流是否存在、时间戳、解码错误与切片完整性；点击右上角“质量检查”可立即执行。</div>
+<div class="grid-2 equal">
+  <section class="card">
+    <div class="card-hd"><div><h3 class="card-title">最新检查</h3><div class="card-sub">' . self::e((string)($latest['output'] ?? '')) . '</div></div>'
+        . (is_array($latest) ? (!empty($latest['ok']) ? '<span class="pill ok">通过</span>' : '<span class="pill bad">异常</span>') : '') . '</div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>检查</th><th>结果</th><th>详情</th></tr></thead>
+      <tbody>' . $checkRows . '</tbody>
+    </table></div>
+  </section>
+  <section class="card">
+    <div class="card-hd"><div><h3 class="card-title">历史</h3><div class="card-sub">最近 20 次</div></div></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>时间</th><th>结果</th><th>详情</th></tr></thead>
+      <tbody>' . $history . '</tbody>
+    </table></div>
+  </section>
+</div>';
+    }
+
+    /**
+     * @param array<string,mixed> $data
+     */
+    private static function detailConfig(array $data): string
+    {
+        $name = (string)$data['name'];
+        $config = $data['config'] ?? [];
+        $plan = $data['plan'] ?? null;
+        $raw = (string)($config['raw'] ?? '');
+        $digest = (string)($config['digest'] ?? '');
+        $exists = (bool)($config['exists'] ?? false);
+
+        $warnings = '';
+        foreach (($plan['warnings'] ?? []) as $warning) {
+            $warnings .= '<div class="inline-note warn">' . self::e(($warning['code'] ?? 'warning') . ': ' . ($warning['message'] ?? json_encode($warning, JSON_UNESCAPED_UNICODE))) . '</div>';
+        }
+
+        $processSummary = '';
+        $processDiag = '';
+        foreach (($plan['processes'] ?? []) as $index => $process) {
+            $role = (string)($process['role'] ?? '');
+            $command = is_array($process[ApiKeys::ARGV] ?? null) ? $process[ApiKeys::ARGV] : [];
+            $processSummary .= '<span class="chip">' . self::e($role !== '' ? $role : '进程 ' . ($index + 1)) . '</span>';
+            $processDiag .= '<div class="source-item"><div class="source-main">'
+                . '<div class="source-url">[' . self::e($role) . '] ' . self::e(implode(' ', array_map('strval', $command))) . '</div>'
+                . '<div class="source-meta">labels: ' . self::e(json_encode($process['labels'] ?? [], JSON_UNESCAPED_UNICODE)) . '</div>'
+                . '</div></div>';
+        }
+        if ($processSummary === '') {
+            $processSummary = '<div class="empty">' . self::e((string)($data['plan_error'] ?? '无法生成计划')) . '</div>';
+        }
+        $diagBlock = $processDiag !== ''
+            ? '<details class="diag"><summary>诊断信息（进程 argv / labels）</summary><div class="diag-body">' . $processDiag . '</div></details>'
+            : '';
+
+        return '
+<div class="inline-note">
+  <div style="flex:1">保存前会校验配置并预览转码计划；若配置已被他人修改，会提示冲突。</div>
+</div>
+' . $warnings . '
+<div class="grid-2">
+  <section class="card">
+    <div class="card-hd"><div><h3 class="card-title">配置</h3><div class="card-sub">频道配置</div></div></div>
+    <div class="card-bd">
+      <form id="config-form" data-channel="' . self::e($name) . '" data-digest="' . self::e($digest) . '">
+        <details class="diag"><summary>高级模式：原始配置</summary><div class="diag-body">
+          <textarea id="config-raw" name="raw" spellcheck="false" rows="24">' . self::e($raw) . '</textarea>
+        </div></details>
+        <div class="config-actions">
+          <button class="btn" type="button" data-action="validate-config" data-channel="' . self::e($name) . '">预检</button>
+          <button class="btn btn-primary" type="button" data-action="config-save" data-channel="' . self::e($name) . '">保存并校验</button>
+          <span class="hint">' . ($exists ? '已存在' : '新建') . ' · Ctrl/Cmd + S 保存</span>
+        </div>
+        <div id="config-feedback"></div>
+      </form>
+    </div>
+  </section>
+  <section class="card">
+    <div class="card-hd"><div><h3 class="card-title">计划预览</h3><div class="card-sub">保存前预览</div></div>'
+        . ($plan !== null ? '<span class="pill info">' . self::e(self::typeLabel((string)($plan['kind'] ?? ''))) . ' · ' . count($plan['processes'] ?? []) . ' 个进程</span>' : '')
+        . '</div>
+    <div class="card-bd"><div class="chips">' . $processSummary . '</div>' . $diagBlock . '</div>
+  </section>
+</div>';
+    }
+
+    /**
+     * 输入源：数据来自 tvlist inputs；探测字段尚未落地，明确标注「—」，不伪造。
+     *
+     * @param array<string,mixed> $data
+     */
+    private static function detailSources(array $data): string
+    {
+        $sources = $data['sources'] ?? [];
+        $rows = '';
+        foreach ($sources as $source) {
+            $rows .= '<div class="source-item">'
+                . '<span class="pill ' . ($source['state'] === 'HEALTHY' ? 'ok' : 'idle') . '"><span class="dot"></span>' . self::e($source['state']) . '</span>'
+                . '<div class="source-main">'
+                . '<div class="source-url" title="' . self::e($source['url']) . '">' . self::e($source['url']) . '</div>'
+                . '<div class="source-meta">' . self::e($source['id'] . ' · ' . $source['role'] . ' · 优先级 ' . $source['priority'] . ' · ' . $source['proto']) . '</div>'
+                . '<div class="source-meta">探测 ' . self::e($source['probe']) . ' · 耗时 ' . self::e($source['probe_ms'] === null ? '—' : $source['probe_ms'] . 'ms') . ' · 失败 ' . (int)$source['failures'] . ' 次</div>'
+                . '</div></div>';
+        }
+        if ($rows === '') {
+            $rows = '<div class="empty">该频道没有配置输入源</div>';
+        }
+        return '<section class="card"><div class="card-hd"><div><h3 class="card-title">源池</h3><div class="card-sub">按配置顺序 · 主源优先</div></div>'
+            . '<span class="pill info">' . count($sources) . ' 个源</span></div>'
+            . '<div class="card-bd">' . $rows . '</div></section>';
+    }
+
+    /**
+     * 转码：展示 plan 的进程/输出与合并单元，数据来自真实 dry-run。
+     *
+     * @param array<string,mixed> $data
+     */
+    private static function detailTranscode(array $data): string
+    {
+        $plan = is_array($data['plan'] ?? null) ? $data['plan'] : null;
+        $processes = is_array($plan['processes'] ?? null) ? $plan['processes'] : [];
+        $meta = is_array($plan['meta'] ?? null) ? $plan['meta'] : [];
+        $units = is_array($meta['merge_units'] ?? null) ? $meta['merge_units'] : [];
+        $rows = '';
+        $diag = '';
+        foreach ($processes as $index => $process) {
+            $role = (string)($process['role'] ?? '');
+            $command = is_array($process[ApiKeys::ARGV] ?? null) ? $process[ApiKeys::ARGV] : [];
+            $rows .= '<div class="source-item"><div class="source-main">'
+                . '<div style="font-weight:700;font-size:12.5px">U' . ($index + 1) . ' · ' . self::e($role) . '</div>'
+                . '<div class="source-meta">转码进程</div>'
+                . '</div></div>';
+            $diag .= '<div class="source-item"><div class="source-main">'
+                . '<div class="source-url">[' . self::e($role) . '] ' . self::e(implode(' ', array_map('strval', $command))) . '</div>'
+                . '<div class="source-meta">labels: ' . self::e(json_encode($process['labels'] ?? [], JSON_UNESCAPED_UNICODE)) . '</div>'
+                . '</div></div>';
+        }
+        if ($rows === '') {
+            $rows = '<div class="empty">' . self::e((string)($data['plan_error'] ?? '无法生成计划')) . '</div>';
+        }
+        $diagBlock = $diag !== ''
+            ? '<details class="diag"><summary>诊断信息（进程 argv / labels）</summary><div class="diag-body">' . $diag . '</div></details>'
+            : '';
+        $unitRows = '';
+        foreach ($units as $unit) {
+            $unitRows .= '<tr><td>' . self::e($unit['profile'] ?? '—') . '</td>'
+                . '<td class="num">' . (int)($unit['outputs'] ?? 0) . '</td></tr>';
+        }
+        $unitTable = $unitRows !== ''
+            ? '<section class="card"><div class="card-hd"><h3 class="card-title">合并单元</h3></div><div class="table-wrap"><table>'
+                . '<thead><tr><th>参数</th><th class="right">输出数</th></tr></thead><tbody>' . $unitRows . '</tbody></table></div></section>'
+            : '';
+        return '<div class="stat-row">'
+            . '<div class="stat"><div class="stat-k">进程</div><div class="stat-v">' . count($processes) . '</div></div>'
+            . '<div class="stat"><div class="stat-k">合并单元</div><div class="stat-v">' . count($units) . '</div></div>'
+            . '<div class="stat"><div class="stat-k">输出</div><div class="stat-v">' . count(is_array($data['outputs'] ?? null) ? $data['outputs'] : []) . '</div></div>'
+            . '<div class="stat"><div class="stat-k">类型</div><div class="stat-v" style="font-size:15px">' . self::e(self::typeLabel((string)($plan['kind'] ?? '—'))) . '</div></div>'
+            . '</div>'
+            . '<div class="inline-note">相同编码参数的多路输出会合并为一个转码单元：只编码一次，通过多输出/tee 分发。</div>'
+            . '<section class="card"><div class="card-hd"><h3 class="card-title">转码单元</h3></div><div class="card-bd">' . $rows . $diagBlock . '</div></section>'
+            . ($unitTable !== '' ? '<div style="margin-top:16px">' . $unitTable . '</div>' : '');
+    }
+
+    /**
+     * 输出：来自 tvlist outputs。
+     *
+     * @param array<string,mixed> $data
+     */
+    private static function detailOutputs(array $data): string
+    {
+        $outputs = $data['outputs'] ?? [];
+        $cards = '';
+        foreach ($outputs as $output) {
+            $cards .= '<div class="output">'
+                . '<div class="output-top"><span class="output-name">' . self::e($output['name'] ?? '') . '</span>'
+                . '<span class="pill idle"><span class="dot"></span>' . self::e($output['type'] ?? '') . '</span></div>'
+                . '<div class="output-target">' . self::e($output['target'] ?? '') . '</div>'
+                . '<div class="output-meta"><span>' . self::e($output['role'] ?? '') . '</span>'
+                . '<span>' . self::e($output['profile'] ?? '') . '</span></div></div>';
+        }
+        if ($cards === '') {
+            $cards = '<div class="empty">该频道没有配置输出</div>';
+        }
+        return '<div class="output-grid">' . $cards . '</div>';
+    }
+
+    /**
+     * 运行实例：来自 task_runs 真实记录。
+     *
+     * @param array<string,mixed> $data
+     */
+    private static function detailRuns(array $data): string
+    {
+        $runs = $data['runs'] ?? [];
+        $rows = '';
+        foreach ($runs as $run) {
+            $rows .= '<tr>'
+                . '<td><span class="name">' . self::e($run['id'] ?? '') . '</span></td>'
+                . '<td class="num">' . (int)($run['attempt'] ?? 0) . '</td>'
+                . '<td>' . self::statePill((string)($run['state'] ?? '')) . '</td>'
+                . '<td class="num">' . self::e(($run['pid'] ?? '-') . ' / ' . ($run['pgid'] ?? '-')) . '</td>'
+                . '<td class="num">' . self::e(isset($run['started_at']) ? date('m-d H:i:s', (int)$run['started_at']) : '—') . '</td>'
+                . '<td class="num">' . self::e(!empty($run['ended_at']) ? date('m-d H:i:s', (int)$run['ended_at']) : '—') . '</td>'
+                . '<td class="num">' . self::e(($run['exit_code'] ?? '-') . '/' . ($run['exit_signal'] ?? '-')) . '</td>'
+                . '</tr>';
+        }
+        if ($rows === '') {
+            $rows = '<tr><td colspan="7"><div class="empty">还没有运行实例，启动频道后生成</div></td></tr>';
+        }
+        return '<section class="card"><div class="card-hd"><div><h3 class="card-title">运行实例</h3><div class="card-sub">task_runs · 最新在前</div></div></div>'
+            . '<div class="table-wrap"><table><thead><tr><th>run_id</th><th class="right">attempt</th><th>状态</th>'
+            . '<th class="right">PID / PGID</th><th>开始</th><th>结束</th><th>退出</th></tr></thead><tbody>' . $rows . '</tbody></table></div></section>';
+    }
+
+    /**
+     * 日志：从实例日志文件读取尾部，按文件分块展示。
+     *
+     * @param array<string,mixed> $data
+     */
+    private static function detailLogs(array $data): string
+    {
+        $logs = $data['logs'] ?? [];
+        $blocks = '';
+        foreach ($logs as $log) {
+            $lines = is_array($log['lines'] ?? null) ? $log['lines'] : [];
+            $text = implode("\n", array_map('strval', $lines));
+            $blocks .= '<div class="card-hd"><div><h3 class="card-title">' . self::e($log['file'] ?? '') . '</h3>'
+                . '<div class="card-sub">最近 ' . count($lines) . ' 行</div></div></div>'
+                . '<div class="card-bd"><div class="log-box">' . self::e($text) . '</div></div>';
+        }
+        if ($blocks === '') {
+            $blocks = '<div class="empty">暂无实例日志。启动频道并产生运行实例后可查看。</div>';
+        }
+        // T4-29：故障快照（首 50 行 + 末 200 行，可展开、可下载完整日志）。
+        $incidents = is_array($data['incidents'] ?? null) ? $data['incidents'] : [];
+        $incidentBlocks = '';
+        foreach ($incidents as $incident) {
+            $reason = (string)($incident['reason'] ?? '');
+            $label = $reason === 'quality.critical' ? '质量严重异常'
+                : ($reason === 'spawn.failed' ? '启动失败' : ($reason === 'task.exited' ? '进程异常退出' : $reason));
+            $exit = $incident['exit_code'] === null ? '—' : (string)$incident['exit_code'];
+            if ($incident['exit_signal'] !== null) {
+                $exit .= ' / signal ' . (string)$incident['exit_signal'];
+            }
+            $incidentBlocks .= '<div class="source-item"><div class="source-main">'
+                . '<div class="source-url">' . self::e($label) . ' · ' . self::e(date('m-d H:i:s', (int)($incident['created_at'] ?? 0))) . '</div>'
+                . '<div class="source-meta">退出 ' . self::e($exit) . ' · 日志 ' . self::e((string)($incident['log_path'] ?? '—')) . ' · 原日志 ' . (int)($incident['log_bytes'] ?? $incident['bytes'] ?? 0) . ' 字节 · 快照 ' . (int)($incident['snapshot_bytes'] ?? $incident['bytes'] ?? 0) . ' 字节</div>'
+                . '<details class="diag"><summary>查看日志首尾快照</summary><div class="diag-body">'
+                . '<div class="log-box">' . self::e((string)($incident['head'] ?? '')) . '</div>'
+                . '<div class="log-box" style="margin-top:8px">' . self::e((string)($incident['tail'] ?? '')) . '</div>'
+                . '</div></details>'
+                . '<div class="row-actions"><a class="btn btn-sm" href="/api/v1/incidents/' . (int)($incident['id'] ?? 0) . '/download">下载完整日志</a></div>'
+                . '</div></div>';
+        }
+        $incidentCard = $incidentBlocks !== ''
+            ? '<section class="card" style="margin-bottom:16px"><div class="card-hd"><div><h3 class="card-title">故障快照</h3>'
+                . '<div class="card-sub">最近 ' . count($incidents) . ' 条</div></div></div>'
+                . '<div class="card-bd">' . $incidentBlocks . '</div></section>'
+            : '';
+        return $incidentCard . '<section class="card">' . $blocks . '</section>';
+    }
+
+    /**
+     * 预览：HLS 播放摘要来自 playlist.m3u8 真实文件（旧目录回落 master.m3u8）；预览图来自媒体目录。
+     *
+     * @param array<string,mixed> $data
+     */
+    private static function detailPreview(array $data): string
+    {
+        $playlist = is_array($data['playlist'] ?? null) ? $data['playlist'] : [];
+        $previews = $data['previews'] ?? [];
+        $available = !empty($playlist['available']);
+        $info = '<div class="kv">'
+            . '<div class="k">播放列表</div><div class="v">' . self::e($available ? basename((string)($playlist['master'] ?? '')) : '—') . '</div>'
+            . '<div class="k">序列号</div><div class="v">' . self::e($playlist['media_sequence'] ?? '—') . '</div>'
+            . '<div class="k">结束标记</div><div class="v">' . (!empty($playlist['endlist']) ? '是' : ($available ? '否（持续直播）' : '—')) . '</div>'
+            . '<div class="k">档位</div><div class="v">' . self::e($playlist['variants'] ?? '—') . '</div>'
+            . '<div class="k">状态</div><div class="v">' . self::e($available ? '输出正常' : (string)($playlist['reason'] ?? '无输出')) . '</div>'
+            . '</div>';
+        $gallery = '';
+        foreach (array_slice($previews, 0, 12) as $preview) {
+            $gallery .= '<div class="source-item"><div class="source-main">'
+                . '<div class="source-url">' . self::e($preview['name']) . '</div>'
+                . '<div class="source-meta">' . self::e(date('m-d H:i:s', (int)$preview['at'])) . ' · ' . (int)($preview['size'] ?? 0) . ' 字节</div>'
+                . '</div></div>';
+        }
+        $galleryHtml = $gallery !== ''
+            ? '<section class="card"><div class="card-hd"><div><h3 class="card-title">预览图</h3><div class="card-sub">最近 12 张</div></div></div>'
+                . '<div class="card-bd">' . $gallery . '</div></section>'
+            : '';
+        return '<div class="grid-2">'
+            . '<section class="card"><div class="card-hd"><div><h3 class="card-title">HLS 预览</h3><div class="card-sub">仅用于验证输出</div></div>'
+            . '<span class="pill ' . ($available ? 'ok' : 'idle') . '"><span class="dot"></span>' . ($available ? '可用' : '无输出') . '</span></div>'
+            . '<div class="card-bd"><div class="preview">'
+            . ($available ? '<div class="play">▶</div><div class="preview-url">' . self::e($playlist['master'] ?? '') . '</div>' : '<div>暂无可播放的输出</div>')
+            . '</div></div></section>'
+            . '<section class="card"><div class="card-hd"><h3 class="card-title">输出信息</h3></div><div class="card-bd">' . $info . '</div></section>'
+            . '</div>' . ($galleryHtml !== '' ? '<div style="margin-top:16px">' . $galleryHtml . '</div>' : '');
+    }
+
+    /**
+     * 事件：复用概览的事件列表。
+     *
+     * @param array<string,mixed> $data
+     */
+    private static function detailEvents(array $data): string
+    {
+        return '<section class="card"><div class="card-hd"><div><h3 class="card-title">事件</h3>'
+            . '<div class="card-sub">' . self::e((string)($data['name'] ?? '')) . '</div></div></div>'
+            . '<div class="card-bd" style="padding-top:4px">' . self::eventList($data['events'] ?? [], 50) . '</div></section>';
+    }
+
+    /**
+     * @param array<string,mixed> $channel
+     */
+    private static function channelRowCompact(array $channel): string
+    {
+        $name = (string)$channel['name'];
+        $outputs = implode(' / ', array_map(
+            static fn (array $output): string => (string)($output['type'] ?: $output['name']),
+            $channel['outputs'] ?? []
+        ));
+        return '<tr>'
+            . '<td><a class="name" href="/channels/' . rawurlencode($name) . '">' . self::e($name) . '</a><div class="sub">' . self::e($channel['type']) . '</div></td>'
+            . '<td>' . self::statePill((string)$channel['observed']) . '</td>'
+            . '<td><span class="source-url" title="' . self::e($channel['source']) . '">' . self::e($channel['source'] ?: '—') . '</span></td>'
+            . '<td>' . self::e($outputs ?: '—') . '</td>'
+            . '<td class="right"><a class="btn btn-sm" href="/channels/' . rawurlencode($name) . '">详情</a></td>'
+            . '</tr>';
+    }
+
+    /**
+     * @param list<array<string,mixed>> $events
+     */
+    private static function eventList(array $events, int $limit): string
+    {
+        if ($events === []) {
+            return '<div class="empty">暂无事件</div>';
+        }
+        $labels = [
+            'config.saved' => '配置已保存',
+            'config.applied' => '配置已生效',
+            'config.deleted' => '频道已删除',
+            'config.invalid' => '配置校验失败',
+            'plan.failed' => '计划生成失败',
+            'channel.missing' => '频道配置缺失',
+            'stream.stalled' => '输出停滞',
+            'stream.recovered' => '输出恢复',
+            'quality.failed' => '质量检查未通过',
+            'task.started' => '任务已启动',
+            'task.stopped' => '任务已停止',
+            'task.exited' => '任务退出',
+            'task.recovered' => '任务恢复',
+            'task.spawn_failed' => '任务启动失败',
+            'restart.scheduled' => '计划重启',
+            'publish.saved' => '发布入口已保存',
+            'publish.applied' => '发布入口已生效',
+            'publish.deleted' => '发布入口已删除',
+            'publish.apply_failed' => '发布入口生效失败',
+            'storage.high' => '存储空间偏高',
+        ];
+        $html = '';
+        foreach (array_slice($events, 0, $limit) as $event) {
+            $kind = (string)($event['kind'] ?? '');
+            $level = str_contains($kind, 'failed') || str_contains($kind, 'exited')
+                ? 'bad'
+                : (str_contains($kind, 'degraded') || str_contains($kind, 'stall') || str_contains($kind, 'high') ? 'warn' : 'idle');
+            $levelText = $level === 'bad' ? '严重' : ($level === 'warn' ? '警告' : '信息');
+            $detail = (string)($event['detail'] ?? ($event['reason'] ?? ''));
+            // 技术性明细（digest= / archive= / used= 等）不进页面，只留可读原因。
+            if (preg_match('/^[a-z_]+=/i', $detail) === 1 || str_contains($detail, 'digest=')) {
+                $detail = '';
+            }
+            $desc = trim(self::e((string)($event['channel'] ?? '')) . ' · ' . self::e($detail), ' ·');
+            $html .= '<div class="event">'
+                . '<div class="event-time">' . self::e(date('m-d H:i', (int)($event['at'] ?? 0))) . '</div>'
+                . '<div class="event-body"><div class="event-title">' . self::e($labels[$kind] ?? '系统事件') . '</div>'
+                . '<div class="event-desc">' . $desc . '</div></div>'
+                . '<span class="pill ' . $level . '">' . $levelText . '</span>'
+                . '</div>';
+        }
+        return $html;
+    }
+
+    private static function actionButtons(string $name, string $observed, string $desired): string
+    {
+        $isOn = $desired === 'on';
+        $html = '';
+        if ($isOn) {
+            $html .= '<button class="btn btn-sm" data-action="stop" data-channel="' . self::e($name) . '">停止</button>';
+        } else {
+            $html .= '<button class="btn btn-sm btn-primary" data-action="start" data-channel="' . self::e($name) . '">启动</button>';
+        }
+        $html .= '<button class="btn btn-sm" data-action="restart" data-channel="' . self::e($name) . '">重启</button>';
+        return $html;
+    }
+
+    /**
+     * desired × observed 组合语义（对齐原型 comboInfo）。
+     *
+     * @return array{text:string,cls:string}
+     */
+    public static function comboInfo(string $desired, string $observed, int $attempts = 0): array
+    {
+        $d = strtoupper($desired);
+        $o = strtoupper($observed);
+        $text = match (true) {
+            $d === 'OFF' && $o === 'STOPPED' => '已停止',
+            $d === 'ON' && $o === 'STOPPED' && $attempts > 0 => '等待重试',
+            $d === 'ON' && $o === 'STOPPED' => '等待启动',
+            $d === 'ON' && $o === 'BACKOFF' => '等待重试',
+            $d === 'ON' && $o === 'FAILED' => '启动失败',
+            $d === 'ON' && $o === 'QUARANTINED' => '多次失败，已暂停',
+            $o === 'ORPHANED' => '进程异常',
+            $o === 'DEGRADED' => '输出异常',
+            $o === 'RUNNING' => '运行中',
+            $o === 'STARTING' => '启动中',
+            default => '状态同步中',
+        };
+        $cls = match ($o) {
+            'RUNNING' => 'ok',
+            'DEGRADED' => 'warn',
+            'FAILED', 'QUARANTINED', 'ORPHANED' => 'bad',
+            default => 'idle',
+        };
+        return ['text' => $text, 'cls' => $cls];
+    }
+
+    /**
+     * 目标状态（desired）的用户文案。
+     */
+    public static function desiredLabel(string $desired): string
+    {
+        return match (strtolower($desired)) {
+            'on' => '开启',
+            'off' => '停止',
+            default => $desired,
+        };
+    }
+
+    /**
+     * 实际状态（observed）的用户文案。
+     */
+    public static function stateLabel(string $state): string
+    {
+        return match (strtoupper($state)) {
+            'RUNNING' => '运行中',
+            'STARTING' => '启动中',
+            'DEGRADED' => '输出异常',
+            'FAILED' => '启动失败',
+            'QUARANTINED' => '已暂停',
+            'ORPHANED' => '进程异常',
+            'BACKOFF' => '等待重试',
+            'STOPPED' => '已停止',
+            default => $state,
+        };
+    }
+
+    /**
+     * 频道类型的用户文案。
+     */
+    public static function typeLabel(string $type): string
+    {
+        return match (strtolower($type)) {
+            'transcode' => '转码',
+            'hls' => 'HLS 拉流',
+            'timeshift' => '时移',
+            'streampush' => '转推',
+            'service' => '服务',
+            'batch' => '批处理',
+            'mixed' => '混合',
+            default => $type !== '' ? $type : '—',
+        };
+    }
+
+    /**
+     * 对外错误文案：去掉内部路径与技术栈名称，只留可读原因。
+     */
+    public static function publicMessage(string $text): string
+    {
+        return \Streaming\Http\PublicMessageSanitizer::sanitize($text);
+    }
+
+    /**
+     * 列表质量列：徽标 + 倍数/滞后秒数，标题带指标与阈值。
+     *
+     * @param array<string,mixed>|null $quality
+     */
+    private static function qualityCell(?array $quality): string
+    {
+        if ($quality === null) {
+            return '<span class="pill idle">—</span>';
+        }
+        $state = (string)($quality['state'] ?? 'ok');
+        $cls = match ($state) {
+            'ok' => 'ok',
+            'warn' => 'warn',
+            'bad', 'critical' => 'bad',
+            default => 'idle',
+        };
+        $label = match ($state) {
+            'ok' => '正常',
+            'warn' => '滞后',
+            'bad' => '严重',
+            'critical' => '严重',
+            default => '未知',
+        };
+        $factor = $quality['factor'] === null ? '—' : number_format((float)$quality['factor'], 2) . '×';
+        $value = $quality['value'] === null ? '—' : number_format((float)$quality['value'], 1) . 's';
+        $threshold = $quality['threshold'] === null ? '—' : number_format((float)$quality['threshold'], 1) . 's';
+        $title = self::qualityMetricLabel((string)($quality['metric'] ?? ''))
+            . '：当前 ' . $value . '，阈值 ' . $threshold . '，' . $factor;
+        return '<span class="pill ' . $cls . '" title="' . self::e($title) . '">' . self::e($label) . '</span>'
+            . '<div class="sub">' . self::e($factor . ' · ' . $value) . '</div>';
+    }
+
+    /**
+     * 健康页质量卡：当前指标 + 倍数曲线。
+     *
+     * @param array<string,mixed>|null $quality
+     * @param list<float|int> $factors
+     */
+    private static function qualityCard(?array $quality, array $factors): string
+    {
+        if ($quality === null) {
+            return '<section class="card" style="margin-bottom:16px"><div class="card-hd"><div><h3 class="card-title">输出质量</h3>'
+                . '<div class="card-sub">尚未产生质量样本</div></div></div><div class="card-bd"><div class="empty">暂无数据</div></div></section>';
+        }
+        $state = (string)($quality['state'] ?? 'ok');
+        $cls = match ($state) {
+            'ok' => 'ok',
+            'warn' => 'warn',
+            'bad', 'critical' => 'bad',
+            default => 'idle',
+        };
+        $factor = $quality['factor'] === null ? '—' : number_format((float)$quality['factor'], 2) . '×';
+        $value = $quality['value'] === null ? '—' : number_format((float)$quality['value'], 1) . 's';
+        $threshold = $quality['threshold'] === null ? '—' : number_format((float)$quality['threshold'], 1) . 's';
+        return '<section class="card" style="margin-bottom:16px"><div class="card-hd">'
+            . '<div><h3 class="card-title">输出质量</h3><div class="card-sub">' . self::e(self::qualityMetricLabel((string)($quality['metric'] ?? ''))) . '</div></div>'
+            . '<span class="pill ' . $cls . '"><span class="dot"></span>' . self::e($factor) . '</span></div>'
+            . '<div class="card-bd">' . self::sparkline($factors, '#0ea5e9')
+            . '<div class="res-meta">当前 ' . self::e($value) . ' · 阈值 ' . self::e($threshold)
+            . ' · 1.0× 滞后 / 2.0× 严重 / 3.0× 中断；连续 3 次升级、连续 2 次恢复</div></div></section>';
+    }
+
+    private static function qualityMetricLabel(string $metric): string
+    {
+        return match ($metric) {
+            'segment-lag' => '切片滞后',
+            'manifest-lag' => '清单滞后',
+            'growth-lag' => '文件增长滞后',
+            'progress-lag' => '推流进度滞后',
+            'artifact-lag' => '预览产物滞后',
+            'process' => '进程状态',
+            default => $metric !== '' ? $metric : '—',
+        };
+    }
+
+    public static function statePill(string $state): string
+    {
+        $key = self::stateKey($state);
+        $labels = [
+            'running' => '运行',
+            'degraded' => '降级',
+            'failed' => '失败',
+            'stopped' => '停止',
+        ];
+        return '<span class="pill ' . $key . '"><span class="dot"></span>' . self::e($labels[$key]) . '</span>';
+    }
+
+    public static function stateKey(string $state): string
+    {
+        return match (strtoupper($state)) {
+            'RUNNING', 'STARTING' => 'running',
+            'DEGRADED' => 'degraded',
+            'FAILED', 'QUARANTINED' => 'failed',
+            default => 'stopped',
+        };
+    }
+
+    /**
+     * @param list<float|int> $values
+     */
+    public static function sparkline(array $values, string $color = '#2563eb'): string
+    {
+        $values = array_values(array_filter($values, static fn ($value): bool => is_numeric($value)));
+        if ($values === []) {
+            return '<div class="empty">暂无采样</div>';
+        }
+        $w = 640;
+        $h = 120;
+        $min = min($values);
+        $max = max($values);
+        if ($max <= $min) {
+            $max = $min + 1;
+        }
+        $count = count($values);
+        $points = [];
+        foreach ($values as $index => $value) {
+            $x = $count === 1 ? $w / 2 : $index * ($w / ($count - 1));
+            $y = $h - (($value - $min) / ($max - $min)) * ($h - 12) - 6;
+            $points[] = number_format($x, 1, '.', '') . ',' . number_format($y, 1, '.', '');
+        }
+        $poly = implode(' ', $points);
+        $area = '0,' . $h . ' ' . $poly . ' ' . $w . ',' . $h;
+
+        return '<div class="spark"><svg viewBox="0 0 ' . $w . ' ' . $h . '" preserveAspectRatio="none">'
+            . '<polygon points="' . self::e($area) . '" fill="' . self::e($color) . '" opacity="0.10"></polygon>'
+            . '<polyline points="' . self::e($poly) . '" fill="none" stroke="' . self::e($color) . '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></polyline>'
+            . '</svg></div>';
+    }
+
+    public static function icon(string $name): string
+    {
+        $paths = [
+            'play' => '<path d="M8 5.5v13l10-6.5-10-6.5Z"/>',
+            'grid' => '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+            'list' => '<path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="1.5"/>',
+            'sliders' => '<path d="M4 7h10M18 7h2M4 12h2M10 12h10M4 17h7M15 17h5"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="13" cy="17" r="2"/>',
+            'search' => '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+            'bell' => '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>',
+            'layers' => '<path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/>',
+            'globe' => '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/>',
+        ];
+        $path = $paths[$name] ?? $paths['grid'];
+        $fill = $name === 'play' ? 'currentColor' : 'none';
+        $extra = $name === 'play' ? '' : ' stroke="currentColor" stroke-width="1.8"';
+        return '<svg viewBox="0 0 24 24" fill="' . $fill . '"' . $extra . '>' . $path . '</svg>';
+    }
+}

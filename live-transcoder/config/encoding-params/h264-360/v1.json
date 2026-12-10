@@ -1,0 +1,23 @@
+{
+  "name": "h264-360",
+  "version": 1,
+  "video": {
+    "codec": "libx264",
+    "preset": "veryfast",
+    "bitrate": "600k",
+    "resolution": "640x360",
+    "fps": 25,
+    "pixFmt": "yuv420p"
+  },
+  "audio": {
+    "codec": "aac",
+    "bitrate": "64k",
+    "samplerate": 48000,
+    "channels": 2
+  },
+  "filters": [],
+  "hwaccel": {
+    "mode": "off",
+    "vendor": "none"
+  }
+}
