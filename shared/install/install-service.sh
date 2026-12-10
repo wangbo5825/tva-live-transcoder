@@ -191,6 +191,8 @@ if systemd_available; then
   else
     echo "  [OK]   内容未变，跳过 enable"
   fi
+  # 安装后立即启动；失败只告警，不中断安装（服务起不来由 verify/doctor 暴露）。
+  systemctl start "$UNIT" >/dev/null 2>&1 && echo "  [OK]   服务已启动" || echo "  [WARN] start 失败（可稍后手动启动或查看服务日志）"
 else
   echo "  [WARN] systemd 不可用：unit 已写入 $UNIT_PATH，但未 enable/start"
 fi

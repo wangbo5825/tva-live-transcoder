@@ -187,8 +187,9 @@ final class HttpKernel
         }
 
         // 未注册的路径直接 404：避免社区版出现插件页面（如激活页）的可访问入口。
-        $knownPath = in_array($path, ['/signin', '/logout', '/account/password', '/channels', '/channels/new', '/system', '/monitor', '/profiles', '/services', '/plugins', '/plugins/install', '/plugins/remove'], true)
+        $knownPath = in_array($path, ['/', '/signin', '/logout', '/account/password', '/channels', '/channels/new', '/system', '/monitor', '/profiles', '/services', '/plugins', '/plugins/install', '/plugins/remove'], true)
             || preg_match('#^/channels/[^/]+/edit$#', $path) === 1
+            || preg_match('#^/channels/[^/]+$#', $path) === 1
             || preg_match('#^/legacy(/.*)?$#', $path) === 1;
         if (!$knownPath) {
             throw new HttpError(404, '页面不存在');

@@ -2724,6 +2724,27 @@ TV;
             't443 http signin ok',
             'status=' . $login['status'] . ' csrf=' . ($csrf !== '' ? 'yes' : 'no')
         );
+        // P0：/admin 根路径必须可达（knownPath 漏 '/' 时这里匿名与登录后都会 404）。
+        $anonAdminJar = [];
+        $anonAdmin = httpRequest('GET', $httpBase . '/admin', [], null, $anonAdminJar);
+        check(
+            $anonAdmin['status'] === 303 && ($anonAdmin['headers']['location'] ?? '') === '/admin/signin',
+            't443 http admin root redirects when anonymous',
+            'status=' . $anonAdmin['status'] . ' location=' . (string)($anonAdmin['headers']['location'] ?? '')
+        );
+        $adminHome = httpRequest('GET', $httpBase . '/admin', [], null, $jar);
+        check(
+            $adminHome['status'] === 200 && str_contains($adminHome['body'], '总览'),
+            't443 http admin root dashboard',
+            'status=' . $adminHome['status']
+        );
+        check(!httpBodyLeaksInternal($adminHome['body']), 't443 http admin root no php warnings', substr($adminHome['body'], 0, 160));        $channelPage = httpRequest('GET', $httpBase . '/admin/channels/demo', [], null, $jar);
+        check(
+            $channelPage['status'] === 200 && str_contains($channelPage['body'], 'demo'),
+            't443 http channel detail page',
+            'status=' . $channelPage['status']
+        );
+        check(!httpBodyLeaksInternal($channelPage['body']), 't443 http channel detail no php warnings', substr($channelPage['body'], 0, 160));
         $page = httpRequest('GET', $httpBase . '/admin/services', [], null, $jar);
         check($page['status'] === 200 && str_contains($page['body'], '服务访问'), 't443 http admin services page', 'status=' . $page['status']);
         check(!httpBodyLeaksInternal($page['body']), 't443 http admin services no php warnings', substr($page['body'], 0, 160));
