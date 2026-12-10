@@ -3,7 +3,7 @@
 #
 # 契约见 ../README.md 第 5、6 节：
 #   - unit 命名统一为 streaming2026-<subsystem>.service
-#   - 服务以 root 运行（User=root），不创建专用用户
+#   - 服务以 root 运行（$( [ "$SUPERVISOR" = "systemd" ] && echo "User=root" )），不创建专用用户
 #   - 停止顺序：先停任务实例（TERM → 宽限 → KILL 进程组）
 #   - 幂等：内容未变则不重写、不重复 enable
 #   - 支持 --check：只检查不修改
@@ -32,6 +32,7 @@ ENV_FILE=""
 RESTART_SEC="5"
 PHP_ARG=""
 RUN_AS="root"
+SUPERVISOR="systemd"
 
 usage() { awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1 {exit}' "$0"; exit 2; }
 
@@ -45,6 +46,7 @@ while [ $# -gt 0 ]; do
     --restart-sec) RESTART_SEC="${2:-}"; shift 2 ;;
     --php) PHP_ARG="${2:-}"; shift 2 ;;
     --run-as) RUN_AS="${2:-}"; shift 2 ;;
+    --supervisor) SUPERVISOR="${2:-}"; shift 2 ;;
     --check) CHECK=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     -h|--help) usage ;;
@@ -54,8 +56,19 @@ done
 
 [ -n "$SUBSYSTEM" ] || { echo "缺少 --subsystem" >&2; exit 2; }
 [ -n "$PREFIX" ] || { echo "缺少 --prefix" >&2; exit 2; }
-if [ "$RUN_AS" != "root" ]; then
-  echo "ERROR: 目前只支持 --run-as root（契约：服务以 root 运行）" >&2
+case "$SUPERVISOR" in
+  systemd|systemd-user|none) ;;
+  *) echo "ERROR: 未知 --supervisor: $SUPERVISOR（systemd|systemd-user|none）" >&2; exit 2 ;;
+esac
+if [ "$SUPERVISOR" = "systemd-user" ] && [ "$UNIT_DIR" = "/etc/systemd/system" ]; then
+  UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+fi
+if [ "$SUPERVISOR" = "systemd" ] && [ "$(id -u)" -ne 0 ] && [ "$CHECK" -eq 0 ]; then
+  echo "ERROR: supervisor=systemd 需要 root 执行（systemd-user/none 可非 root）" >&2
+  exit 1
+fi
+if [ "$RUN_AS" != "root" ] && [ "$SUPERVISOR" = "systemd" ]; then
+  echo "ERROR: systemd 服务目前只支持 --run-as root；非 root 请用 --supervisor systemd-user 或 none" >&2
   exit 2
 fi
 
@@ -90,7 +103,19 @@ fi
 # 判「systemd 真的可用」：命令在、且能连上 systemd 总线；容器/WSL 常只有命令没有 PID1
 systemd_available() {
   command -v systemctl >/dev/null 2>&1 || return 1
-  systemctl show-environment >/dev/null 2>&1
+  if [ "$SUPERVISOR" = "systemd-user" ]; then
+    systemctl --user show-environment >/dev/null 2>&1
+  else
+    systemctl show-environment >/dev/null 2>&1
+  fi
+}
+
+svc() {
+  if [ "$SUPERVISOR" = "systemd-user" ]; then
+    systemctl --user "$@"
+  else
+    systemctl "$@"
+  fi
 }
 
 render_unit() {
@@ -103,8 +128,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
-Group=root
+$( [ "$SUPERVISOR" = "systemd" ] && echo "User=root" )
+$( [ "$SUPERVISOR" = "systemd" ] && echo "Group=root" )
 WorkingDirectory=${PREFIX}
 Environment=STREAMING2026_SUBSYSTEM=${SUBSYSTEM}
 $( [ -n "$ENV_FILE" ] && echo "EnvironmentFile=${ENV_FILE}" )
@@ -120,18 +145,23 @@ LimitNOFILE=65536
 # 媒体处理需要访问设备与低端口时由 root 直接获得，不加额外 capability
 
 [Install]
-WantedBy=multi-user.target
+$( [ "$SUPERVISOR" = "systemd-user" ] && echo "default.target" || echo "multi-user.target" )
 EOF
 }
 
 if [ "$UNINSTALL" -eq 1 ]; then
   if systemd_available; then
-    systemctl stop "$UNIT" 2>/dev/null || true
-    systemctl disable "$UNIT" 2>/dev/null || true
+    if [ "$SUPERVISOR" = "systemd-user" ]; then
+      systemctl --user stop "$UNIT" 2>/dev/null || true
+      systemctl --user disable "$UNIT" 2>/dev/null || true
+    else
+      systemctl stop "$UNIT" 2>/dev/null || true
+      systemctl disable "$UNIT" 2>/dev/null || true
+    fi
   fi
   if [ -f "$UNIT_PATH" ]; then
     rm -f "$UNIT_PATH" && echo "已移除 $UNIT_PATH"
-    systemd_available && systemctl daemon-reload 2>/dev/null || true
+    systemd_available && svc daemon-reload 2>/dev/null || true
   else
     echo "unit 不存在：$UNIT_PATH（幂等，无需处理）"
   fi
@@ -153,7 +183,7 @@ if [ "$CHECK" -eq 1 ]; then
       echo "  [FAIL] unit 内容与期望不一致（请重新执行安装）"
       FAIL=1
     fi
-    grep -q "^User=root" "$UNIT_PATH" && echo "  [OK]   User=root" || { echo "  [FAIL] 未以 root 运行"; FAIL=1; }
+    grep -q "^$( [ "$SUPERVISOR" = "systemd" ] && echo "User=root" )" "$UNIT_PATH" && echo "  [OK]   $( [ "$SUPERVISOR" = "systemd" ] && echo "User=root" )" || { echo "  [FAIL] 未以 root 运行"; FAIL=1; }
     grep -q "^TimeoutStopSec=30" "$UNIT_PATH" && echo "  [OK]   停止宽限 30s" || echo "  [WARN] 未见 TimeoutStopSec=30"
   fi
   if systemd_available; then
@@ -172,6 +202,21 @@ if [ "$CHECK" -eq 1 ]; then
   [ "$FAIL" -eq 0 ] && { echo "结论：服务安装满足"; exit 0; } || { echo "结论：不满足"; exit 1; }
 fi
 
+if [ "$SUPERVISOR" = "none" ]; then
+  if [ "$CHECK" -eq 1 ]; then
+    echo "  [OK]   supervisor=none（不依赖 systemd，不写 unit）"
+    exit 0
+  fi
+  echo "  [OK]   supervisor=none：不写 unit"
+  if [ -x "$PREFIX/bin/start.sh" ]; then
+    echo "  启动：$PREFIX/bin/start.sh"
+  else
+    echo "  启动：$PHP_BIN $PREFIX/bin/transcoderd --skip-preflight"
+  fi
+  echo "  提示：非 root 运行需 $PREFIX 与 $PREFIX/var 对运行用户可写"
+  exit 0
+fi
+
 # ---------- 安装（幂等）----------
 mkdir -p "$UNIT_DIR"
 if [ -f "$UNIT_PATH" ] && [ "$(cat "$UNIT_PATH")" = "$want" ]; then
@@ -187,12 +232,12 @@ fi
 if systemd_available; then
   systemctl daemon-reload 2>/dev/null && echo "  [OK]   daemon-reload"
   if [ "$CHANGED" -eq 1 ]; then
-    systemctl enable "$UNIT" >/dev/null 2>&1 && echo "  [OK]   已设置开机自启" || echo "  [WARN] enable 失败"
+    svc enable "$UNIT" >/dev/null 2>&1 && echo "  [OK]   已设置开机自启" || echo "  [WARN] enable 失败"
   else
     echo "  [OK]   内容未变，跳过 enable"
   fi
   # 安装后立即启动；失败只告警，不中断安装（服务起不来由 verify/doctor 暴露）。
-  systemctl start "$UNIT" >/dev/null 2>&1 && echo "  [OK]   服务已启动" || echo "  [WARN] start 失败（可稍后手动启动或查看服务日志）"
+  svc start "$UNIT" >/dev/null 2>&1 && echo "  [OK]   服务已启动" || echo "  [WARN] start 失败（可稍后手动启动或查看服务日志）"
 else
   echo "  [WARN] systemd 不可用：unit 已写入 $UNIT_PATH，但未 enable/start"
 fi

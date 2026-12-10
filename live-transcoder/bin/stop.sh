@@ -1,0 +1,26 @@
+#!/bin/bash
+# 停止 transcoderd：TERM → 最多等 30s → KILL。
+set -uo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+PREFIX="$(cd "$here/.." && pwd)"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --prefix) PREFIX="${2:-}"; shift 2 ;;
+    -h|--help) sed -n '2,3p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "未知参数: $1" >&2; exit 2 ;;
+  esac
+done
+PID_FILE="$PREFIX/var/state/transcoderd.pid"
+if [ ! -f "$PID_FILE" ]; then echo "未运行（无 pid 文件）"; exit 0; fi
+pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+  rm -f "$PID_FILE"; echo "未运行（pid 已失效）"; exit 0
+fi
+kill -TERM "$pid" 2>/dev/null || true
+for _ in $(seq 1 30); do
+  kill -0 "$pid" 2>/dev/null || { rm -f "$PID_FILE"; echo "已停止（pid=$pid）"; exit 0; }
+  sleep 1
+done
+kill -KILL "$pid" 2>/dev/null || true
+rm -f "$PID_FILE"
+echo "已强制停止（pid=$pid）"
