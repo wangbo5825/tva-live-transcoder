@@ -107,7 +107,7 @@ if [ "$WITH_TESTS" -eq 0 ]; then rm -rf "$PKG/tests"; fi
 # 安装脚本随包（安装时不需要再找 shared/）
 HERE="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$PKG/install"
-for f in check-env.sh install-runtime.sh init-dirs.sh install-service.sh install-site.sh verify.sh uninstall.sh upgrade.sh; do
+for f in check-env.sh install-runtime.sh init-dirs.sh install-service.sh install-site.sh install.sh uninstall-service.sh verify.sh uninstall.sh upgrade.sh; do
   [ -f "$HERE/$f" ] && cp -a "$HERE/$f" "$PKG/install/$f" && chmod +x "$PKG/install/$f"
 done
 cp -a "$HERE/../README.md" "$PKG/install/README.md" 2>/dev/null || true
@@ -176,6 +176,14 @@ tar -xzf $NAME.tar.gz
 cd $NAME
 INSTALL_DIR=/opt/streaming2026/$SUBSYSTEM
 
+# 推荐：一条命令完成（环境检查 → 目录与代码 → 运行时 → 服务 → 站点 → 冒烟）
+sudo ./install/install.sh --subsystem $SUBSYSTEM --port 18100 \\
+  --runtime-package /path/frampp-*.run --runtime-sha256 <hex>
+# 已装 FRAMPP 可加 --skip-runtime；只配服务不改站点加 --no-site；
+# 预演加 --dry-run（只打印命令）；只读检查加 --check（允许非 root）。
+# 非 root 前缀安装：--run-as <用户> --no-site（站点交管理员）。
+
+手动分步（排障/自定义时使用）：
 ./install/check-env.sh --subsystem $SUBSYSTEM              # 环境检查（只读；PHP 自动找 /opt/frampp/bin/php）
 mkdir -p "\$INSTALL_DIR" && cp -a . "\$INSTALL_DIR"/        # 代码就位
 ./install/init-dirs.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --data-dir "\$INSTALL_DIR"

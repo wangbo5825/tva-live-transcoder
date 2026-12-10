@@ -1,0 +1,192 @@
+#!/bin/bash
+# streaming2026 一键安装（T6-16）：零参数即可标准安装，也可按需覆盖。
+#
+# 用法（在解包后的安装包目录内执行）：
+#   sudo ./install/install.sh
+#   sudo ./install/install.sh --subsystem live-transcoder --prefix /opt/streaming2026/live-transcoder
+#        [--port 18100] [--php /opt/frampp/bin/php] [--run-as <用户>]
+#        [--supervisor auto|systemd|systemd-user|none]
+#        [--runtime-package /path/frampp-*.run --runtime-sha256 <hex> | --skip-runtime]
+#        [--no-site] [--check | --dry-run]
+#
+# 退出码：0 成功；1 失败（fail-fast，打印失败步骤与单步复现命令）。
+
+set -uo pipefail
+
+SUBSYSTEM=""
+PREFIX=""
+PORT=""
+PHP_BIN=""
+RUNTIME_PACKAGE=""
+RUNTIME_SHA256=""
+SKIP_RUNTIME=0
+NO_SITE=0
+CHECK=0
+DRY=0
+SUPERVISOR="auto"
+RUN_AS="root"
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+PKG_ROOT="$(cd "$HERE/.." && pwd)"
+
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --subsystem) SUBSYSTEM="${2:-}"; shift 2 ;;
+    --prefix) PREFIX="${2:-}"; shift 2 ;;
+    --port) PORT="${2:-}"; shift 2 ;;
+    --php) PHP_BIN="${2:-}"; shift 2 ;;
+    --runtime-package) RUNTIME_PACKAGE="${2:-}"; shift 2 ;;
+    --runtime-sha256) RUNTIME_SHA256="${2:-}"; shift 2 ;;
+    --skip-runtime) SKIP_RUNTIME=1; shift ;;
+    --no-site) NO_SITE=1; shift ;;
+    --supervisor) SUPERVISOR="${2:-}"; shift 2 ;;
+    --run-as) RUN_AS="${2:-}"; shift 2 ;;
+    --check) CHECK=1; shift ;;
+    --dry-run) DRY=1; shift ;;
+    -h|--help) usage ;;
+    *) echo "未知参数: $1" >&2; usage ;;
+  esac
+done
+
+# 零参数：从包根目录名推断子系统（live-transcoder-0.5.2-linux-x86_64 → live-transcoder）
+if [ -z "$SUBSYSTEM" ]; then
+  base="$(basename "$PKG_ROOT")"
+  SUBSYSTEM="$(printf '%s' "$base" | sed -nE 's/^((live-transcoder|live-distributor|recorder|vod|live)).*$/\1/p')"
+  if [ -z "$SUBSYSTEM" ] && [ -f "$PKG_ROOT/VERSION" ] && [ -d "$PKG_ROOT/bin" ] && [ -d "$PKG_ROOT/src" ]; then
+    # 开发目录（无版本后缀）也允许，但要求能识别直播转码子系统
+    SUBSYSTEM="live-transcoder"
+  fi
+  if [ -z "$SUBSYSTEM" ]; then
+    echo "无法从目录名推断子系统: $base" >&2
+    echo "请显式指定：--subsystem live-transcoder --prefix /opt/streaming2026/live-transcoder" >&2
+    exit 2
+  fi
+fi
+
+case "$SUBSYSTEM" in
+  live-transcoder) default_port=18100 ;;
+  live-distributor) default_port=18200 ;;
+  recorder) default_port=18300 ;;
+  vod) default_port=18400 ;;
+  *) default_port=18100 ;;
+esac
+[ -n "$PREFIX" ] || PREFIX="/opt/streaming2026/$SUBSYSTEM"
+[ -n "$PORT" ] || PORT="$default_port"
+
+case "$SUPERVISOR" in
+  auto|systemd|systemd-user|none) ;;
+  *) echo "未知 --supervisor: $SUPERVISOR（auto|systemd|systemd-user|none）" >&2; exit 2 ;;
+esac
+
+if [ -z "$PHP_BIN" ]; then
+  if [ -n "${TVA_PHP:-}" ]; then
+    PHP_BIN="$TVA_PHP"
+  elif [ -n "${FRAMPP_HOME:-}" ] && [ -x "$FRAMPP_HOME/bin/php" ]; then
+    PHP_BIN="$FRAMPP_HOME/bin/php"
+  elif [ -x /opt/frampp/bin/php ]; then
+    PHP_BIN=/opt/frampp/bin/php
+  elif command -v php >/dev/null 2>&1; then
+    PHP_BIN="$(command -v php)"
+  fi
+fi
+
+is_root() { [ "$(id -u)" -eq 0 ]; }
+
+if [ "$CHECK" -eq 0 ] && [ "$DRY" -eq 0 ] && ! is_root; then
+  echo "需要 root，请执行: sudo $0 $*" >&2
+  exit 1
+fi
+
+if [ "$SUPERVISOR" = "auto" ]; then
+  if is_root && command -v systemctl >/dev/null 2>&1; then
+    SUPERVISOR=systemd
+  else
+    SUPERVISOR=none
+  fi
+fi
+
+echo "== 一键安装 $SUBSYSTEM =="
+echo "  包目录: $PKG_ROOT"
+echo "  prefix: $PREFIX"
+echo "  port  : $PORT"
+echo "  php   : ${PHP_BIN:-（未找到，运行时步骤会提示）}"
+echo "  监管  : $SUPERVISOR"
+
+step() { echo; echo "[$1/6] $2"; }
+run() {
+  if [ "$DRY" -eq 1 ]; then echo "  + $*"; return 0; fi
+  "$@"
+}
+php_flag() { [ -n "$PHP_BIN" ] && printf '%s' "--php $PHP_BIN"; }
+
+fail() {
+  echo >&2; echo "失败于：$1" >&2; echo "复现：$2" >&2; exit 1
+}
+
+if [ "$CHECK" -eq 1 ]; then
+  step 1 "环境检查（--check）"
+  run bash "$HERE/check-env.sh" --check $(php_flag) || fail "环境检查" "bash install/check-env.sh --check"
+  step 2 "目录结构（--check）"
+  if [ -d "$PREFIX" ]; then
+    if ! bash "$HERE/init-dirs.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --check; then
+      if [ "$(id -u)" -ne 0 ]; then
+        echo "  [WARN] 目录属主/权限检查需要 root（非 root 跳过；完整验收请用 sudo）"
+      else
+        fail "目录检查" "bash install/init-dirs.sh --subsystem $SUBSYSTEM --prefix $PREFIX --check"
+      fi
+    fi
+  else
+    echo "  （prefix 尚不存在，跳过目录检查）"
+  fi
+  step 3 "运行时（--check）"
+  run bash "$HERE/install-runtime.sh" --check || fail "运行时检查" "bash install/install-runtime.sh --check"
+  echo; echo "检查完成：PASS（未做任何写入）"
+  exit 0
+fi
+
+step 1 "环境检查"
+run bash "$HERE/check-env.sh" --check $(php_flag) || fail "环境检查" "bash install/check-env.sh --check $(php_flag)"
+
+step 2 "目录初始化与代码部署"
+run bash "$HERE/init-dirs.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" || fail "目录初始化" "sudo bash install/init-dirs.sh --subsystem $SUBSYSTEM --prefix $PREFIX"
+if [ "$DRY" -eq 0 ] && [ "$PKG_ROOT" != "$(cd "$PREFIX" 2>/dev/null && pwd)" ]; then
+  for d in bin src public config; do
+    [ -d "$PKG_ROOT/$d" ] && cp -a "$PKG_ROOT/$d/." "$PREFIX/$d/"
+  done
+  [ -f "$PKG_ROOT/VERSION" ] && cp -f "$PKG_ROOT/VERSION" "$PREFIX/VERSION"
+  echo "  代码已部署到 $PREFIX"
+fi
+
+step 3 "运行时"
+if [ "$SKIP_RUNTIME" -eq 1 ]; then
+  echo "  （--skip-runtime：跳过运行时安装/检查，使用系统 PHP）"
+elif [ -n "$RUNTIME_PACKAGE" ]; then
+  [ -n "$RUNTIME_SHA256" ] || fail "运行时安装" "需要 --runtime-sha256 <hex> 校验安装包"
+  run bash "$HERE/install-runtime.sh" --package "$RUNTIME_PACKAGE" --sha256 "$RUNTIME_SHA256" || fail "运行时安装" "sudo bash install/install-runtime.sh --package $RUNTIME_PACKAGE --sha256 $RUNTIME_SHA256"
+else
+  if ! run bash "$HERE/install-runtime.sh" --check; then
+    echo "  [HINT] 未检测到可用运行时：请加 --runtime-package <frampp-*.run> --runtime-sha256 <hex> 安装，或先手工安装 FRAMPP 后重试。" >&2
+    fail "运行时检查" "bash install/install-runtime.sh --check"
+  fi
+fi
+
+step 4 "系统服务"
+run bash "$HERE/install-service.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --run-as "$RUN_AS" --supervisor "$SUPERVISOR" || fail "服务安装" "sudo bash install/install-service.sh --subsystem $SUBSYSTEM --prefix $PREFIX --run-as $RUN_AS --supervisor $SUPERVISOR"
+
+step 5 "站点与端口"
+if [ "$NO_SITE" -eq 1 ]; then
+  echo "  （--no-site：跳过站点配置）"
+else
+  run bash "$HERE/install-site.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --port "$PORT" || fail "站点安装" "sudo bash install/install-site.sh --subsystem $SUBSYSTEM --prefix $PREFIX --port $PORT"
+  run bash -c "FRAMPP_HOME=\${FRAMPP_HOME:-/opt/frampp}; \$FRAMPP_HOME/bin/frampp stop frankenphp >/dev/null 2>&1; \$FRAMPP_HOME/bin/frampp start frankenphp >/dev/null 2>&1 || true"
+fi
+
+step 6 "冒烟验证"
+run bash "$HERE/verify.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --port "$PORT" --strict-health $(php_flag) || fail "冒烟验证" "sudo bash install/verify.sh --subsystem $SUBSYSTEM --prefix $PREFIX --port $PORT --strict-health $(php_flag)"
+
+echo
+echo "安装完成：PASS，FAIL=0"
+echo "管理台：http://127.0.0.1:$PORT/admin"
+exit 0
