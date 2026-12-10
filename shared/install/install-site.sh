@@ -94,6 +94,12 @@ if [ -n "$MANAGE_ALLOW" ]; then
   ADMIN_BLOCK="$(printf '\n\t\t# 管理面访问控制（install-site.sh --manage-allow 生成，勿手改）\n\t\t@adminPath path /admin*\n\t\t@adminDenied {\n\t\t\tpath /admin*\n\t\t\tnot remote_ip %s\n\t\t}\n\t\trespond @adminDenied 403\n' "$MANAGE_ALLOW")"
 fi
 
+if [ -n "$ADMIN_BLOCK" ]; then
+  ACCESS_NOTE="已启用（--manage-allow/--access-rules-file；非白名单访问 /admin* 返回 403）"
+else
+  ACCESS_NOTE="未启用（默认不注入；可用 --manage-allow 启用）"
+fi
+
 FILE="$CADDY_DIR/$SUBSYSTEM.caddy"
 
 if [ "$(id -u)" -ne 0 ] && [ "$CHECK" -eq 0 ] && [ "$UNINSTALL" -eq 0 ]; then
@@ -105,7 +111,7 @@ render() {
   cat <<EOF
 # streaming2026 $SUBSYSTEM 站点（由 install-site.sh 生成，勿手改结构）
 # 路由顺序：真实 .php → PHP；真实静态文件 → file_server；其余 → /index.php
-# 管理面访问控制（IP/CIDR）由 frampp 站点策略完成，本片段不含访问控制。
+# 管理面访问控制（IP/CIDR）：$ACCESS_NOTE
 http://:$PORT {
 	header -Server -X-Powered-By
 	root * $PREFIX/public

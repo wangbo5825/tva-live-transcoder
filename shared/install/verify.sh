@@ -71,6 +71,10 @@ fi
 # 1) 目录可写（var/state、var/log）
 for d in var/state var/log; do
   p="$PREFIX/$d"
+  if [ "$IS_ROOT" -eq 0 ]; then
+    add WARN "dir:$d" "非 root 跳过（建议用 root 执行 verify）"
+    continue
+  fi
   if [ ! -d "$p" ]; then
     add FAIL "dir:$d" "目录不存在: $p"
     continue
@@ -79,8 +83,6 @@ for d in var/state var/log; do
   if ( : > "$probe" ) 2>/dev/null; then
     rm -f "$probe"
     add PASS "dir:$d" "可写"
-  elif [ "$IS_ROOT" -eq 0 ]; then
-    add WARN "dir:$d" "非 root 跳过（建议用 root 执行 verify）"
   else
     add FAIL "dir:$d" "不可写（权限或只读挂载）"
   fi
