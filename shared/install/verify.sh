@@ -10,7 +10,7 @@
 #   ./verify.sh --subsystem live-transcoder --prefix /opt/streaming2026/live-transcoder
 #   ./verify.sh --subsystem live-transcoder --prefix ... --port 18100 --json
 #   ./verify.sh --subsystem live-transcoder --prefix ... --port 18100 --strict-health
-#   --strict-health：/health 不可达或非 200 判 FAIL（安装验收用；升级冒烟默认仍为 WARN）
+#   --strict-health：/api/v1/health 不可达或非 200 判 FAIL（安装验收用；升级冒烟默认仍为 WARN）
 #
 # 退出码：0 全部通过（WARN 不影响）；1 存在 FAIL；2 参数错误
 
@@ -46,6 +46,8 @@ done
 
 PASS=0; WARN=0; FAIL=0
 RES=()
+IS_ROOT=0
+[ "$(id -u)" -eq 0 ] && IS_ROOT=1
 add() { # level key message
   case "$1" in PASS) PASS=$((PASS+1));; WARN) WARN=$((WARN+1));; FAIL) FAIL=$((FAIL+1));; esac
   RES+=("$1|$2|$3")
@@ -77,6 +79,8 @@ for d in var/state var/log; do
   if ( : > "$probe" ) 2>/dev/null; then
     rm -f "$probe"
     add PASS "dir:$d" "可写"
+  elif [ "$IS_ROOT" -eq 0 ]; then
+    add WARN "dir:$d" "非 root 跳过（建议用 root 执行 verify）"
   else
     add FAIL "dir:$d" "不可写（权限或只读挂载）"
   fi
@@ -100,8 +104,10 @@ else
   fi
 fi
 
-# 3) SQLite 可写（在 var/state 下建临时库）
-if [ -n "$PHP_BIN" ] && [ -x "$PHP_BIN" ]; then
+# 3) SQLite 可写（在 var/state 下建临时库；非 root 且目录不可写时降级为跳过）
+if [ -n "$PHP_BIN" ] && [ -x "$PHP_BIN" ] && [ "$IS_ROOT" -eq 0 ] && [ ! -w "$PREFIX/var/state" ]; then
+  add WARN sqlite "非 root 跳过（建议用 root 执行 verify）"
+elif [ -n "$PHP_BIN" ] && [ -x "$PHP_BIN" ]; then
   db="$PREFIX/var/state/.verify-$$.sqlite"
   msg="$("$PHP_BIN" -r '
     try {

@@ -182,6 +182,7 @@ final class View
 <meta name="app-base" content="/admin">
 <title>' . self::e($title) . ' · Live Transcoder</title>
 <link rel="stylesheet" href="/assets/app.css">
+<link rel="icon" href="data:,">
 </head>
 <body data-page="' . self::e($active) . '"' . self::capAttr((array)($ctx['caps'] ?? [])) . '>
 <div class="app">
@@ -238,6 +239,7 @@ final class View
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>登录 · Live Transcoder</title>
 <link rel="stylesheet" href="/assets/app.css">
+<link rel="icon" href="data:,">
 </head>
 <body class="login-body">
   <div class="login-card">

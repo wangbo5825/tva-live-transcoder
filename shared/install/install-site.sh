@@ -12,6 +12,9 @@
 #   ./install-site.sh --subsystem live-transcoder --prefix ... --caddy-dir /opt/frampp/etc/caddy.d
 #   ./install-site.sh --subsystem live-transcoder --prefix ... --check
 #   ./install-site.sh --subsystem live-transcoder --prefix ... --uninstall
+#   ./install-site.sh ... --manage-allow "10.0.0.0/8,192.168.1.0/24"   # 仅放行这些来源访问 /admin*
+#   ./install-site.sh ... --access-rules-file /path/manage-allow.txt   # 每行一个 IP/CIDR
+#   （不提供访问参数时行为与旧版一致，不注入访问控制）
 #
 # 退出码：0 成功/满足；1 失败或不满足；2 参数错误
 
@@ -24,6 +27,8 @@ CADDY_DIR=""
 CHECK=0
 UNINSTALL=0
 PORT_SET=0
+MANAGE_ALLOW=""
+ACCESS_RULES_FILE=""
 
 usage() { awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1 {exit}' "$0"; exit 2; }
 
@@ -33,6 +38,8 @@ while [ $# -gt 0 ]; do
     --prefix) PREFIX="${2:-}"; shift 2 ;;
     --port) PORT="${2:-}"; PORT_SET=1; shift 2 ;;
     --caddy-dir) CADDY_DIR="${2:-}"; shift 2 ;;
+    --manage-allow) MANAGE_ALLOW="${2:-}"; shift 2 ;;
+    --access-rules-file) ACCESS_RULES_FILE="${2:-}"; shift 2 ;;
     --check) CHECK=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     -h|--help) usage ;;
@@ -66,6 +73,27 @@ if [ -z "$CADDY_DIR" ]; then
   fi
 fi
 
+# 管理面访问控制（可选）：--manage-allow "10.0.0.0/8,192.168.0.0/16"
+# 或 --access-rules-file <文件>（每行一个 IP/CIDR）。不提供时行为与旧版一致（不注入）。
+if [ -n "$ACCESS_RULES_FILE" ]; then
+  if [ ! -f "$ACCESS_RULES_FILE" ]; then
+    echo "ERROR: 访问规则文件不存在: $ACCESS_RULES_FILE" >&2
+    exit 2
+  fi
+  MANAGE_ALLOW="$(tr '\n' ',' < "$ACCESS_RULES_FILE" | tr -d ' ')"
+fi
+ADMIN_BLOCK=""
+if [ -n "$MANAGE_ALLOW" ]; then
+  MANAGE_ALLOW="$(printf '%s' "$MANAGE_ALLOW" | tr ',' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
+  for cidr in $MANAGE_ALLOW; do
+    if ! printf '%s' "$cidr" | grep -Eq '^[0-9a-fA-F:.]+(/[0-9]{1,3})?$'; then
+      echo "ERROR: 无效的 CIDR/IP: $cidr" >&2
+      exit 2
+    fi
+  done
+  ADMIN_BLOCK="$(printf '\n\t\t# 管理面访问控制（install-site.sh --manage-allow 生成，勿手改）\n\t\t@adminPath path /admin*\n\t\t@adminDenied {\n\t\t\tpath /admin*\n\t\t\tnot remote_ip %s\n\t\t}\n\t\trespond @adminDenied 403\n' "$MANAGE_ALLOW")"
+fi
+
 FILE="$CADDY_DIR/$SUBSYSTEM.caddy"
 
 if [ "$(id -u)" -ne 0 ] && [ "$CHECK" -eq 0 ] && [ "$UNINSTALL" -eq 0 ]; then
@@ -83,7 +111,7 @@ http://:$PORT {
 	root * $PREFIX/public
 	encode zstd gzip
 
-	route {
+	route {$ADMIN_BLOCK
 		# 1) public/ 下真实存在的 .php 文件
 		@phpFiles {
 			path *.php
@@ -171,6 +199,19 @@ if [ -f "$FILE" ] && [ "$(cat "$FILE")" != "$want" ]; then
   bak="$FILE.bak.$(date +%Y%m%d%H%M%S)"
   cp -a "$FILE" "$bak" && echo "  [BAK]  $bak"
 fi
+if [ -n "$MANAGE_ALLOW" ]; then
+  rule_dir="$PREFIX/var/state/caddy"
+  mkdir -p "$rule_dir" || { echo "ERROR: 无法创建规则目录 $rule_dir" >&2; exit 1; }
+  rule_id="$(printf '%s' "$MANAGE_ALLOW" | sha256sum | cut -c1-12)"
+  rule_file="$rule_dir/manage-$rule_id.rules"
+  {
+    echo "# 管理面放行来源（install-site.sh 生成，勿手改）"
+    for c in $MANAGE_ALLOW; do echo "$c allow"; done
+  } > "$rule_file"
+  chmod 0600 "$rule_file"
+  echo "  [WRITE] $rule_file"
+fi
+
 printf '%s' "$want" > "$FILE" || { echo "ERROR: 写入 $FILE 失败" >&2; exit 1; }
 chmod 0644 "$FILE"
 echo "  [WRITE] $FILE（端口 $PORT）"

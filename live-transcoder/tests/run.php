@@ -3070,6 +3070,9 @@ PEM;
     $api = $installer->install($apiPkg);
     check(($api['ok'] ?? true) === false && ($api['code'] ?? '') === 'api_incompatible', 'plugin api version rejected');
     check(!is_dir($plugRoot . '/plugins/testplug'), 'failed installs leave no plugin dir');
+    // FIX-6：页面 head 带 data: favicon，避免浏览器请求 /favicon.ico 产生 404。
+    $loginHtml = \Streaming\Http\View::login();
+    check(str_contains($loginHtml, 'rel="icon"') && str_contains($loginHtml, 'data:,'), 'favicon link present');
 } catch (\Throwable $e) {
     $fail++;
     echo 'FAIL  exception: ' . $e->getMessage() . "\n";
