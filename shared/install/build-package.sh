@@ -182,13 +182,18 @@ mkdir -p "\$INSTALL_DIR" && cp -a . "\$INSTALL_DIR"/        # 代码就位
 ./install/install-runtime.sh --check --prefix /opt/frampp  # 校验 frampp 运行时
 ./install/install-service.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --run-as root
 ./install/install-site.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --port 18100
+# 可选：限制管理面来源（/admin* 仅允许这些 IP/CIDR，其余 403；/health 与媒体路径不受影响）
+# ./install/install-site.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --port 18100 \\
+#   --manage-allow "10.0.0.0/8,192.168.1.0/24"
+# 或把来源写到文件（每行一个 IP/CIDR）后传 --access-rules-file <文件>
 # 重载站点，让 18100 生效（必须）
 /opt/frampp/bin/frampp stop frankenphp
 /opt/frampp/bin/frampp start frankenphp
 ./install/verify.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --port 18100 --strict-health
 \`\`\`
 - PHP 不在 \`/opt/frampp/bin/php\` 时，给 \`check-env/install-service/verify\` 加 \`--php <路径>\` 或设 \`TVA_PHP\`。
-- \`verify.sh --strict-health\` 要求 \`/health\` 返回 200；站点没起会 FAIL，不会“冒烟通过”。
+- \`verify.sh --strict-health\` 要求 \`/api/v1/health\` 返回 200；站点没起会 FAIL，不会“冒烟通过”。
+- 非 root 执行 \`verify.sh\` 时目录/SQLite 检查降级为 WARN 并提示用 root；验收请用 root。
 
 ## 3. 首次配置
 - API 令牌：安装脚本已生成 \`var/state/api-token.txt\`（0600）；也可用环境变量 \`TVA_API_TOKEN\`。
