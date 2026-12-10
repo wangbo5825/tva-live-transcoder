@@ -3073,6 +3073,13 @@ PEM;
     // FIX-6：页面 head 带 data: favicon，避免浏览器请求 /favicon.ico 产生 404。
     $loginHtml = \Streaming\Http\View::login();
     check(str_contains($loginHtml, 'rel="icon"') && str_contains($loginHtml, 'data:,'), 'favicon link present');
+    // FIX：升级必须同步替换 install/（否则升级后仍是旧安装脚本），且脚本自拷贝后执行。
+    $upgradeSh = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/upgrade.sh');
+    check(
+        str_contains($upgradeSh, 'CODE_DIRS="bin src public shared plugins install"'),
+        'upgrade manages install dir'
+    );
+    check(str_contains($upgradeSh, 'TVA_UPGRADE_SELF'), 'upgrade self-copies before replacing install');
 } catch (\Throwable $e) {
     $fail++;
     echo 'FAIL  exception: ' . $e->getMessage() . "\n";

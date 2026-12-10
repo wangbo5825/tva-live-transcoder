@@ -21,6 +21,14 @@
 
 set -uo pipefail
 
+# 自拷贝到 /tmp 后重执行：升级会替换本脚本所在的 install/，避免边读边写。
+if [ "${TVA_UPGRADE_SELF:-}" != "1" ]; then
+  self_copy="$(mktemp /tmp/tva-upgrade-self-XXXXXX.sh)" || exit 1
+  cp -f "$0" "$self_copy" || { rm -f "$self_copy"; exit 1; }
+  chmod 0700 "$self_copy"
+  TVA_UPGRADE_SELF=1 exec bash "$self_copy" "$@"
+fi
+
 SUBSYSTEM=""
 PREFIX=""
 DATA_DIR=""
@@ -87,7 +95,7 @@ DB="$STATE_DIR/transcoder.sqlite"
 BACKUP_ROOT="$DATA_DIR/var/backup"
 SERVICE="streaming2026-${SUBSYSTEM}.service"
 VERSION_FILE="$PREFIX/VERSION"
-CODE_DIRS="bin src public shared plugins"
+CODE_DIRS="bin src public shared plugins install"
 
 PASS=0; WARN=0; FAIL=0; ROLLBACK_FAIL=0
 RES=()
@@ -321,6 +329,7 @@ swap_code() { # $1=dist dir
 
   local x
   for d in $CODE_DIRS; do
+    [ "$d" = "install" ] && continue
     [ -d "$stage/$d" ] || continue
     if [ -d "$PREFIX/$d" ] && ! mv "$PREFIX/$d" "$old/$d"; then
       for x in $CODE_DIRS; do [ -d "$old/$x" ] && mv "$old/$x" "$PREFIX/$x"; done
@@ -333,6 +342,20 @@ swap_code() { # $1=dist dir
       return 1
     fi
   done
+
+  # install/ 最后替换：升级脚本自身可能正运行在旧 install/ 下（启动时已自拷贝到 /tmp）。
+  if [ -d "$stage/install" ]; then
+    if [ -d "$PREFIX/install" ] && ! mv "$PREFIX/install" "$old/install"; then
+      for x in $CODE_DIRS; do [ -d "$old/$x" ] && mv "$old/$x" "$PREFIX/$x"; done
+      rm -rf "$stage" "$old"
+      return 1
+    fi
+    if ! mv "$stage/install" "$PREFIX/install"; then
+      for x in $CODE_DIRS; do [ -d "$old/$x" ] && { rm -rf "$PREFIX/$x"; mv "$old/$x" "$PREFIX/$x"; }; done
+      rm -rf "$stage" "$old"
+      return 1
+    fi
+  fi
 
   [ -f "$PREFIX/VERSION" ] && cp -f "$PREFIX/VERSION" "$old/VERSION"
   [ -f "$dist/VERSION" ] && cp -f "$dist/VERSION" "$PREFIX/VERSION"
