@@ -988,6 +988,32 @@ final class View
             . $pathRows
             . '</div></div></details>';
 
+        $doctorLines = isset($data['doctor']) && is_array($data['doctor'])
+            ? \Streaming\Kernel\DoctorReport::lines($data['doctor'])
+            : [];
+        $doctorBlock = $doctorLines === [] ? ''
+            : '<details class="diag"><summary>doctor 结果</summary><div class="diag-body">'
+                . '<pre class="mono" style="white-space:pre-wrap;margin:0">' . self::e(implode("\n", $doctorLines)) . '</pre>'
+                . '</div></details>';
+
+        $orphans = is_array($data['orphans'] ?? null) ? $data['orphans'] : [];
+        if ($orphans === []) {
+            $orphanBlock = '<details class="diag"><summary>孤儿进程</summary><div class="diag-body">'
+                . '<div class="empty">未发现孤儿进程</div></div></details>';
+        } else {
+            $orphanRows = '';
+            foreach ($orphans as $orphan) {
+                if (!is_array($orphan)) {
+                    continue;
+                }
+                $orphanRows .= '<tr><td>' . (int)($orphan['pid'] ?? 0) . '</td>'
+                    . '<td class="mono">' . self::e((string)($orphan['cmd'] ?? '')) . '</td></tr>';
+            }
+            $orphanBlock = '<details class="diag"><summary>孤儿进程（' . count($orphans) . '）</summary><div class="diag-body">'
+                . '<div class="table-wrap"><table><thead><tr><th>PID</th><th>命令</th></tr></thead><tbody>'
+                . $orphanRows . '</tbody></table></div></div></details>';
+        }
+
         $runtime = is_array($data['runtime'] ?? null) ? $data['runtime'] : [];
         $runtimeField = static function (string $key, string $label, string $hint) use ($runtime): string {
             return '<div class="field"><label for="rt-' . self::e($key) . '">' . self::e($label) . '</label>'
@@ -1046,7 +1072,10 @@ final class View
 ' . self::toolsCard((array)($data['tools'] ?? [])) . '
 <section class="card" style="margin-top:16px">
   <div class="card-hd"><div><h3 class="card-title">诊断</h3><div class="card-sub">排查用信息，日常操作无需关注</div></div></div>
-  <div class="card-bd">' . $diagBlock . '</div>
+  <div class="card-bd">' . $diagBlock . $doctorBlock . $orphanBlock
+    . '<div class="config-actions"><a class="btn" href="/system/diagnostics">下载诊断包</a>'
+    . '<span class="hint">包含服务状态、工具检测与脱敏后的日志尾部</span></div>'
+    . '</div>
 </section>';
 
         $caps = (array)($ctx['caps'] ?? []);

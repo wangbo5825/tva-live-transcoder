@@ -1234,6 +1234,38 @@ TV;
     putenv($envToolBefore === false ? 'TVA_FFMPEG' : 'TVA_FFMPEG=' . $envToolBefore);
     check(($mergedEnv['ffmpeg'] ?? '') === '/usr/bin/ffmpeg', 't448 env wins over tools.json');
 
+    // T4-19：孤儿进程检测（伪 /proc）与诊断包（脱敏）。
+    $procRoot = $tmp . '/proc';
+    foreach ([4001, 4002, 4003, 4004] as $pidDir) {
+        @mkdir($procRoot . '/' . $pidDir, 0700, true);
+    }
+    $orphanPrefix = $tmp . '/orphanprefix';
+    @mkdir($orphanPrefix, 0700, true);
+    file_put_contents($procRoot . '/4001/cmdline', $orphanPrefix . "/bin/transcoderd\0--skip-preflight\0");
+    file_put_contents($procRoot . '/4002/cmdline', "/usr/bin/ffmpeg\0-i\0" . $orphanPrefix . "/var/media/demo/playlist.m3u8\0");
+    file_put_contents($procRoot . '/4003/cmdline', $orphanPrefix . "/bin/transcoderd\0");
+    file_put_contents($procRoot . '/4004/cmdline', "/usr/bin/php\0-S\0127.0.0.1:1\0--root\0" . $orphanPrefix . "/public\0");
+    $orphanList = \Streaming\Kernel\OrphanScanner::scan($orphanPrefix, [4002], 4003, $procRoot);
+    check(count($orphanList) === 1 && $orphanList[0]['pid'] === 4001, 't419 orphan scan finds untracked process');
+
+    $bundleLogs = ['transcoderd.log' => "start\nrtsp://user:pass@10.0.0.1/live token=secret123\n"];
+    $bundlePath = \Streaming\Kernel\DiagnosticsBundle::build(
+        ['version' => '0.0-test', 'edition' => 'community', 'ffmpeg' => '/usr/bin/ffmpeg', 'ffprobe' => '', 'socket' => '', 'capabilities' => [], 'state' => ['integrity' => 'ok'], 'tools' => [], 'extension_lines' => []],
+        $orphanList,
+        $bundleLogs
+    );
+    check(is_file($bundlePath) && filesize($bundlePath) > 0, 't419 diagnostics bundle built');
+    $bundleZip = new ZipArchive();
+    $bundleZip->open($bundlePath);
+    $bundleSummary = (string)$bundleZip->getFromName('summary.json');
+    $bundleDoctor = (string)$bundleZip->getFromName('doctor.txt');
+    $bundleLog = (string)$bundleZip->getFromName('logs/transcoderd.log');
+    $bundleZip->close();
+    @unlink($bundlePath);
+    check(str_contains($bundleSummary, '"orphan_processes"') && str_contains($bundleSummary, '"version": "0.0-test"'), 't419 bundle summary');
+    check(str_contains($bundleDoctor, 'ffmpeg: /usr/bin/ffmpeg'), 't419 bundle doctor');
+    check(str_contains($bundleLog, 'rtsp://***:***@') && !str_contains($bundleLog, 'user:pass') && !str_contains($bundleLog, 'secret123'), 't419 bundle log redacted');
+
     $profiles = new ProfileRegistry($root . '/config/encoding-params');
     $profile = $profiles->resolve('h264-720');
     check($profile['version'] === 1 && $profile['reference'] === 'h264-720@1', 'profile resolve');
@@ -1373,6 +1405,9 @@ TV;
     $doctor = $server->handle(['request_id' => 'req-test-doctor', 'actor' => 'test', 'action' => 'doctor', 'payload' => []]);
     check(($doctor['ok'] ?? false) === true, 'control doctor');
     check(count((array)($doctor['data']['tools'] ?? [])) === 5, 'control doctor lists tools');
+    $doctorLines = \Streaming\Kernel\DoctorReport::lines((array)($doctor['data'] ?? []));
+    $doctorText = implode("\n", $doctorLines);
+    check(str_contains($doctorText, 'tool.ffmpeg:') && str_contains($doctorText, 'state:') && str_contains($doctorText, 'socket:'), 't419 doctor lines');
 
     $saveRaw = <<<TV
 #type transcode
@@ -2147,9 +2182,15 @@ TV;
             'key' => 'ffmpeg', 'label' => '转码引擎', 'path' => '/usr/bin/ffmpeg',
             'required' => true, 'available' => true, 'version' => 'ffmpeg version 8.0-test', 'note' => '',
         ]],
+        'doctor' => ['ffmpeg' => '/usr/bin/ffmpeg', 'ffprobe' => '/usr/bin/ffprobe', 'socket' => 'unix:///tmp/x.sock',
+            'capabilities' => [], 'state' => ['integrity' => 'ok'], 'tools' => []],
+        'orphans' => [['pid' => 4242, 'cmd' => '/x/bin/transcoderd --skip-preflight']],
     ], $viewCtx);
     check(str_contains($sysHtmlTools, 'data-tool="ffmpeg"') && str_contains($sysHtmlTools, 'data-tool-state="ffmpeg"'), 't448 tool row rendered');
     check(str_contains($sysHtmlTools, '可用') && str_contains($sysHtmlTools, 'ffmpeg version 8.0-test'), 't448 tool version rendered');
+    check(str_contains($sysHtmlTools, 'doctor 结果') && str_contains($sysHtmlTools, 'ffmpeg: /usr/bin/ffmpeg'), 't419 doctor rendered');
+    check(str_contains($sysHtmlTools, '孤儿进程（1）') && str_contains($sysHtmlTools, '4242'), 't419 orphan rendered');
+    check(str_contains($sysHtmlTools, '/system/diagnostics') && str_contains($sysHtmlTools, '下载诊断包'), 't419 diagnostics download link');
 
     // 阶段8：服务访问与 CIDR 访问控制。
     check(\Streaming\Kernel\AccessRule::inCidr('192.168.1.5', '192.168.1.0/24'), 'stage8 cidr match');
@@ -2821,6 +2862,18 @@ TV;
         $page = httpRequest('GET', $httpBase . '/admin/services', [], null, $jar);
         check($page['status'] === 200 && str_contains($page['body'], '服务访问'), 't443 http admin services page', 'status=' . $page['status']);
         check(!httpBodyLeaksInternal($page['body']), 't443 http admin services no php warnings', substr($page['body'], 0, 160));
+
+        $sysPage = httpRequest('GET', $httpBase . '/admin/system', [], null, $jar);
+        check($sysPage['status'] === 200 && str_contains($sysPage['body'], '工具路径'), 't448 http system tools card', 'status=' . $sysPage['status']);
+        check(str_contains($sysPage['body'], '下载诊断包') && str_contains($sysPage['body'], 'doctor 结果'), 't419 http system diagnostics section');
+        check(!httpBodyLeaksInternal($sysPage['body']), 't448 http system no php warnings', substr($sysPage['body'], 0, 160));
+        $diagZip = httpRequest('GET', $httpBase . '/admin/system/diagnostics', [], null, $jar);
+        check(
+            $diagZip['status'] === 200 && str_starts_with($diagZip['body'], "PK"),
+            't419 http diagnostics bundle zip',
+            'status=' . $diagZip['status'] . ' bytes=' . strlen($diagZip['body'])
+        );
+        check(!httpBodyLeaksInternal($diagZip['body']), 't419 http diagnostics no php warnings');
 
         // T4-50：错误页与响应头不回显技术栈/版本。
         $missingPage = httpRequest('GET', $httpBase . '/no-such-page');

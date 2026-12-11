@@ -332,32 +332,13 @@ switch ($command) {
         $context = App::context($config);
         $store = App::store($config);
         $extensions = App::extensions($config);
-        $data = [
-            'ffmpeg' => $config['ffmpeg'],
-            'ffprobe' => $config['ffprobe'],
-            'socket' => $config['control']['listen'],
-            'capabilities' => $context->capabilities?->summary() ?? ['available' => false],
-            'state' => $store->healthCheck(),
-            'tools' => App::streamTools($config)->describe(),
-            'extensions' => $extensions->loaded(),
-        ];
+        $data = \Streaming\Kernel\DoctorReport::collect($config, $context, $store, $extensions);
         if (isset($options['json'])) {
             printJson($data);
         } else {
-            out('ffmpeg: ' . $data['ffmpeg']);
-            out('ffprobe: ' . $data['ffprobe']);
-            out('socket: ' . $data['socket']);
-            foreach ($data['tools'] as $tool) {
-                $state = $tool['available'] ? 'ok' : 'unavailable';
-                $detail = $tool['version'] !== '' ? $tool['version'] : (string)$tool['note'];
-                out('tool.' . $tool['key'] . ': ' . ($tool['path'] !== '' ? $tool['path'] : '(未配置)')
-                    . ' [' . $state . ']' . ($detail !== '' ? ' ' . $detail : ''));
-            }
-            foreach ($extensions->doctorLines() as $line) {
+            foreach (\Streaming\Kernel\DoctorReport::lines($data) as $line) {
                 out($line);
             }
-            out('capabilities: ' . json_encode($data['capabilities'], JSON_UNESCAPED_SLASHES));
-            out('state: ' . json_encode($data['state'], JSON_UNESCAPED_SLASHES));
         }        exit(0);
 
     case 'init-db':

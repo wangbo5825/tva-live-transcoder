@@ -187,7 +187,7 @@ final class HttpKernel
         }
 
         // 未注册的路径直接 404：避免社区版出现插件页面（如激活页）的可访问入口。
-        $knownPath = in_array($path, ['/', '/signin', '/logout', '/account/password', '/channels', '/channels/new', '/system', '/monitor', '/profiles', '/services', '/plugins', '/plugins/install', '/plugins/remove'], true)
+        $knownPath = in_array($path, ['/', '/signin', '/logout', '/account/password', '/channels', '/channels/new', '/system', '/system/diagnostics', '/monitor', '/profiles', '/services', '/plugins', '/plugins/install', '/plugins/remove'], true)
             || preg_match('#^/channels/[^/]+/edit$#', $path) === 1
             || preg_match('#^/channels/[^/]+$#', $path) === 1
             || preg_match('#^/legacy(/.*)?$#', $path) === 1;
@@ -263,6 +263,11 @@ final class HttpKernel
         }
         if ($path === '/system') {
             $this->htmlResponse(View::system($this->systemData(), $ctx));
+            return;
+        }
+
+        if ($path === '/system/diagnostics') {
+            $this->downloadDiagnostics();
             return;
         }
         if ($path === '/monitor') {
@@ -1263,14 +1268,73 @@ final class HttpKernel
      */
     private function systemData(): array
     {
+        $doctor = \Streaming\Kernel\DoctorReport::collect($this->config, $this->context, $this->store, $this->extensions);
+        $taskPids = [];
+        foreach ($this->store->listTasks() as $task) {
+            if ((int)($task['pid'] ?? 0) > 0) {
+                $taskPids[] = (int)$task['pid'];
+            }
+        }
+        $orphans = \Streaming\Kernel\OrphanScanner::scan(
+            (string)($this->config['paths']['root'] ?? ''),
+            $taskPids,
+            getmypid()
+        );
         return [
             'state' => $this->store->healthCheck(),
             'capabilities' => $this->context->capabilities?->summary() ?? ['available' => false],
             'listen' => (string)($this->config['control']['listen'] ?? ''),
             'paths' => $this->config['paths'] ?? [],
             'runtime' => $this->config['runtime'] ?? [],
-            'tools' => \Streaming\Kernel\App::streamTools($this->config)->describe(),
+            'tools' => $doctor['tools'],
+            'doctor' => $doctor,
+            'orphans' => $orphans,
         ];
+    }
+
+    /** 下载诊断包（T4-19）：doctor + 摘要 + 脱敏日志尾部，读后即删临时文件。 */
+    private function downloadDiagnostics(): void
+    {
+        $doctor = \Streaming\Kernel\DoctorReport::collect($this->config, $this->context, $this->store, $this->extensions);
+        $taskPids = [];
+        foreach ($this->store->listTasks() as $task) {
+            if ((int)($task['pid'] ?? 0) > 0) {
+                $taskPids[] = (int)$task['pid'];
+            }
+        }
+        $orphans = \Streaming\Kernel\OrphanScanner::scan(
+            (string)($this->config['paths']['root'] ?? ''),
+            $taskPids,
+            getmypid()
+        );
+        $file = \Streaming\Kernel\DiagnosticsBundle::build($doctor, $orphans, $this->diagnosticLogs());
+        $name = 'diagnostics-' . date('Ymd-His') . '.zip';
+        header('Content-Type: application/zip');
+        header('Content-Disposition: attachment; filename="' . $name . '"');
+        header('Content-Length: ' . (string)filesize($file));
+        header('Cache-Control: no-store');
+        readfile($file);
+        @unlink($file);
+    }
+
+    /** @return array<string,string> 文件名 => 内容（诊断包内只保留纯文件名） */
+    private function diagnosticLogs(): array
+    {
+        $logs = [];
+        $dir = (string)($this->config['paths']['logs'] ?? '');
+        if ($dir === '') {
+            return $logs;
+        }
+        $kernel = rtrim($dir, '/\\') . '/kernel/transcoderd.log';
+        if (is_file($kernel)) {
+            $logs['transcoderd.log'] = (string)@file_get_contents($kernel);
+        }
+        $instances = glob(rtrim($dir, '/\\') . '/instances/*/*.log') ?: [];
+        sort($instances);
+        foreach (array_slice($instances, 0, 10) as $file) {
+            $logs['instances_' . basename(dirname($file)) . '_' . basename($file)] = (string)@file_get_contents($file);
+        }
+        return $logs;
     }
 
     /**
