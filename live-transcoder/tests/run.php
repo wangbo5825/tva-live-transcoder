@@ -313,6 +313,46 @@ try {
         }
     }
     check($hasSegmentPattern, 'plan segment placeholder');
+
+    // W36：ffmpeg 日志级别（运行设置 log_ffmpeg_level）——默认 warning，可切 info，非法回落。
+    $logLevelAt = array_search('-loglevel', $argv, true);
+    check(
+        $logLevelAt !== false && (string)($argv[$logLevelAt + 1] ?? '') === 'warning',
+        'w36 default loglevel warning'
+    );
+    $infoContext = new \Streaming\Contract\RuntimeContext(
+        root: $root,
+        paths: ['config' => $root . '/config/encoding-params', 'encoding_params' => $root . '/config/encoding-params', 'tvlist' => $root . '/config/tvlist'],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: null,
+        logFfmpegLevel: 'info',
+    );
+    $infoArgv = $planner->plan($channel, $infoContext)->processes[0]->argv;
+    $infoAt = array_search('-loglevel', $infoArgv, true);
+    check(
+        $infoAt !== false && (string)($infoArgv[$infoAt + 1] ?? '') === 'info',
+        'w36 info loglevel applied'
+    );
+    $badContext = new \Streaming\Contract\RuntimeContext(
+        root: $root,
+        paths: ['config' => $root . '/config/encoding-params', 'encoding_params' => $root . '/config/encoding-params', 'tvlist' => $root . '/config/tvlist'],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: null,
+        logFfmpegLevel: 'trace',
+    );
+    $badArgv = $planner->plan($channel, $badContext)->processes[0]->argv;
+    $badAt = array_search('-loglevel', $badArgv, true);
+    check(
+        $badAt !== false && (string)($badArgv[$badAt + 1] ?? '') === 'warning',
+        'w36 invalid loglevel falls back to warning'
+    );
+    check(
+        \Streaming\Contract\RuntimeContext::FFMPEG_LOG_LEVELS === ['error', 'warning', 'info', 'verbose', 'debug']
+            && \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL === 'warning',
+        'w36 loglevel whitelist and default'
+    );
     // GOP 跟随切片时长：segment=2、fps=25 → -g 50，否则编码器默认关键帧间隔会让切片变成 10 秒。
     $gopIndex = array_search('-g', $argv, true);
     check($gopIndex !== false && (string)($argv[$gopIndex + 1] ?? '') === '50', 'plan gop follows segment');
@@ -2473,6 +2513,51 @@ TV;
         'payload' => ['runtime' => ['tick_ms' => 999999]],
     ]);
     check(($badRange['code'] ?? '') === 'settings.invalid', 'stage7 settings range');
+
+    // W36：settings.save 接受枚举键 log_ffmpeg_level，拒绝非法值 422，并写入 runtime.json。
+    $levelSaved = $setServer->handle([
+        'request_id' => 'req-set-level-1', 'actor' => 'test', 'action' => 'settings.save',
+        'payload' => ['runtime' => ['log_ffmpeg_level' => 'info']],
+    ]);
+    check(
+        ($levelSaved['ok'] ?? false) === true && ($levelSaved['data']['runtime']['log_ffmpeg_level'] ?? '') === 'info',
+        'w36 settings save accepts info'
+    );
+    $levelJson = json_decode((string)file_get_contents($tmp . '/settings-config/runtime.json'), true);
+    check(($levelJson['runtime']['log_ffmpeg_level'] ?? '') === 'info', 'w36 runtime.json stores level');
+    check((int)($levelJson['runtime']['tick_ms'] ?? 0) === 2000, 'w36 enum save keeps numeric settings');
+    $levelBad = $setServer->handle([
+        'request_id' => 'req-set-level-2', 'actor' => 'test', 'action' => 'settings.save',
+        'payload' => ['runtime' => ['log_ffmpeg_level' => 'trace']],
+    ]);
+    check(($levelBad['code'] ?? '') === 'settings.invalid' && ($levelBad['status'] ?? 0) === 422, 'w36 invalid level 422');
+    $levelUpper = $setServer->handle([
+        'request_id' => 'req-set-level-3', 'actor' => 'test', 'action' => 'settings.save',
+        'payload' => ['runtime' => ['log_ffmpeg_level' => 'INFO']],
+    ]);
+    check(($levelUpper['data']['runtime']['log_ffmpeg_level'] ?? '') === 'info', 'w36 level normalized lowercase');
+    // App::load 读取时非法值回落 warning（用可注入目录的同名合并函数验证）。
+    $levelDir = $tmp . '/runtime-levels';
+    @mkdir($levelDir, 0700, true);
+    file_put_contents($levelDir . '/runtime.json', (string)json_encode(['runtime' => ['log_ffmpeg_level' => 'trace', 'tick_ms' => 1500]]));
+    $loadedBad = \Streaming\Kernel\App::mergeRuntimeOverrides(['runtime' => ['log_ffmpeg_level' => 'info']], $levelDir);
+    check(
+        ($loadedBad['runtime']['log_ffmpeg_level'] ?? '') === 'warning' && (int)($loadedBad['runtime']['tick_ms'] ?? 0) === 1500,
+        'w36 invalid level falls back on load'
+    );
+    file_put_contents($levelDir . '/runtime.json', (string)json_encode(['runtime' => ['log_ffmpeg_level' => 'debug']]));
+    $loadedGood = \Streaming\Kernel\App::mergeRuntimeOverrides([], $levelDir);
+    check(($loadedGood['runtime']['log_ffmpeg_level'] ?? '') === 'debug', 'w36 valid level merged on load');
+    $sysHtml = \Streaming\Http\View::system([
+        'state' => $store->healthCheck(), 'capabilities' => ['available' => false],
+        'listen' => 'tcp://127.0.0.1:18199', 'paths' => ['root' => '/x'],
+        'runtime' => ['tick_ms' => 1000, 'log_ffmpeg_level' => 'info'],
+    ], $viewCtx);
+    check(
+        str_contains($sysHtml, 'data-runtime="log_level"') && str_contains($sysHtml, '<option value="info" selected>')
+            && str_contains($sysHtml, '<option value="debug">') && str_contains($sysHtml, '转码日志级别'),
+        'w36 system page level select'
+    );
     $sysHtml = \Streaming\Http\View::system([
         'state' => $store->healthCheck(), 'capabilities' => ['available' => false],
         'listen' => 'tcp://127.0.0.1:18199', 'paths' => ['root' => '/x'], 'runtime' => ['tick_ms' => 1000],

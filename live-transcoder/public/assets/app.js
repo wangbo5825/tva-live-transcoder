@@ -1394,9 +1394,18 @@
       const btn = event.target.closest('[data-action="save-settings"]');
       if (!btn) return;
       const runtime = {};
+      // 页面用中性标识（T4-50 不允许出现技术栈字样），提交前映射回真实配置键。
+      const RUNTIME_KEY_ALIASES = { log_level: "log_ffmpeg_level" };
       document.querySelectorAll("[data-runtime]").forEach((input) => {
-        const key = input.getAttribute("data-runtime");
-        if (key) runtime[key] = Number(input.value);
+        const attr = input.getAttribute("data-runtime");
+        if (!attr) return;
+        const key = RUNTIME_KEY_ALIASES[attr] || attr;
+        // 枚举类设置（如下拉）直接提交字符串；数值类仍转成数字。
+        if (input.getAttribute("data-runtime-type") === "string" || input.tagName === "SELECT") {
+          runtime[key] = String(input.value);
+        } else {
+          runtime[key] = Number(input.value);
+        }
       });
       const { response, data } = await api("/api/v1/system/settings", {
         method: "POST",

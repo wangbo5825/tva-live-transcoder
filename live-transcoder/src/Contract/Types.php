@@ -155,6 +155,10 @@ final class ChannelConfig
 
 final class RuntimeContext
 {
+    /** ffmpeg 转码日志级别白名单（运行设置 log_ffmpeg_level）。 */
+    public const FFMPEG_LOG_LEVELS = ['error', 'warning', 'info', 'verbose', 'debug'];
+    public const DEFAULT_FFMPEG_LOG_LEVEL = 'warning';
+
     /**
      * @param array<string,string> $paths
      */
@@ -164,6 +168,7 @@ final class RuntimeContext
         public readonly string $ffmpeg,
         public readonly string $ffprobe,
         public readonly ?\Streaming\Kernel\CapabilityIndex $capabilities = null,
+        public readonly string $logFfmpegLevel = self::DEFAULT_FFMPEG_LOG_LEVEL,
     ) {}
 }
 

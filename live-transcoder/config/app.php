@@ -49,6 +49,9 @@ return [
         'max_spawn_per_cycle' => 3,
         'log_keep_days' => 7,
         'log_max_bytes_per_channel' => 524288000,
+        // ffmpeg 转码日志级别（error/warning/info/verbose/debug）：info 保留输入流分析与每秒统计，
+        // 用于判断节目源状态；越细日志增长越快，仍受保留天数/每频道上限约束。
+        'log_ffmpeg_level' => 'warning',
     ],
     // 发布片段与访问规则（T2-22/T4-45）：控制面生成站点受管区块 + 规则文件，
     // validate 通过后重启 frankenphp 生效，失败自动回滚。

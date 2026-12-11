@@ -1049,6 +1049,26 @@ final class View
                 . '<input id="rt-' . self::e($key) . '" data-runtime="' . self::e($key) . '" type="number" value="' . self::e((string)($runtime[$key] ?? '')) . '">'
                 . '<div class="hint">' . self::e($hint) . '</div></div>';
         };
+        $levelLabels = [
+            'error' => 'error（仅错误）',
+            'warning' => 'warning（警告，默认）',
+            'info' => 'info（含输入流分析与每秒统计）',
+            'verbose' => 'verbose（更详细）',
+            'debug' => 'debug（最详细）',
+        ];
+        $currentLevel = (string)($runtime['log_ffmpeg_level'] ?? \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL);
+        if (!in_array($currentLevel, \Streaming\Contract\RuntimeContext::FFMPEG_LOG_LEVELS, true)) {
+            $currentLevel = \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL;
+        }
+        $levelOptions = '';
+        foreach ($levelLabels as $value => $text) {
+            $levelOptions .= '<option value="' . self::e($value) . '"' . ($currentLevel === $value ? ' selected' : '') . '>' . self::e($text) . '</option>';
+        }
+        // 页面文案与 DOM 标识用中性词（T4-50：不出现技术栈字样）；配置键仍是 log_ffmpeg_level。
+        $levelField = '<div class="field"><label for="rt-log_level">转码日志级别</label>'
+            . '<select id="rt-log_level" data-runtime="log_level" data-runtime-type="string">' . $levelOptions . '</select>'
+            . '<div class="hint">info 记录输入流分析、每秒编码统计与丢包/同步告警，便于判断节目源状态；'
+            . 'verbose/debug 更细但日志增长更快。日志仍按保留天数与每频道上限清理，重启服务生效。</div></div>';
 
         $body = '
 <div class="page-head">
@@ -1097,6 +1117,7 @@ final class View
       ' . $runtimeField('max_spawn_per_cycle', '单轮最大拉起数', '0-64，0 表示不自动拉起') . '
       ' . $runtimeField('log_keep_days', '日志保留天数', '1-365') . '
       ' . $runtimeField('log_max_bytes_per_channel', '每频道日志上限（字节）', '≥ 1 MiB') . '
+      ' . $levelField . '
     </div>
     <div class="config-actions">
       <button class="btn btn-primary" data-action="save-settings">保存设置</button>

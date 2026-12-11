@@ -1033,7 +1033,11 @@ final class Plugin implements PluginInterface
      */
     private function buildArgv(RuntimeContext $context, array $input, array $outputs, array $profile, ?array $watermark, string $gpuMode, string $gpuVendor, array $extraInputs = []): array
     {
-        $argv = [$context->ffmpeg, '-hide_banner', '-loglevel', 'warning'];
+        $level = $context->logFfmpegLevel;
+        if (!in_array($level, \Streaming\Contract\RuntimeContext::FFMPEG_LOG_LEVELS, true)) {
+            $level = \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL;
+        }
+        $argv = [$context->ffmpeg, '-hide_banner', '-loglevel', $level];
         $audioIndex = $this->appendInputArgs($argv, $input);
         $extraIndexes = [];
         // T4-41：水印图片作为额外输入追加在业务输入之后，索引按真实输入个数顺延。

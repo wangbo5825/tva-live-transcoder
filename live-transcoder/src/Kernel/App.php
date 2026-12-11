@@ -17,22 +17,43 @@ final class App
             throw new \RuntimeException('config/app.php 必须返回数组');
         }
         // 运行设置覆写：只合并白名单键，避免把任意内容注入配置。
-        $overrideFile = dirname(__DIR__, 2) . '/config/runtime.json';
-        if (is_file($overrideFile)) {
-            $data = json_decode((string)@file_get_contents($overrideFile), true);
-            if (is_array($data) && is_array($data['runtime'] ?? null)) {
-                $allowed = ['tick_ms', 'max_spawn_per_cycle', 'log_keep_days', 'log_max_bytes_per_channel'];
-                $runtime = is_array($config['runtime'] ?? null) ? $config['runtime'] : [];
-                foreach ($allowed as $key) {
-                    if (isset($data['runtime'][$key]) && is_numeric($data['runtime'][$key])) {
-                        $runtime[$key] = (int)$data['runtime'][$key];
-                    }
-                }
-                $config['runtime'] = $runtime;
-            }
-        }
+        $config = self::mergeRuntimeOverrides($config, dirname(__DIR__, 2) . '/config');
         // 工具路径覆写（T4-48）：config/tools.json 可配，环境变量优先。
         return self::mergeToolOverrides($config, dirname(__DIR__, 2) . '/config');
+    }
+
+    /**
+     * 合并 config/runtime.json 的运行设置：数值键限白名单，枚举键（log_ffmpeg_level）非法回落默认。
+     *
+     * @param array<string,mixed> $config
+     * @return array<string,mixed>
+     */
+    public static function mergeRuntimeOverrides(array $config, string $configDir): array
+    {
+        $overrideFile = rtrim($configDir, '/\\') . '/runtime.json';
+        if (!is_file($overrideFile)) {
+            return $config;
+        }
+        $data = json_decode((string)@file_get_contents($overrideFile), true);
+        if (!is_array($data) || !is_array($data['runtime'] ?? null)) {
+            return $config;
+        }
+        $allowed = ['tick_ms', 'max_spawn_per_cycle', 'log_keep_days', 'log_max_bytes_per_channel'];
+        $runtime = is_array($config['runtime'] ?? null) ? $config['runtime'] : [];
+        foreach ($allowed as $key) {
+            if (isset($data['runtime'][$key]) && is_numeric($data['runtime'][$key])) {
+                $runtime[$key] = (int)$data['runtime'][$key];
+            }
+        }
+        // ffmpeg 日志级别是枚举键：非法值静默回落默认 warning（配置加载不能抛异常）。
+        $level = $data['runtime']['log_ffmpeg_level'] ?? null;
+        if (is_string($level) && in_array($level, RuntimeContext::FFMPEG_LOG_LEVELS, true)) {
+            $runtime['log_ffmpeg_level'] = $level;
+        } elseif ($level !== null) {
+            $runtime['log_ffmpeg_level'] = RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL;
+        }
+        $config['runtime'] = $runtime;
+        return $config;
     }
 
     /**
@@ -80,12 +101,17 @@ final class App
     {
         $capabilityFile = $config['paths']['root'] . '/var/state/capabilities.json';
         $capabilities = (new CapabilityProbe($config['ffmpeg'], $capabilityFile))->probe();
+        $level = (string)($config['runtime']['log_ffmpeg_level'] ?? RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL);
+        if (!in_array($level, RuntimeContext::FFMPEG_LOG_LEVELS, true)) {
+            $level = RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL;
+        }
         return new RuntimeContext(
             root: $config['paths']['root'],
             paths: $config['paths'],
             ffmpeg: $config['ffmpeg'],
             ffprobe: $config['ffprobe'],
             capabilities: $capabilities,
+            logFfmpegLevel: $level,
         );
     }
 

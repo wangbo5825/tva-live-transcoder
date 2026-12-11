@@ -832,7 +832,29 @@ final class ControlServer
                 'log_max_bytes_per_channel' => [1048576, 1099511627776],
             ];
             $runtime = is_array($this->config['runtime'] ?? null) ? $this->config['runtime'] : [];
+            // 先读盘上的已有设置再合并：只改枚举键时不会把之前保存的数值设置冲回默认。
+            $runtimePath = rtrim($dir, '/\\') . '/runtime.json';
+            $existing = is_file($runtimePath) ? json_decode((string)@file_get_contents($runtimePath), true) : null;
+            if (is_array($existing) && is_array($existing['runtime'] ?? null)) {
+                $runtime = \Streaming\Kernel\App::mergeRuntimeOverrides(['runtime' => $runtime], $dir)['runtime'];
+            }
+            // 字符串枚举键（非数值）：非法值 422，不静默回落。
+            $enums = [
+                'log_ffmpeg_level' => \Streaming\Contract\RuntimeContext::FFMPEG_LOG_LEVELS,
+            ];
             foreach ($incoming as $key => $value) {
+                if (isset($enums[$key])) {
+                    $level = is_string($value) ? strtolower(trim($value)) : '';
+                    if (!in_array($level, $enums[$key], true)) {
+                        throw new ControlError(
+                            'settings.invalid',
+                            "{$key} 只能是 " . implode('/', $enums[$key]),
+                            422
+                        );
+                    }
+                    $runtime[$key] = $level;
+                    continue;
+                }
                 if (!isset($ranges[$key])) {
                     throw new ControlError('settings.invalid', "不允许修改: {$key}", 422);
                 }
