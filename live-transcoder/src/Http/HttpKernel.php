@@ -684,6 +684,11 @@ final class HttpKernel
             return;
         }
 
+        if ($method === 'POST' && $path === '/api/v1/system/token/rotate') {
+            $this->rotateApiToken();
+            return;
+        }
+
         if ($method === 'GET' && $path === '/api/v1/channels') {
             $this->json(['ok' => true, 'data' => ['channels' => $this->channelListData()['channels']]]);
             return;
@@ -1271,6 +1276,25 @@ final class HttpKernel
     /**
      * @return array<string,mixed>
      */
+    /** 轮换 API 访问令牌（T4-50b）：写 var/state/api-token.txt（0600），旧令牌立即失效。 */
+    private function rotateApiToken(): void
+    {
+        $source = (string)($this->config['api']['token_source'] ?? '');
+        if ($source === 'env') {
+            $this->json(['ok' => false, 'message' => '当前令牌来自环境变量，请在环境变量中更新后重启服务'], 422);
+            return;
+        }
+        $file = rtrim((string)($this->config['paths']['root'] ?? ''), '/\\') . '/var/state/api-token.txt';
+        try {
+            $token = \Streaming\Kernel\ApiToken::rotate($file);
+        } catch (\Throwable $e) {
+            error_log('[token] rotate failed: ' . $e->getMessage());
+            $this->json(['ok' => false, 'message' => '令牌轮换失败，请检查数据目录权限'], 500);
+            return;
+        }
+        $this->json(['ok' => true, 'data' => ['token' => $token, 'source' => 'file', 'note' => '旧令牌已失效，请更新调用方']]);
+    }
+
     /** 转码能力重新检测（T4-19）：刷新探测缓存并返回最新统计。 */
     private function refreshCapabilities(): void
     {
@@ -1314,6 +1338,7 @@ final class HttpKernel
                 $this->context->capabilities,
                 \Streaming\Kernel\EncoderCatalog::deviceProbe(true)
             ),
+            'api_token' => ['source' => (string)($this->config['api']['token_source'] ?? '')],
         ];
     }
 

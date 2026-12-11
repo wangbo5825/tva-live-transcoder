@@ -51,6 +51,37 @@ final class ApiToken
         return in_array(strtolower(trim($env)), ['dev', 'development', 'local', 'test'], true);
     }
 
+    /** 生成随机令牌（48 个十六进制字符），用于安装期与后台轮换。 */
+    public static function generate(int $bytes = 24): string
+    {
+        return bin2hex(random_bytes($bytes));
+    }
+
+    /**
+     * 轮换令牌文件：原子写入并保持 0600，返回新令牌。
+     *
+     * @throws \RuntimeException 写入失败时抛出（旧文件保持不变）
+     */
+    public static function rotate(string $tokenFile): string
+    {
+        $dir = dirname($tokenFile);
+        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+            throw new \RuntimeException('无法创建令牌目录');
+        }
+        $token = self::generate();
+        $tmp = $tokenFile . '.staging-' . bin2hex(random_bytes(4));
+        if (@file_put_contents($tmp, $token . "\n") === false) {
+            throw new \RuntimeException('无法写入新令牌');
+        }
+        @chmod($tmp, 0600);
+        if (!@rename($tmp, $tokenFile)) {
+            @unlink($tmp);
+            throw new \RuntimeException('无法替换令牌文件');
+        }
+        @chmod($tokenFile, 0600);
+        return $token;
+    }
+
     /**
      * 弱令牌按“未配置”处理：配置加载不能抛异常，否则一个坏 token 文件会把整个站点打成 500；
      * 由 HTTP 层拒绝 API 鉴权并提示重新生成。

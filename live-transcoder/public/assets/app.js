@@ -1342,6 +1342,55 @@
     });
   }
 
+  // API 令牌轮换（T4-50b）：确认后生成新令牌，只显示一次，旧令牌立即失效。
+  if (document.querySelector('[data-action="rotate-token"]')) {
+    document.addEventListener("click", async (event) => {
+      const btn = event.target.closest('[data-action="rotate-token"]');
+      if (!btn || btn.disabled) return;
+      if (!window.confirm("轮换后旧令牌立即失效，调用方需要更新。确认轮换？")) return;
+      btn.disabled = true;
+      const { response, data } = await api("/api/v1/system/token/rotate", { method: "POST" });
+      if (!(response.ok && data && data.ok)) {
+        toast((data && data.message) || "轮换失败", "error");
+        btn.disabled = false;
+        return;
+      }
+      const token = String((data.data || {}).token || "");
+      const box = document.getElementById("token-result");
+      if (box) {
+        box.innerHTML = "";
+        const label = document.createElement("div");
+        label.className = "card-sub";
+        label.textContent = "新令牌（只显示一次，请立即复制）";
+        const wrap = document.createElement("div");
+        wrap.className = "config-actions";
+        const input = document.createElement("input");
+        input.type = "text";
+        input.readOnly = true;
+        input.value = token;
+        input.style.minWidth = "360px";
+        const copy = document.createElement("button");
+        copy.type = "button";
+        copy.className = "btn";
+        copy.textContent = "复制";
+        copy.addEventListener("click", () => {
+          input.select();
+          if (navigator.clipboard && window.isSecureContext) {
+            navigator.clipboard.writeText(token).then(() => toast("已复制", "ok")).catch(() => {});
+          } else {
+            document.execCommand("copy");
+            toast("已复制", "ok");
+          }
+        });
+        wrap.appendChild(input);
+        wrap.appendChild(copy);
+        box.appendChild(label);
+        box.appendChild(wrap);
+      }
+      toast("令牌已轮换，旧令牌已失效", "ok");
+    });
+  }
+
   // 转码能力重新检测（T4-19）：刷新探测缓存后重载页面。
   if (document.querySelector('[data-action="refresh-capabilities"]')) {
     document.addEventListener("click", async (event) => {

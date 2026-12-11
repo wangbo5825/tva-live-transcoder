@@ -1883,6 +1883,17 @@ TV;
     $shortToken = \Streaming\Kernel\ApiToken::resolve($root, 'production', 'short');
     check($shortToken['token'] === '' && $shortToken['source'] === 'invalid', 't450b short token fails closed');
 
+    // T4-50b：后台轮换令牌——48 位十六进制、原子落盘 0600、旧值立即被新值取代。
+    $rotateFile = $tmp . '/rotate/api-token.txt';
+    $newApiToken = \Streaming\Kernel\ApiToken::rotate($rotateFile);
+    check(preg_match('/^[0-9a-f]{48}$/', $newApiToken) === 1, 't450b token rotate format');
+    check(trim((string)file_get_contents($rotateFile)) === $newApiToken, 't450b token rotate written');
+    if (DIRECTORY_SEPARATOR === '/') {
+        check((fileperms($rotateFile) & 0777) === 0600, 't450b token rotate mode 0600');
+    }
+    $rotatedResolve = \Streaming\Kernel\ApiToken::resolve('/nonexistent-root', 'production', '', $rotateFile);
+    check($rotatedResolve['token'] === $newApiToken && $rotatedResolve['source'] === 'file', 't450b rotated token resolved');
+
     $noTokenConfig = $controlConfig;
     $noTokenConfig['api']['token'] = '';
     $noTokenKernel = new \Streaming\Http\HttpKernel(
@@ -2160,6 +2171,31 @@ TV;
     ]);
     check(($badToolKey['code'] ?? '') === 'settings.invalid' && ($badToolKey['status'] ?? 0) === 422, 't448 tools whitelist');
 
+    // T4-50b：控制面轮换令牌（写到测试根目录，环境变量来源时拒绝）。
+    $tokenCtrlCfg = $setControlConfig;
+    $tokenCtrlCfg['paths']['root'] = $tmp;
+    $tokenCtrlServer = new \Streaming\Control\ControlServer(
+        'tcp://127.0.0.1:19995', $store, $engine, $supervisor, $context, $tokenCtrlCfg, null, null
+    );
+    $tokenRotate = $tokenCtrlServer->handle([
+        'request_id' => 'req-token-rotate', 'actor' => 'test', 'action' => 'token.rotate', 'payload' => [],
+    ]);
+    check(
+        ($tokenRotate['ok'] ?? false) === true
+            && preg_match('/^[0-9a-f]{48}$/', (string)($tokenRotate['data']['token'] ?? '')) === 1,
+        't450b control token rotate'
+    );
+    check(is_file($tmp . '/var/state/api-token.txt'), 't450b control token file');
+    $envTokenCfg = $tokenCtrlCfg;
+    $envTokenCfg['api'] = ['token_source' => 'env'];
+    $envTokenServer = new \Streaming\Control\ControlServer(
+        'tcp://127.0.0.1:19994', $store, $engine, $supervisor, $context, $envTokenCfg, null, null
+    );
+    $envTokenRotate = $envTokenServer->handle([
+        'request_id' => 'req-token-env', 'actor' => 'test', 'action' => 'token.rotate', 'payload' => [],
+    ]);
+    check(($envTokenRotate['code'] ?? '') === 'token.env', 't450b control token env refused');
+
     $badKey = $setServer->handle([
         'request_id' => 'req-set-2', 'actor' => 'test', 'action' => 'settings.save',
         'payload' => ['runtime' => ['control.listen' => 'x']],
@@ -2190,6 +2226,7 @@ TV;
             ['value' => 'nvidia', 'label' => 'NVIDIA', 'state' => 'detected', 'encoders' => 3, 'reason' => '检测到设备与编码器'],
             ['value' => 'cpu', 'label' => 'CPU', 'state' => 'verified', 'encoders' => 10, 'reason' => ''],
         ],
+        'api_token' => ['source' => 'file'],
     ], $viewCtx);
     check(str_contains($sysHtmlTools, 'data-tool="ffmpeg"') && str_contains($sysHtmlTools, 'data-tool-state="ffmpeg"'), 't448 tool row rendered');
     check(str_contains($sysHtmlTools, '可用') && str_contains($sysHtmlTools, 'ffmpeg version 8.0-test'), 't448 tool version rendered');
@@ -2197,6 +2234,7 @@ TV;
     check(str_contains($sysHtmlTools, '孤儿进程（1）') && str_contains($sysHtmlTools, '4242'), 't419 orphan rendered');
     check(str_contains($sysHtmlTools, '/system/diagnostics') && str_contains($sysHtmlTools, '下载诊断包'), 't419 diagnostics download link');
     check(str_contains($sysHtmlTools, 'GPU 检测') && str_contains($sysHtmlTools, 'NVIDIA') && str_contains($sysHtmlTools, '已检测·未验证'), 't449 gpu card rendered');
+    check(str_contains($sysHtmlTools, '轮换令牌') && str_contains($sysHtmlTools, '配置文件（后台可轮换）'), 't450b token rotate rendered');
     check(str_contains($sysHtml, '解复用器') && str_contains($sysHtml, 'data-action="refresh-capabilities"'), 't419 capability refresh rendered');
 
     // 阶段8：服务访问与 CIDR 访问控制。
@@ -2898,6 +2936,21 @@ TV;
                 && isset($capRefreshJson['data']['capabilities']['demuxers']),
             't419 http capability refresh',
             'status=' . $capRefresh['status'] . ' body=' . substr($capRefresh['body'], 0, 120)
+        );
+
+        $tokenRotateHttp = httpRequest(
+            'POST',
+            $httpBase . '/api/v1/system/token/rotate',
+            ['X-CSRF-Token' => $apiCsrf, 'Content-Type' => 'application/json'],
+            '{}',
+            $jar
+        );
+        $tokenRotateJson = json_decode($tokenRotateHttp['body'], true);
+        check(
+            $tokenRotateHttp['status'] === 200
+                && preg_match('/^[0-9a-f]{48}$/', (string)($tokenRotateJson['data']['token'] ?? '')) === 1,
+            't450b http token rotate',
+            'status=' . $tokenRotateHttp['status'] . ' body=' . substr($tokenRotateHttp['body'], 0, 120)
         );
 
         // T4-50：错误页与响应头不回显技术栈/版本。

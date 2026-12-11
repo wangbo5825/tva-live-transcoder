@@ -195,6 +195,7 @@ final class ControlServer
             'profile.delete' => $this->deleteProfile($payload),
             'profile.assign' => $this->assignProfile($payload),
             'settings.save' => $this->saveSettings($payload),
+            'token.rotate' => $this->rotateToken(),
             'publish.save' => $this->savePublish($payload),
             'publish.delete' => $this->deletePublish($payload),
             'publish.test' => $this->testPublish($payload),
@@ -865,6 +866,26 @@ final class ControlServer
             $result['tools'] = $tools;
         }
         return $result;
+    }
+
+    /**
+     * 轮换 API 访问令牌（T4-50b）：写 var/state/api-token.txt（0600），旧令牌立即失效。
+     *
+     * @return array<string,mixed>
+     */
+    private function rotateToken(): array
+    {
+        $source = (string)($this->config['api']['token_source'] ?? '');
+        if ($source === 'env') {
+            throw new ControlError('token.env', '当前令牌来自环境变量，请在环境变量中更新后重启服务', 422);
+        }
+        $file = rtrim((string)($this->config['paths']['root'] ?? ''), '/\\') . '/var/state/api-token.txt';
+        try {
+            $token = \Streaming\Kernel\ApiToken::rotate($file);
+        } catch (\RuntimeException $e) {
+            throw new ControlError('token.write_failed', '令牌轮换失败，请检查数据目录权限', 500);
+        }
+        return ['token' => $token, 'source' => 'file', 'note' => '旧令牌已失效，请更新调用方'];
     }
 
     /**

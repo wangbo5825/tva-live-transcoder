@@ -963,6 +963,15 @@ final class View
             : '未运行';
         $available = (bool)($capabilities['available'] ?? false);
         $paths = $data['paths'] ?? [];
+        $tokenSourceKey = (string)($data['api_token']['source'] ?? 'missing');
+        $tokenSourceMap = [
+            'env' => '环境变量（后台不可轮换）',
+            'file' => '配置文件（后台可轮换）',
+            'dev' => '开发模式',
+            'missing' => '未配置（API 不可用）',
+            'invalid' => '无效（请轮换）',
+        ];
+        $tokenSource = $tokenSourceMap[$tokenSourceKey] ?? '未配置';
 
         $pathLabels = [
             'root' => '程序目录',
@@ -1073,6 +1082,14 @@ final class View
       <button class="btn btn-primary" data-action="save-settings">保存设置</button>
       <span class="hint">修改后重新启动服务生效</span>
     </div>
+    <div class="kv" style="margin-top:14px">
+      <div class="k">API 访问令牌</div><div class="v">' . self::e($tokenSource) . '</div>
+    </div>
+    <div class="config-actions">
+      <button class="btn" type="button" data-action="rotate-token" ' . ($tokenSourceKey === 'env' ? 'disabled title="令牌来自环境变量，无法在后台轮换"' : '') . '>轮换令牌</button>
+      <span class="hint" id="token-hint">轮换后旧令牌立即失效，新令牌只显示一次</span>
+    </div>
+    <div id="token-result"></div>
   </div>
 </section>
 ' . self::toolsCard((array)($data['tools'] ?? [])) . '
