@@ -3284,6 +3284,10 @@ PEM;
         'upgrade manages install dir'
     );
     check(str_contains($upgradeSh, 'TVA_UPGRADE_SELF'), 'upgrade self-copies before replacing install');
+
+    // 全新安装同样把 install/ 部署到前缀（与升级行为一致，前缀内可直接排障/卸载服务）。
+    $installSh = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/install.sh');
+    check(str_contains($installSh, 'for d in bin src public config install'), 'install deploys install dir');
 } catch (\Throwable $e) {
     $fail++;
     echo 'FAIL  exception: ' . $e->getMessage() . "\n";

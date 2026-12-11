@@ -157,7 +157,7 @@ run bash "$HERE/check-env.sh" --check $(php_flag) || fail "环境检查" "bash i
 step 2 "目录初始化与代码部署"
 run bash "$HERE/init-dirs.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" || fail "目录初始化" "sudo bash install/init-dirs.sh --subsystem $SUBSYSTEM --prefix $PREFIX"
 if [ "$DRY" -eq 0 ] && [ "$PKG_ROOT" != "$(cd "$PREFIX" 2>/dev/null && pwd)" ]; then
-  for d in bin src public config; do
+  for d in bin src public config install; do
     [ -d "$PKG_ROOT/$d" ] && cp -a "$PKG_ROOT/$d/." "$PREFIX/$d/"
   done
   [ -f "$PKG_ROOT/VERSION" ] && cp -f "$PKG_ROOT/VERSION" "$PREFIX/VERSION"
