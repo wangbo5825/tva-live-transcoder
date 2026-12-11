@@ -59,6 +59,7 @@ final class CapabilityIndex
             'filters' => count($this->filters),
             'protocols' => count($this->protocols),
             'muxers' => count($this->muxers),
+            'demuxers' => count($this->demuxers),
         ];
     }
 }

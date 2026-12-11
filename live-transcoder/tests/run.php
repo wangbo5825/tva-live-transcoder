@@ -348,6 +348,7 @@ TV;
         demuxers: ['lavfi' => true],
         available: true,
     );
+    check(($capIndex->summary()['demuxers'] ?? -1) === 1, 't419 capability summary demuxers');
     $capContext = new \Streaming\Contract\RuntimeContext(
         root: $root,
         paths: ['config' => $root . '/config', 'encoding_params' => $root . '/config/encoding-params', 'tvlist' => $root . '/config/tvlist'],
@@ -2191,6 +2192,7 @@ TV;
     check(str_contains($sysHtmlTools, 'doctor 结果') && str_contains($sysHtmlTools, 'ffmpeg: /usr/bin/ffmpeg'), 't419 doctor rendered');
     check(str_contains($sysHtmlTools, '孤儿进程（1）') && str_contains($sysHtmlTools, '4242'), 't419 orphan rendered');
     check(str_contains($sysHtmlTools, '/system/diagnostics') && str_contains($sysHtmlTools, '下载诊断包'), 't419 diagnostics download link');
+    check(str_contains($sysHtml, '解复用器') && str_contains($sysHtml, 'data-action="refresh-capabilities"'), 't419 capability refresh rendered');
 
     // 阶段8：服务访问与 CIDR 访问控制。
     check(\Streaming\Kernel\AccessRule::inCidr('192.168.1.5', '192.168.1.0/24'), 'stage8 cidr match');
@@ -2874,6 +2876,23 @@ TV;
             'status=' . $diagZip['status'] . ' bytes=' . strlen($diagZip['body'])
         );
         check(!httpBodyLeaksInternal($diagZip['body']), 't419 http diagnostics no php warnings');
+
+        preg_match('/name="csrf-token" content="([^"]+)"/', $sysPage['body'], $metaCsrfMatch);
+        $apiCsrf = (string)($metaCsrfMatch[1] ?? '');
+        $capRefresh = httpRequest(
+            'POST',
+            $httpBase . '/api/v1/system/capabilities/refresh',
+            ['X-CSRF-Token' => $apiCsrf, 'Content-Type' => 'application/json'],
+            '{}',
+            $jar
+        );
+        $capRefreshJson = json_decode($capRefresh['body'], true);
+        check(
+            $capRefresh['status'] === 200 && is_array($capRefreshJson)
+                && isset($capRefreshJson['data']['capabilities']['demuxers']),
+            't419 http capability refresh',
+            'status=' . $capRefresh['status'] . ' body=' . substr($capRefresh['body'], 0, 120)
+        );
 
         // T4-50：错误页与响应头不回显技术栈/版本。
         $missingPage = httpRequest('GET', $httpBase . '/no-such-page');

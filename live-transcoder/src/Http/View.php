@@ -1042,6 +1042,11 @@ final class View
         <div class="k">滤镜</div><div class="v">' . (int)($capabilities['filters'] ?? 0) . '</div>
         <div class="k">协议</div><div class="v">' . (int)($capabilities['protocols'] ?? 0) . '</div>
         <div class="k">封装器</div><div class="v">' . (int)($capabilities['muxers'] ?? 0) . '</div>
+        <div class="k">解复用器</div><div class="v">' . (int)($capabilities['demuxers'] ?? 0) . '</div>
+      </div>
+      <div class="config-actions">
+        <button class="btn" type="button" data-action="refresh-capabilities">重新检测</button>
+        <span class="hint">重新探测本机媒体能力（刷新缓存）</span>
       </div>
     </div>
   </section>

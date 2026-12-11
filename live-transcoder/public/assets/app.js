@@ -1342,6 +1342,23 @@
     });
   }
 
+  // 转码能力重新检测（T4-19）：刷新探测缓存后重载页面。
+  if (document.querySelector('[data-action="refresh-capabilities"]')) {
+    document.addEventListener("click", async (event) => {
+      const btn = event.target.closest('[data-action="refresh-capabilities"]');
+      if (!btn) return;
+      btn.disabled = true;
+      const { response, data } = await api("/api/v1/system/capabilities/refresh", { method: "POST" });
+      if (response.ok && data && data.ok) {
+        toast("能力检测已刷新", "ok");
+        setTimeout(() => window.location.reload(), 400);
+      } else {
+        toast((data && data.message) || "重新检测失败", "error");
+        btn.disabled = false;
+      }
+    });
+  }
+
   // 系统工具路径（T4-48）：保存路径并立即检测，状态就地更新。
   if (document.querySelector('[data-action="save-tools"]')) {
     const toolsHint = document.getElementById("tools-hint");

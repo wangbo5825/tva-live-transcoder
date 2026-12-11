@@ -69,6 +69,9 @@ final class CapabilityProbe
      */
     private function run(array $argv): array
     {
+        if (($argv[0] ?? '') === '') {
+            return ['code' => 127, 'stdout' => '', 'stderr' => '未配置转码引擎路径'];
+        }
         $descriptors = [
             0 => ['file', DIRECTORY_SEPARATOR === '\\' ? 'NUL' : '/dev/null', 'r'],
             1 => ['pipe', 'w'],

@@ -679,6 +679,11 @@ final class HttpKernel
             return;
         }
 
+        if ($method === 'POST' && $path === '/api/v1/system/capabilities/refresh') {
+            $this->refreshCapabilities();
+            return;
+        }
+
         if ($method === 'GET' && $path === '/api/v1/channels') {
             $this->json(['ok' => true, 'data' => ['channels' => $this->channelListData()['channels']]]);
             return;
@@ -1266,6 +1271,22 @@ final class HttpKernel
     /**
      * @return array<string,mixed>
      */
+    /** 转码能力重新检测（T4-19）：刷新探测缓存并返回最新统计。 */
+    private function refreshCapabilities(): void
+    {
+        $cacheFile = rtrim((string)($this->config['paths']['root'] ?? ''), '/\\') . '/var/state/capabilities.json';
+        try {
+            $index = (new \Streaming\Kernel\CapabilityProbe(
+                (string)($this->config['ffmpeg'] ?? 'ffmpeg'),
+                $cacheFile
+            ))->probe(true);
+            $this->json(['ok' => true, 'data' => ['capabilities' => $index->summary()]]);
+        } catch (\Throwable $e) {
+            error_log('[capabilities] refresh failed: ' . $e->getMessage());
+            $this->json(['ok' => false, 'message' => '重新检测失败，请稍后重试'], 500);
+        }
+    }
+
     private function systemData(): array
     {
         $doctor = \Streaming\Kernel\DoctorReport::collect($this->config, $this->context, $this->store, $this->extensions);
