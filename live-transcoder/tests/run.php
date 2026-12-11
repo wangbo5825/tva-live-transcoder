@@ -1363,6 +1363,58 @@ TV;
         $healthSup->stopChannel('hlt');
     }
 
+    // T3-03：退避与熔断——退出失败按策略指数退避，达到上限进入 QUARANTINED，窗口到期半开重试。
+    if (DIRECTORY_SEPARATOR === '/') {
+        $boStore = StateStore::open($tmp . '/backoff.sqlite');
+        $boSup = new Supervisor($boStore, $backend);
+        $boStore->upsertChannel('bo', 'transcode', 'digest', true);
+        $boConfig = new ChannelConfig('bo', 'transcode', '', '', [], 'digest');
+        $boSpec = new ProcessSpec(
+            role: 'main',
+            binary: PHP_BINARY,
+            argv: [PHP_BINARY, '-r', 'exit(3);'],
+            health: [],
+            restart: new \Streaming\Contract\RestartPolicy(
+                initialDelayMs: 1000,
+                maxDelayMs: 60000,
+                maxAttempts: 5,
+                windowMs: 600000,
+                circuitOpenMs: 900000,
+            ),
+            labels: ['restartInterval' => 'off', 'restartJitter' => '0s'],
+        );
+        $boPlan = new TaskPlan('service', [$boSpec]);
+        $boBudget = 1;
+        $boSup->reconcileChannel($boStore->getChannel('bo'), $boConfig, $boPlan, $boBudget);
+        $boStates = [];
+        for ($i = 0; $i < 10; $i++) {
+            usleep(200000);
+            $boTask = $boStore->getTask('bo:main');
+            if ($boTask !== null && ($boTask['state'] ?? '') === 'BACKOFF') {
+                $boStore->updateTask('bo:main', ['next_attempt_at' => time() - 1]);
+            }
+            $boBudget = 1;
+            $boSup->reconcileChannel($boStore->getChannel('bo'), $boConfig, $boPlan, $boBudget);
+            $boTask = $boStore->getTask('bo:main');
+            $boStates[] = (string)($boTask['state'] ?? '') . ':' . (int)($boTask['attempts'] ?? 0);
+            if (($boTask['state'] ?? '') === 'QUARANTINED') {
+                break;
+            }
+        }
+        check(in_array('QUARANTINED:5', $boStates, true), 't303 backoff escalates to quarantine', implode(',', $boStates));
+        $boTask = $boStore->getTask('bo:main');
+        check((int)($boTask['next_attempt_at'] ?? 0) >= time() + 800, 't303 quarantine opens circuit for window');
+        $boEvents = array_column($boStore->listEvents('bo', 100), 'kind');
+        check(in_array('task.quarantined', $boEvents, true), 't303 quarantine event');
+        // 熔断窗口到期：半开重试，清零 attempts 并重新拉起。
+        $boStore->updateTask('bo:main', ['next_attempt_at' => time() - 1]);
+        $boBudget = 1;
+        $boSup->reconcileChannel($boStore->getChannel('bo'), $boConfig, $boPlan, $boBudget);
+        $boEvents = array_column($boStore->listEvents('bo', 100), 'kind');
+        check(in_array('task.quarantine.retry', $boEvents, true), 't303 quarantine half-open retry', implode(',', $boEvents));
+        $boSup->stopChannel('bo');
+    }
+
     // T4-53（C1）：已停止的任务再次 reconcile 不得重复写 task.stopped（否则事件表无限膨胀）。
     // 用独立库与独立频道，避免影响后续依赖 test:main 的用例。
     $dedupeStore = StateStore::open($tmp . '/dedupe-state.sqlite');

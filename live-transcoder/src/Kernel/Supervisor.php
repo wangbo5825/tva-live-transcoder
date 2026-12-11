@@ -6,6 +6,7 @@ namespace Streaming\Kernel;
 
 use Streaming\Contract\ChannelConfig;
 use Streaming\Contract\ProcessSpec;
+use Streaming\Contract\RestartPolicy;
 use Streaming\Contract\TaskPlan;
 use Streaming\Infrastructure\ProcessBackend;
 use Streaming\Infrastructure\ProcessHandle;
@@ -51,6 +52,10 @@ final class Supervisor
             if ($task !== null && in_array((string)($task['state'] ?? ''), ['BACKOFF', 'QUARANTINED'], true)) {
                 $next = (int)($task['next_attempt_at'] ?? 0);
                 if ((string)$task['state'] === 'QUARANTINED') {
+                    // 熔断窗口已到期：放行到主流程做半开重试，不再整体阻塞。
+                    if ($next > 0 && $next <= time()) {
+                        continue;
+                    }
                     $backoffUntil = max($backoffUntil, PHP_INT_MAX);
                 } else {
                     $backoffUntil = max($backoffUntil, $next);
@@ -137,15 +142,10 @@ final class Supervisor
                     }
                     $task = $this->store->getTask($taskId);
                     if ($task !== null && !$this->isTaskAlive($task)) {
-                        $this->store->updateTask($taskId, [
-                            'state' => 'BACKOFF',
-                            'pid' => null,
-                            'pgid' => null,
-                            'run_id' => null,
-                            'stall_since' => null,
-                            'next_attempt_at' => time() + 10,
-                        ]);
-                        $states[] = 'BACKOFF';
+                        $task['stall_since'] = null;
+                        $this->recordFailure($config->name, $taskId, $task, $spec, 'health');
+                        $after = $this->store->getTask($taskId);
+                        $states[] = (string)($after['state'] ?? 'BACKOFF');
                     } else {
                         $states[] = 'DEGRADED';
                     }
@@ -154,6 +154,16 @@ final class Supervisor
                 if ($current !== 'RUNNING') {
                     $this->store->updateTask($taskId, ['state' => 'RUNNING']);
                     $this->store->addEvent($taskId, $config->name, 'task.recovered', $current, 'RUNNING');
+                }
+                // T3-03：稳定运行超过窗口后清零失败计数（避免历史失败导致后续频繁熔断）。
+                if ((int)($task['attempts'] ?? 0) > 0) {
+                    $run = $this->store->latestRun($taskId);
+                    $startedAt = (int)($run['started_at'] ?? 0);
+                    $stableAfter = max(60, (int)round($spec->restart->windowMs / 1000));
+                    if ($startedAt > 0 && time() - $startedAt >= $stableAfter) {
+                        $this->store->updateTask($taskId, ['attempts' => 0]);
+                        $this->store->addEvent($taskId, $config->name, 'task.stable', 'RUNNING', 'RUNNING', 'stable', 'reset attempts');
+                    }
                 }
                 if ($this->scheduledRestartDue($task)) {
                     $this->store->addEvent($taskId, $config->name, 'restart.scheduled', 'RUNNING', 'STOPPING', 'interval');
@@ -168,7 +178,7 @@ final class Supervisor
             }
 
             if ($task !== null && in_array((string)$task['state'], ['RUNNING', 'STARTING', 'DEGRADED'], true) && !$this->isTaskAlive($task)) {
-                $this->handleExit($config->name, $taskId, $task);
+                $this->handleExit($config->name, $taskId, $task, $spec);
                 $task = $this->store->getTask($taskId);
             }
 
@@ -177,8 +187,26 @@ final class Supervisor
             }
 
             if (($task['state'] ?? '') === 'QUARANTINED') {
-                $states[] = 'QUARANTINED';
-                continue;
+                // T3-03 半开：熔断窗口到期后清零失败计数，允许一次试探性拉起。
+                $retryAt = (int)($task['next_attempt_at'] ?? 0);
+                if ($retryAt > 0 && $retryAt <= time()) {
+                    $this->store->updateTask($taskId, [
+                        'state' => 'BACKOFF',
+                        'attempts' => 0,
+                        'next_attempt_at' => null,
+                        'pid' => null,
+                        'pgid' => null,
+                        'run_id' => null,
+                    ]);
+                    $this->store->addEvent($taskId, $config->name, 'task.quarantine.retry', 'QUARANTINED', 'BACKOFF', 'circuit_open');
+                    $task = $this->store->getTask($taskId);
+                    if ($task === null) {
+                        continue;
+                    }
+                } else {
+                    $states[] = 'QUARANTINED';
+                    continue;
+                }
             }
 
             $nextAttempt = (int)($task['next_attempt_at'] ?? 0);
@@ -351,7 +379,48 @@ final class Supervisor
         }
     }
 
-    private function handleExit(string $channel, string $taskId, array $task): void
+    /**
+     * T3-03：统一失败退避（退出/健康重启共用）。指数退避 + 抖动；达到上限进入 QUARANTINED，
+     * next_attempt_at 设为熔断窗口到期时间（到期半开重试）。attempts 语义是“第几次运行”，
+     * 由 startTask 递增，这里不重复加一。
+     *
+     * @return array{state:string,attempt:int,delay:int}
+     */
+    private function recordFailure(string $channel, string $taskId, array $task, ?ProcessSpec $spec, string $reason): array
+    {
+        $policy = $spec?->restart ?? new RestartPolicy();
+        $attempt = max(1, (int)($task['attempts'] ?? 0));
+        $maxAttempts = max(1, $policy->maxAttempts);
+        $now = time();
+        if ($attempt >= $maxAttempts) {
+            $openMs = max(1000, $policy->circuitOpenMs);
+            $this->store->updateTask($taskId, [
+                'state' => 'QUARANTINED',
+                'attempts' => $attempt,
+                'next_attempt_at' => $now + (int)round($openMs / 1000),
+                'pid' => null,
+                'pgid' => null,
+                'run_id' => null,
+            ]);
+            $this->store->addEvent($taskId, $channel, 'task.quarantined', $reason, 'QUARANTINED', $reason, 'attempts=' . $attempt);
+            return ['state' => 'QUARANTINED', 'attempt' => $attempt, 'delay' => 0];
+        }
+        $delayMs = min($policy->maxDelayMs, max(100, $policy->initialDelayMs * (2 ** max(0, $attempt - 1))));
+        $jitterMs = (int)round($delayMs * (random_int(0, 20) / 100));
+        $delay = max(1, (int)round(($delayMs + $jitterMs) / 1000));
+        $this->store->updateTask($taskId, [
+            'state' => 'BACKOFF',
+            'attempts' => $attempt,
+            'next_attempt_at' => $now + $delay,
+            'pid' => null,
+            'pgid' => null,
+            'run_id' => null,
+        ]);
+        $this->store->addEvent($taskId, $channel, 'task.backoff', $reason, 'BACKOFF', $reason, 'attempts=' . $attempt . ' delay=' . $delay . 's');
+        return ['state' => 'BACKOFF', 'attempt' => $attempt, 'delay' => $delay];
+    }
+
+    private function handleExit(string $channel, string $taskId, array $task, ?ProcessSpec $spec = null): void
     {
         $exit = ['exit_code' => null, 'exit_signal' => null];
         if (isset($this->handles[$taskId])) {
@@ -362,17 +431,8 @@ final class Supervisor
         if (!empty($task['run_id'])) {
             $this->store->finishRun((string)$task['run_id'], 'EXITED', $exit['exit_code'], $exit['exit_signal']);
         }
-        $attempt = (int)($task['attempts'] ?? 0);
-        $state = $attempt >= 5 ? 'QUARANTINED' : 'BACKOFF';
-        $delay = min(60, max(1, (int)pow(2, max(0, $attempt - 1))));
-        $this->store->updateTask($taskId, [
-            'state' => $state,
-            'next_attempt_at' => $state === 'BACKOFF' ? time() + $delay : null,
-            'pid' => null,
-            'pgid' => null,
-            'run_id' => null,
-        ]);
-        $this->store->addEvent($taskId, $channel, 'task.exited', 'RUNNING', $state, null, json_encode($exit) ?: '');
+        $result = $this->recordFailure($channel, $taskId, $task, $spec, 'exit');
+        $this->store->addEvent($taskId, $channel, 'task.exited', 'RUNNING', (string)$result['state'], null, json_encode($exit) ?: '');
         (new IncidentRecorder($this->store))->capture($channel, $task, 'task.exited', $exit['exit_code'], $exit['exit_signal']);
     }
 
