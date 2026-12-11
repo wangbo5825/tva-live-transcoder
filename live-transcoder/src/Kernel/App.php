@@ -31,6 +31,48 @@ final class App
                 $config['runtime'] = $runtime;
             }
         }
+        // 工具路径覆写（T4-48）：config/tools.json 可配，环境变量优先。
+        return self::mergeToolOverrides($config, dirname(__DIR__, 2) . '/config');
+    }
+
+    /**
+     * 合并 config/tools.json 的工具路径（ffmpeg/ffprobe/tcpdump/tshark/ip）。
+     * 环境变量 TVA_FFMPEG/TVA_FFPROBE/TVA_TCPDUMP/TVA_TSHARK/TVA_IP 优先于文件。
+     *
+     * @param array<string,mixed> $config
+     * @return array<string,mixed>
+     */
+    public static function mergeToolOverrides(array $config, string $configDir): array
+    {
+        $file = rtrim($configDir, '/\\') . '/tools.json';
+        if (!is_file($file)) {
+            return $config;
+        }
+        $data = json_decode((string)@file_get_contents($file), true);
+        if (!is_array($data) || !is_array($data['tools'] ?? null)) {
+            return $config;
+        }
+        $tools = is_array($config['tools'] ?? null) ? $config['tools'] : [];
+        foreach (['ffmpeg', 'ffprobe', 'tcpdump', 'tshark', 'ip'] as $key) {
+            $env = getenv('TVA_' . strtoupper($key));
+            if ($env !== false && $env !== '') {
+                continue;
+            }
+            $value = $data['tools'][$key] ?? null;
+            if (!is_string($value)) {
+                continue;
+            }
+            $value = trim($value);
+            if ($value === '' || strlen($value) > 512 || str_contains($value, "\n") || str_contains($value, "\r")) {
+                continue;
+            }
+            if ($key === 'ffmpeg' || $key === 'ffprobe') {
+                $config[$key] = $value;
+            } else {
+                $tools[$key] = $value;
+            }
+        }
+        $config['tools'] = $tools;
         return $config;
     }
 
@@ -103,6 +145,9 @@ final class App
             (string)($tools['tcpdump'] ?? 'tcpdump'),
             (string)($tools['tshark'] ?? ''),
             $workDir,
+            null,
+            (string)($config['ffmpeg'] ?? 'ffmpeg'),
+            (string)($tools['ip'] ?? 'ip'),
         );
     }
 }

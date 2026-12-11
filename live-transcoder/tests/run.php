@@ -1200,6 +1200,40 @@ TV;
     $degraded = $degradedTools->captureUdp('eth0', 5);
     check(($degraded['tshark'] ?? true) === false && str_contains((string)$degraded['note'], 'tshark'), 't438 missing tshark degrades with note');
 
+    // T4-48：系统工具路径与检测（五项工具的状态、版本、缺失提示）。
+    $toolVersionExec = static function (array $argv, int $timeout): array {
+        $versions = [
+            'ffmpeg' => 'ffmpeg version 8.0-test',
+            'ffprobe' => 'ffprobe version 8.0-test',
+            'tcpdump' => 'tcpdump version 4.99-test',
+            'tshark' => 'TShark (Wireshark) 4.2-test',
+            'ip' => 'ip utility, iproute2-6.1-test',
+        ];
+        $name = basename((string)($argv[0] ?? ''));
+        return ['code' => 0, 'stdout' => (($versions[$name] ?? '') . "\n"), 'stderr' => '', 'timed_out' => false];
+    };
+    $toolInfo = (new \Streaming\Kernel\StreamTools('/usr/bin/ffprobe', '/usr/bin/tcpdump', '/usr/bin/tshark', $toolsDir, $toolVersionExec, '/usr/bin/ffmpeg', '/usr/bin/ip'))->describe();
+    check(count($toolInfo) === 5, 't448 five system tools listed');
+    check(array_column($toolInfo, 'key') === ['ffmpeg', 'ffprobe', 'tcpdump', 'tshark', 'ip'], 't448 tool order');
+    check(($toolInfo[0]['available'] ?? false) === true && str_contains((string)$toolInfo[0]['version'], 'ffmpeg version'), 't448 ffmpeg version detected');
+    check(($toolInfo[4]['available'] ?? false) === true && str_contains((string)$toolInfo[4]['version'], 'ip utility'), 't448 ip version detected');
+    $missingTools = (new \Streaming\Kernel\StreamTools('/usr/bin/ffprobe', '', '', $toolsDir, $toolVersionExec, '/usr/bin/ffmpeg', ''))->describe();
+    check(($missingTools[3]['available'] ?? true) === false && ($missingTools[3]['note'] ?? '') === '未配置路径', 't448 missing tool reported');
+
+    @mkdir($tmp . '/toolcfg', 0700, true);
+    file_put_contents($tmp . '/toolcfg/tools.json', (string)json_encode(['tools' => ['ffmpeg' => '/opt/x/ffmpeg', 'tcpdump' => '/opt/x/tcpdump', 'tshark' => '']]));
+    $mergedTools = \Streaming\Kernel\App::mergeToolOverrides(
+        ['ffmpeg' => '/usr/bin/ffmpeg', 'ffprobe' => '/usr/bin/ffprobe', 'tools' => ['tcpdump' => '/usr/bin/tcpdump']],
+        $tmp . '/toolcfg'
+    );
+    check(($mergedTools['ffmpeg'] ?? '') === '/opt/x/ffmpeg' && ($mergedTools['tools']['tcpdump'] ?? '') === '/opt/x/tcpdump', 't448 tools.json override');
+    check(($mergedTools['ffprobe'] ?? '') === '/usr/bin/ffprobe', 't448 unspecified tool keeps default');
+    $envToolBefore = getenv('TVA_FFMPEG');
+    putenv('TVA_FFMPEG=/env/ffmpeg');
+    $mergedEnv = \Streaming\Kernel\App::mergeToolOverrides(['ffmpeg' => '/usr/bin/ffmpeg'], $tmp . '/toolcfg');
+    putenv($envToolBefore === false ? 'TVA_FFMPEG' : 'TVA_FFMPEG=' . $envToolBefore);
+    check(($mergedEnv['ffmpeg'] ?? '') === '/usr/bin/ffmpeg', 't448 env wins over tools.json');
+
     $profiles = new ProfileRegistry($root . '/config/encoding-params');
     $profile = $profiles->resolve('h264-720');
     check($profile['version'] === 1 && $profile['reference'] === 'h264-720@1', 'profile resolve');
@@ -1338,6 +1372,7 @@ TV;
     check(($duplicate['code'] ?? '') === 'duplicate', 'control idempotency');
     $doctor = $server->handle(['request_id' => 'req-test-doctor', 'actor' => 'test', 'action' => 'doctor', 'payload' => []]);
     check(($doctor['ok'] ?? false) === true, 'control doctor');
+    check(count((array)($doctor['data']['tools'] ?? [])) === 5, 'control doctor lists tools');
 
     $saveRaw = <<<TV
 #type transcode
@@ -2074,6 +2109,21 @@ TV;
     check(($savedJson['runtime']['log_keep_days'] ?? 0) === 14, 'stage7 settings merged');
     check(glob($tmp . '/settings-config/runtime.json.staging-*') === [], 'stage7 settings no staging residue');
 
+    // T4-48：工具路径保存（config/tools.json）与白名单校验。
+    $savedToolSettings = $setServer->handle([
+        'request_id' => 'req-set-tools-1', 'actor' => 'test', 'action' => 'settings.save',
+        'payload' => ['tools' => ['ffmpeg' => '/opt/t/ffmpeg', 'tcpdump' => '/opt/t/tcpdump']],
+    ]);
+    $toolsFile = $tmp . '/settings-config/tools.json';
+    check(($savedToolSettings['ok'] ?? false) === true && is_file($toolsFile), 't448 tools file written');
+    $savedToolsJson = json_decode((string)file_get_contents($toolsFile), true);
+    check(($savedToolsJson['tools']['ffmpeg'] ?? '') === '/opt/t/ffmpeg', 't448 tools saved');
+    $badToolKey = $setServer->handle([
+        'request_id' => 'req-set-tools-2', 'actor' => 'test', 'action' => 'settings.save',
+        'payload' => ['tools' => ['shell' => '/bin/sh']],
+    ]);
+    check(($badToolKey['code'] ?? '') === 'settings.invalid' && ($badToolKey['status'] ?? 0) === 422, 't448 tools whitelist');
+
     $badKey = $setServer->handle([
         'request_id' => 'req-set-2', 'actor' => 'test', 'action' => 'settings.save',
         'payload' => ['runtime' => ['control.listen' => 'x']],
@@ -2089,6 +2139,17 @@ TV;
         'listen' => 'tcp://127.0.0.1:18199', 'paths' => ['root' => '/x'], 'runtime' => ['tick_ms' => 1000],
     ], $viewCtx);
     check(str_contains($sysHtml, 'data-action="save-settings"') && str_contains($sysHtml, 'data-runtime="tick_ms"'), 'stage7 settings form rendered');
+    check(str_contains($sysHtml, '工具路径') && str_contains($sysHtml, 'data-action="save-tools"'), 't448 tools card rendered');
+    $sysHtmlTools = \Streaming\Http\View::system([
+        'state' => $store->healthCheck(), 'capabilities' => ['available' => false],
+        'listen' => 'tcp://127.0.0.1:18199', 'paths' => ['root' => '/x'], 'runtime' => ['tick_ms' => 1000],
+        'tools' => [[
+            'key' => 'ffmpeg', 'label' => '转码引擎', 'path' => '/usr/bin/ffmpeg',
+            'required' => true, 'available' => true, 'version' => 'ffmpeg version 8.0-test', 'note' => '',
+        ]],
+    ], $viewCtx);
+    check(str_contains($sysHtmlTools, 'data-tool="ffmpeg"') && str_contains($sysHtmlTools, 'data-tool-state="ffmpeg"'), 't448 tool row rendered');
+    check(str_contains($sysHtmlTools, '可用') && str_contains($sysHtmlTools, 'ffmpeg version 8.0-test'), 't448 tool version rendered');
 
     // 阶段8：服务访问与 CIDR 访问控制。
     check(\Streaming\Kernel\AccessRule::inCidr('192.168.1.5', '192.168.1.0/24'), 'stage8 cidr match');

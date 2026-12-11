@@ -1342,6 +1342,54 @@
     });
   }
 
+  // 系统工具路径（T4-48）：保存路径并立即检测，状态就地更新。
+  if (document.querySelector('[data-action="save-tools"]')) {
+    const toolsHint = document.getElementById("tools-hint");
+    const setToolsHint = (text) => { if (toolsHint) toolsHint.textContent = text; };
+    const renderToolItems = (items) => {
+      (Array.isArray(items) ? items : []).forEach((item) => {
+        const key = String(item.key || "");
+        if (!key) return;
+        const stateEl = document.querySelector('[data-tool-state="' + key + '"]');
+        const versionEl = document.querySelector('[data-tool-version="' + key + '"]');
+        const path = String(item.path || "");
+        const state = path === "" ? "未配置" : (item.available ? "可用" : "不可用");
+        if (stateEl) {
+          stateEl.textContent = state;
+          stateEl.className = "pill " + (path === "" ? "warn" : (item.available ? "ok" : "bad"));
+        }
+        if (versionEl) versionEl.textContent = String(item.version || item.note || "");
+      });
+    };
+    document.addEventListener("click", async (event) => {
+      const btn = event.target.closest('[data-action="save-tools"], [data-action="detect-tools"]');
+      if (!btn) return;
+      const isSave = btn.getAttribute("data-action") === "save-tools";
+      if (isSave) {
+        const tools = {};
+        document.querySelectorAll("[data-tool]").forEach((input) => {
+          tools[input.getAttribute("data-tool")] = String(input.value || "").trim();
+        });
+        const { response, data } = await api("/api/v1/system/settings", {
+          method: "POST",
+          body: JSON.stringify({ tools: tools }),
+        });
+        if (!(response.ok && data && data.ok)) {
+          toast((data && data.message) || "保存失败", "error");
+          return;
+        }
+      }
+      const { response, data } = await api("/api/v1/tools");
+      if (response.ok && data && data.ok) {
+        renderToolItems((data.data || {}).items || []);
+        setToolsHint("检测完成");
+        if (isSave) toast("工具路径已保存并检测", "ok");
+      } else {
+        toast((data && data.message) || "检测失败", "error");
+      }
+    });
+  }
+
   // 频道生成工具（T4-38）：解析流与抓包由服务端执行，这里只展示结果并填入草稿。
   const toolsCard = document.getElementById("tools-card");
   if (toolsCard) {

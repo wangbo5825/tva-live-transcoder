@@ -209,6 +209,7 @@ final class ControlServer
                 'capabilities' => $this->context->capabilities?->summary() ?? ['available' => false],
                 'state' => $this->store->healthCheck(),
                 'paths' => $this->config['paths'],
+                'tools' => $this->streamTools()->describe(),
             ],
             default => throw new ControlError('unknown_action', "未知 action: {$action}"),
         };
@@ -468,7 +469,8 @@ final class ControlServer
      */
     private function toolsStatus(): array
     {
-        return ['tools' => $this->streamTools()->status()];
+        $tools = $this->streamTools();
+        return ['tools' => $tools->status(), 'items' => $tools->describe()];
     }
 
     /**
@@ -753,29 +755,11 @@ final class ControlServer
     private function saveSettings(array $payload): array
     {
         $incoming = $payload['runtime'] ?? null;
-        if (!is_array($incoming) || $incoming === []) {
-            throw new ControlError('settings.invalid', '缺少 runtime 设置', 422);
-        }
-        $ranges = [
-            'tick_ms' => [100, 60000],
-            'max_spawn_per_cycle' => [0, 64],
-            'log_keep_days' => [1, 365],
-            'log_max_bytes_per_channel' => [1048576, 1099511627776],
-        ];
-        $runtime = is_array($this->config['runtime'] ?? null) ? $this->config['runtime'] : [];
-        foreach ($incoming as $key => $value) {
-            if (!isset($ranges[$key])) {
-                throw new ControlError('settings.invalid', "不允许修改: {$key}", 422);
-            }
-            if (!is_numeric($value)) {
-                throw new ControlError('settings.invalid', "{$key} 必须是数字", 422);
-            }
-            $int = (int)$value;
-            [$min, $max] = $ranges[$key];
-            if ($int < $min || $int > $max) {
-                throw new ControlError('settings.invalid', "{$key} 超出范围 {$min}-{$max}", 422);
-            }
-            $runtime[$key] = $int;
+        $toolsIncoming = $payload['tools'] ?? null;
+        $hasRuntime = is_array($incoming) && $incoming !== [];
+        $hasTools = is_array($toolsIncoming) && $toolsIncoming !== [];
+        if (!$hasRuntime && !$hasTools) {
+            throw new ControlError('settings.invalid', '缺少 runtime 或 tools 设置', 422);
         }
 
         $dir = (string)($this->config['paths']['config'] ?? '');
@@ -785,22 +769,102 @@ final class ControlServer
         if (!is_dir($dir)) {
             @mkdir($dir, 0700, true);
         }
-        $path = rtrim($dir, '/\\') . '/runtime.json';
-        $json = json_encode(['runtime' => $runtime, 'updated_at' => time()], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        $tmp = $path . '.staging-' . bin2hex(random_bytes(4));
-        if (@file_put_contents($tmp, (string)$json) === false) {
-            throw new ControlError('settings.write_failed', '写入设置暂存文件失败', 500);
-        }
-        $ok = @rename($tmp, $path);
-        if (!$ok) {
-            @unlink($path);
+
+        $runtime = null;
+        if ($hasRuntime) {
+            $ranges = [
+                'tick_ms' => [100, 60000],
+                'max_spawn_per_cycle' => [0, 64],
+                'log_keep_days' => [1, 365],
+                'log_max_bytes_per_channel' => [1048576, 1099511627776],
+            ];
+            $runtime = is_array($this->config['runtime'] ?? null) ? $this->config['runtime'] : [];
+            foreach ($incoming as $key => $value) {
+                if (!isset($ranges[$key])) {
+                    throw new ControlError('settings.invalid', "不允许修改: {$key}", 422);
+                }
+                if (!is_numeric($value)) {
+                    throw new ControlError('settings.invalid', "{$key} 必须是数字", 422);
+                }
+                $int = (int)$value;
+                [$min, $max] = $ranges[$key];
+                if ($int < $min || $int > $max) {
+                    throw new ControlError('settings.invalid', "{$key} 超出范围 {$min}-{$max}", 422);
+                }
+                $runtime[$key] = $int;
+            }
+
+            $path = rtrim($dir, '/\\') . '/runtime.json';
+            $json = json_encode(['runtime' => $runtime, 'updated_at' => time()], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            $tmp = $path . '.staging-' . bin2hex(random_bytes(4));
+            if (@file_put_contents($tmp, (string)$json) === false) {
+                throw new ControlError('settings.write_failed', '写入设置暂存文件失败', 500);
+            }
             $ok = @rename($tmp, $path);
+            if (!$ok) {
+                @unlink($path);
+                $ok = @rename($tmp, $path);
+            }
+            if (!$ok) {
+                @unlink($tmp);
+                throw new ControlError('settings.write_failed', '替换设置文件失败', 500);
+            }
         }
-        if (!$ok) {
-            @unlink($tmp);
-            throw new ControlError('settings.write_failed', '替换设置文件失败', 500);
+
+        $tools = null;
+        if ($hasTools) {
+            $allowed = ['ffmpeg', 'ffprobe', 'tcpdump', 'tshark', 'ip'];
+            $toolsFile = rtrim($dir, '/\\') . '/tools.json';
+            $tools = [];
+            if (is_file($toolsFile)) {
+                $existingData = json_decode((string)@file_get_contents($toolsFile), true);
+                if (is_array($existingData) && is_array($existingData['tools'] ?? null)) {
+                    foreach ($allowed as $key) {
+                        if (is_string($existingData['tools'][$key] ?? null)) {
+                            $tools[$key] = (string)$existingData['tools'][$key];
+                        }
+                    }
+                }
+            }
+            foreach ($toolsIncoming as $key => $value) {
+                if (!in_array($key, $allowed, true)) {
+                    throw new ControlError('settings.invalid', "不允许修改: {$key}", 422);
+                }
+                if (!is_string($value)) {
+                    throw new ControlError('settings.invalid', "{$key} 路径必须是字符串", 422);
+                }
+                $value = trim($value);
+                if (strlen($value) > 512 || str_contains($value, "\n") || str_contains($value, "\r") || str_contains($value, "\0")) {
+                    throw new ControlError('settings.invalid', "{$key} 路径无效", 422);
+                }
+                $tools[$key] = $value;
+            }
+
+            $json = json_encode(['tools' => $tools, 'updated_at' => time()], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            $tmp = $toolsFile . '.staging-' . bin2hex(random_bytes(4));
+            if (@file_put_contents($tmp, (string)$json) === false) {
+                throw new ControlError('settings.write_failed', '写入工具设置暂存文件失败', 500);
+            }
+            $ok = @rename($tmp, $toolsFile);
+            if (!$ok) {
+                @unlink($toolsFile);
+                $ok = @rename($tmp, $toolsFile);
+            }
+            if (!$ok) {
+                @unlink($tmp);
+                throw new ControlError('settings.write_failed', '替换工具设置文件失败', 500);
+            }
         }
-        return ['runtime' => $runtime, 'path' => $path, 'note' => '下次启动 transcoderd 后生效'];
+
+        $result = ['note' => '下次启动 transcoderd 后生效'];
+        if ($runtime !== null) {
+            $result['runtime'] = $runtime;
+            $result['path'] = rtrim($dir, '/\\') . '/runtime.json';
+        }
+        if ($tools !== null) {
+            $result['tools'] = $tools;
+        }
+        return $result;
     }
 
     /**

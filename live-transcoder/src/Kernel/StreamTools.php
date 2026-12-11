@@ -26,10 +26,12 @@ final class StreamTools
          * @var \Closure|null
          */
         private readonly ?\Closure $exec = null,
+        private readonly string $ffmpeg = '',
+        private readonly string $ip = '',
     ) {}
 
     /**
-     * @return array{tcpdump:bool,tshark:bool,ffprobe:bool,work_dir:string}
+     * @return array{tcpdump:bool,tshark:bool,ffprobe:bool,ffmpeg:bool,ip:bool,work_dir:string}
      */
     public function status(): array
     {
@@ -37,8 +39,71 @@ final class StreamTools
             'tcpdump' => $this->executable($this->tcpdump),
             'tshark' => $this->executable($this->tshark),
             'ffprobe' => $this->executable($this->ffprobe),
+            'ffmpeg' => $this->executable($this->ffmpeg),
+            'ip' => $this->executable($this->ip),
             'work_dir' => $this->workDir,
         ];
+    }
+
+    /**
+     * 系统工具路径与检测（T4-48）：存在/可执行/版本。
+     *
+     * @return list<array{key:string,label:string,path:string,required:bool,available:bool,version:string,note:string}>
+     */
+    public function describe(): array
+    {
+        $defs = [
+            ['key' => 'ffmpeg', 'label' => '转码引擎', 'path' => $this->ffmpeg, 'required' => true, 'flag' => '-version'],
+            ['key' => 'ffprobe', 'label' => '探测工具', 'path' => $this->ffprobe, 'required' => true, 'flag' => '-version'],
+            ['key' => 'tcpdump', 'label' => '抓包工具', 'path' => $this->tcpdump, 'required' => false, 'flag' => '--version'],
+            ['key' => 'tshark', 'label' => '解析工具', 'path' => $this->tshark, 'required' => false, 'flag' => '-v'],
+            ['key' => 'ip', 'label' => '网络工具', 'path' => $this->ip, 'required' => false, 'flag' => '-V'],
+        ];
+        $items = [];
+        foreach ($defs as $def) {
+            $path = trim($def['path']);
+            $available = $this->executable($path);
+            $version = '';
+            $note = '';
+            if ($path === '') {
+                $note = '未配置路径';
+            } elseif (!$available) {
+                $note = '路径不存在或不可执行';
+            } else {
+                try {
+                    $result = $this->run([$path, $def['flag']], 3);
+                    $version = $this->firstLine($result['stdout'], $result['stderr']);
+                } catch (\Throwable $e) {
+                    $note = '无法执行版本检测';
+                }
+                if ($version === '' && $note === '') {
+                    $note = '版本未知';
+                }
+            }
+            $items[] = [
+                'key' => $def['key'],
+                'label' => $def['label'],
+                'path' => $path,
+                'required' => $def['required'],
+                'available' => $available,
+                'version' => $version,
+                'note' => $note,
+            ];
+        }
+        return $items;
+    }
+
+    /** 版本输出取首个非空行并截断，避免把多行帮助塞进页面。 */
+    private function firstLine(string $stdout, string $stderr = ''): string
+    {
+        $text = trim($stdout) !== '' ? $stdout : $stderr;
+        foreach (preg_split('/\R/', $text) ?: [] as $line) {
+            $line = trim($line);
+            if ($line !== '') {
+                return mb_substr($line, 0, 120);
+            }
+        }
+        return '';
     }
 
     /**

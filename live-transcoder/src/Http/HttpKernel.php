@@ -713,7 +713,9 @@ final class HttpKernel
         }
 
         if ($method === 'GET' && $path === '/api/v1/tools') {
-            $this->respondControl($this->forward('tools.status', []));
+            // 工具路径与检测在 Web 层完成：不依赖守护进程，保存路径后立即反映。
+            $tools = \Streaming\Kernel\App::streamTools($this->config);
+            $this->json(['ok' => true, 'data' => ['tools' => $tools->status(), 'items' => $tools->describe()]]);
             return;
         }
 
@@ -1267,6 +1269,7 @@ final class HttpKernel
             'listen' => (string)($this->config['control']['listen'] ?? ''),
             'paths' => $this->config['paths'] ?? [],
             'runtime' => $this->config['runtime'] ?? [],
+            'tools' => \Streaming\Kernel\App::streamTools($this->config)->describe(),
         ];
     }
 

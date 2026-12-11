@@ -338,6 +338,7 @@ switch ($command) {
             'socket' => $config['control']['listen'],
             'capabilities' => $context->capabilities?->summary() ?? ['available' => false],
             'state' => $store->healthCheck(),
+            'tools' => App::streamTools($config)->describe(),
             'extensions' => $extensions->loaded(),
         ];
         if (isset($options['json'])) {
@@ -346,6 +347,12 @@ switch ($command) {
             out('ffmpeg: ' . $data['ffmpeg']);
             out('ffprobe: ' . $data['ffprobe']);
             out('socket: ' . $data['socket']);
+            foreach ($data['tools'] as $tool) {
+                $state = $tool['available'] ? 'ok' : 'unavailable';
+                $detail = $tool['version'] !== '' ? $tool['version'] : (string)$tool['note'];
+                out('tool.' . $tool['key'] . ': ' . ($tool['path'] !== '' ? $tool['path'] : '(未配置)')
+                    . ' [' . $state . ']' . ($detail !== '' ? ' ' . $detail : ''));
+            }
             foreach ($extensions->doctorLines() as $line) {
                 out($line);
             }

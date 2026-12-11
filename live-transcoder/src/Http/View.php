@@ -1043,6 +1043,7 @@ final class View
     </div>
   </div>
 </section>
+' . self::toolsCard((array)($data['tools'] ?? [])) . '
 <section class="card" style="margin-top:16px">
   <div class="card-hd"><div><h3 class="card-title">诊断</h3><div class="card-sub">排查用信息，日常操作无需关注</div></div></div>
   <div class="card-bd">' . $diagBlock . '</div>
@@ -1062,6 +1063,60 @@ final class View
             . '<p class="hint">GPU 硬件编码、ABR 多码率、多输入故障切换、图片/动态水印、发布模式与访问策略、运行期钩子、质量历史与故障快照、批量操作、兼容模式与权限，均为商用能力；了解商用版请联系维护方。</p></section>';
 
         return self::layout('系统', 'system', $body, $ctx + ['crumb' => '系统', 'sub' => '运行状态与诊断']);
+    }
+
+    /**
+     * 系统工具路径与检测（T4-48）。属管理员配置面，允许显示工具名与路径。
+     *
+     * @param list<array<string,mixed>> $tools
+     */
+    private static function toolsCard(array $tools): string
+    {
+        $rows = '';
+        foreach ($tools as $tool) {
+            if (!is_array($tool)) {
+                continue;
+            }
+            $key = (string)($tool['key'] ?? '');
+            $label = (string)($tool['label'] ?? $key);
+            $path = (string)($tool['path'] ?? '');
+            $available = (bool)($tool['available'] ?? false);
+            $required = (bool)($tool['required'] ?? false);
+            $version = (string)($tool['version'] ?? '');
+            if ($path === '') {
+                $state = '未配置';
+                $pill = 'warn';
+            } elseif ($available) {
+                $state = '可用';
+                $pill = 'ok';
+            } else {
+                $state = '不可用';
+                $pill = 'bad';
+            }
+            $detail = $version !== '' ? $version : (string)($tool['note'] ?? '');
+            $rows .= '<tr>'
+                . '<td>' . self::e($label) . ($required ? ' <span class="pill idle">必需</span>' : '') . '</td>'
+                . '<td><input type="text" data-tool="' . self::e($key) . '" value="' . self::e($path) . '" placeholder="可执行文件路径"></td>'
+                . '<td><span class="pill ' . $pill . '" data-tool-state="' . self::e($key) . '">' . self::e($state) . '</span></td>'
+                . '<td><span class="muted" data-tool-version="' . self::e($key) . '">' . self::e($detail) . '</span></td>'
+                . '</tr>';
+        }
+        if ($rows === '') {
+            $rows = '<tr><td colspan="4"><div class="empty">未读取到工具状态，点「重新检测」刷新</div></td></tr>';
+        }
+
+        return '<section class="card" id="tools-config" style="margin-top:16px">'
+            . '<div class="card-hd"><div><h3 class="card-title">工具路径</h3>'
+            . '<div class="card-sub">管理员配置；环境变量优先于此处；修改后点「保存并检测」</div></div></div>'
+            . '<div class="card-bd">'
+            . '<div class="table-wrap"><table><thead><tr><th>用途</th><th>路径</th><th>状态</th><th>版本</th></tr></thead><tbody>'
+            . $rows
+            . '</tbody></table></div>'
+            . '<div class="config-actions">'
+            . '<button class="btn" type="button" data-action="save-tools">保存并检测</button>'
+            . '<button class="btn" type="button" data-action="detect-tools">重新检测</button>'
+            . '<span class="hint" id="tools-hint">转码/探测工具缺失会阻断核心功能；抓包/解析/网络工具缺失只禁用对应功能</span>'
+            . '</div></div></section>';
     }
 
     /**
