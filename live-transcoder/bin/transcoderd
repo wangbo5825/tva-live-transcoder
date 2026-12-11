@@ -93,7 +93,7 @@ $scheduler->every('cleanup.quality', 3600, static fn () => $store->pruneQualityS
 $scheduler->every('cleanup.events', 3600, static fn () => $store->pruneEvents(\Streaming\Kernel\Edition::eventRetentionSeconds(), 5000), true);
 $scheduler->every('cleanup.aggregates', 3600, static fn () => $store->pruneHealthAggregates(7776000), true);
 $scheduler->every('cleanup.incidents', 3600, static fn () => $store->pruneIncidents(2592000, 50), true);
-$scheduler->every('storage.hot', 5, static fn () => $cleanup->storageCheck(), true);
+$scheduler->every('storage.hot', 5, static fn () => $cleanup->enforceQuota(), true);
 // T3-04：孤儿进程回收——本安装目录下未被任务表跟踪的转码进程，身份复核后终止。
 $scheduler->every('cleanup.orphans', 60, static function () use ($store, $config, $log): void {
     $tracked = [];

@@ -1904,6 +1904,9 @@ final class View
             'publish.deleted' => '发布入口已删除',
             'publish.apply_failed' => '发布入口生效失败',
             'storage.high' => '存储空间偏高',
+            'storage.warn' => '存储空间预警',
+            'storage.emergency' => '存储空间紧张',
+            'storage.cleaned' => '已清理过期切片',
         ];
         $html = '';
         foreach (array_slice($events, 0, $limit) as $event) {

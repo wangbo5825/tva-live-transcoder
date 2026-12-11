@@ -1863,6 +1863,32 @@ TV;
     $previewCleaned = $cleanupManager->cleanupPreviews();
     check($previewCleaned['deleted'] === 1 && !is_file($previewDir . '/old.jpg'), 'preview cleanup');
 
+    // T3-05/T3-11：配额热清理——超 90% 删最旧切片，绝不删当前 playlist 引用与最新切片。
+    $quotaDir = $tmp . '/quota-hls';
+    @mkdir($quotaDir, 0700, true);
+    file_put_contents($quotaDir . '/playlist.m3u8', "#EXTM3U\n#EXTINF:2,\nseg3.ts\n");
+    file_put_contents($quotaDir . '/seg1.ts', str_repeat('a', 300));
+    file_put_contents($quotaDir . '/seg2.ts', str_repeat('b', 300));
+    file_put_contents($quotaDir . '/seg3.ts', str_repeat('c', 300));
+    @touch($quotaDir . '/seg1.ts', time() - 60);
+    @touch($quotaDir . '/seg2.ts', time() - 40);
+    $store->upsertTask('quota:main', 'quota', 'main', 'on', 'h');
+    $store->updateTask('quota:main', [
+        'state' => 'RUNNING',
+        'output_kind' => 'hls',
+        'output_target' => $quotaDir,
+        'storage_max_bytes' => 700,
+    ]);
+    $quotaResult = $cleanupManager->enforceQuota();
+    check($quotaResult['checked'] >= 1 && $quotaResult['deleted'] >= 1, 't305 quota cleanup deletes oldest slices');
+    check(is_file($quotaDir . '/playlist.m3u8') && is_file($quotaDir . '/seg3.ts'), 't305 active playlist and newest slice kept');
+    check(!is_file($quotaDir . '/seg1.ts'), 't305 oldest slice removed');
+    check(is_file($quotaDir . '/seg2.ts'), 't305 cleanup stops under target');
+    $quotaEvents = array_column($store->listEvents(null, 200), 'kind');
+    check(in_array('storage.cleaned', $quotaEvents, true), 't305 storage cleaned event');
+    check(in_array('storage.emergency', $quotaEvents, true), 't305 storage emergency event');
+    $store->updateTask('quota:main', ['storage_max_bytes' => 0]);
+
     $qualityDir = $tmp . '/quality-hls';
     @mkdir($qualityDir, 0700, true);
     file_put_contents($qualityDir . '/playlist.m3u8', "#EXTM3U\n#EXTINF:2,\nseg1.ts\n#EXTINF:2,\nseg2.ts\n");
