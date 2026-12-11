@@ -123,9 +123,37 @@ final class Supervisor
             }
 
             if ($this->isTaskAlive($task)) {
-                if (($task['state'] ?? '') !== 'RUNNING') {
+                $current = (string)($task['state'] ?? '');
+                // T3-01：健康失败（DEGRADED）不能被 reconcile 覆盖成 RUNNING；
+                // 持续失败达到阈值才升级为重启（事件 reason=health，进入退避，避免抖动）。
+                if ($current === 'DEGRADED') {
+                    if (!$this->degradedRestartDue($task)) {
+                        $states[] = 'DEGRADED';
+                        continue;
+                    }
+                    $this->store->addEvent($taskId, $config->name, 'task.restart', 'DEGRADED', 'STOPPING', 'health');
+                    if ($this->stopTask($config->name, $spec, $taskId)) {
+                        $stopped++;
+                    }
+                    $task = $this->store->getTask($taskId);
+                    if ($task !== null && !$this->isTaskAlive($task)) {
+                        $this->store->updateTask($taskId, [
+                            'state' => 'BACKOFF',
+                            'pid' => null,
+                            'pgid' => null,
+                            'run_id' => null,
+                            'stall_since' => null,
+                            'next_attempt_at' => time() + 10,
+                        ]);
+                        $states[] = 'BACKOFF';
+                    } else {
+                        $states[] = 'DEGRADED';
+                    }
+                    continue;
+                }
+                if ($current !== 'RUNNING') {
                     $this->store->updateTask($taskId, ['state' => 'RUNNING']);
-                    $this->store->addEvent($taskId, $config->name, 'task.recovered', (string)$task['state'], 'RUNNING');
+                    $this->store->addEvent($taskId, $config->name, 'task.recovered', $current, 'RUNNING');
                 }
                 if ($this->scheduledRestartDue($task)) {
                     $this->store->addEvent($taskId, $config->name, 'restart.scheduled', 'RUNNING', 'STOPPING', 'interval');
@@ -422,6 +450,21 @@ final class Supervisor
             isset($task['start_ticks']) ? (int)$task['start_ticks'] : null,
             $task['boot_id'] ?? null,
         );
+    }
+
+    /**
+     * T3-01：DEGRADED 持续达到阈值（默认 stall_timeout 秒）后升级为重启。
+     * 没有 stall_since（旧数据/尚未采样）时不动作，等 HealthEngine 采样写入。
+     */
+    private function degradedRestartDue(array $task): bool
+    {
+        $since = (int)($task['stall_since'] ?? 0);
+        if ($since <= 0) {
+            return false;
+        }
+        $timeout = (int)($task['stall_timeout'] ?? 10);
+        $timeout = $timeout > 0 ? $timeout : 10;
+        return time() - $since >= $timeout;
     }
 
     private function scheduledRestartDue(array $task): bool

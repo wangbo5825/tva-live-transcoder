@@ -1324,6 +1324,45 @@ TV;
     $task = $store->getTask('test:main');
     check($task !== null && $task['state'] === 'STOPPED', 'task stopped');
 
+    // T3-01：健康失败（DEGRADED）不被 reconcile 覆盖成 RUNNING；持续超过阈值升级为重启。
+    if (DIRECTORY_SEPARATOR === '/') {
+        $healthStore = StateStore::open($tmp . '/health-supervisor.sqlite');
+        $healthSup = new Supervisor($healthStore, $backend);
+        $healthStore->upsertChannel('hlt', 'transcode', 'digest', true);
+        $healthConfig = new ChannelConfig('hlt', 'transcode', '', '', [], 'digest');
+        $healthSpec = new ProcessSpec(
+            role: 'main',
+            binary: PHP_BINARY,
+            argv: [PHP_BINARY, '-r', 'sleep(30);'],
+            health: [],
+            labels: ['restartInterval' => 'off', 'restartJitter' => '0s'],
+        );
+        $healthPlan = new TaskPlan('service', [$healthSpec]);
+        $healthBudget = 1;
+        $healthSup->reconcileChannel($healthStore->getChannel('hlt'), $healthConfig, $healthPlan, $healthBudget);
+        $healthTask = $healthStore->getTask('hlt:main');
+        check($healthTask !== null && (int)$healthTask['pid'] > 0, 't301 supervisor spawned for health');
+        $healthStore->updateTask('hlt:main', ['state' => 'DEGRADED', 'stall_since' => time(), 'stall_timeout' => 10]);
+        $healthBudget = 1;
+        $healthSup->reconcileChannel($healthStore->getChannel('hlt'), $healthConfig, $healthPlan, $healthBudget);
+        $healthTask = $healthStore->getTask('hlt:main');
+        check(($healthTask['state'] ?? '') === 'DEGRADED', 't301 degraded state preserved by reconcile');
+        $healthStore->updateTask('hlt:main', ['state' => 'DEGRADED', 'stall_since' => time() - 60, 'stall_timeout' => 10]);
+        $healthBudget = 1;
+        $healthSup->reconcileChannel($healthStore->getChannel('hlt'), $healthConfig, $healthPlan, $healthBudget);
+        $healthTask = $healthStore->getTask('hlt:main');
+        check(
+            ($healthTask['state'] ?? '') === 'BACKOFF' && (int)($healthTask['next_attempt_at'] ?? 0) > time(),
+            't301 degraded restart enters backoff'
+        );
+        $restartEvents = array_values(array_filter(
+            $healthStore->listEvents('hlt', 50),
+            static fn (array $e): bool => ($e['kind'] ?? '') === 'task.restart'
+        ));
+        check($restartEvents !== [] && (string)($restartEvents[0]['reason'] ?? '') === 'health', 't301 degraded restart event');
+        $healthSup->stopChannel('hlt');
+    }
+
     // T4-53（C1）：已停止的任务再次 reconcile 不得重复写 task.stopped（否则事件表无限膨胀）。
     // 用独立库与独立频道，避免影响后续依赖 test:main 的用例。
     $dedupeStore = StateStore::open($tmp . '/dedupe-state.sqlite');
