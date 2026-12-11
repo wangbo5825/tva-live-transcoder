@@ -94,6 +94,32 @@ $scheduler->every('cleanup.events', 3600, static fn () => $store->pruneEvents(\S
 $scheduler->every('cleanup.aggregates', 3600, static fn () => $store->pruneHealthAggregates(7776000), true);
 $scheduler->every('cleanup.incidents', 3600, static fn () => $store->pruneIncidents(2592000, 50), true);
 $scheduler->every('storage.hot', 5, static fn () => $cleanup->storageCheck(), true);
+// T3-04：孤儿进程回收——本安装目录下未被任务表跟踪的转码进程，身份复核后终止。
+$scheduler->every('cleanup.orphans', 60, static function () use ($store, $config, $log): void {
+    $tracked = [];
+    foreach ($store->listTasks() as $task) {
+        $pid = (int)($task['pid'] ?? 0);
+        if ($pid > 0) {
+            $tracked[] = $pid;
+        }
+    }
+    $reclaimed = \Streaming\Kernel\OrphanReclaimer::reclaim(
+        (string)($config['paths']['root'] ?? ''),
+        $tracked,
+        getmypid()
+    );
+    foreach ($reclaimed as $orphan) {
+        if (empty($orphan['killed'])) {
+            continue;
+        }
+        $log('warn', 'orphan.reclaimed ' . (string)json_encode($orphan, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        try {
+            $store->addEvent(null, (string)($orphan['channel'] ?: 'system'), 'orphan.reclaimed', null, 'STOPPED', 'orphan', 'pid=' . (int)$orphan['pid']);
+        } catch (\Throwable $e) {
+            $log('warn', 'orphan event failed: ' . $e->getMessage());
+        }
+    }
+}, true);
 $tickMs = (int)($config['runtime']['tick_ms'] ?? 1000);
 
 try {

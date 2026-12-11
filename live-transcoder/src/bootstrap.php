@@ -47,6 +47,7 @@ require_once __DIR__ . '/Kernel/HookRunner.php';
 require_once __DIR__ . '/Kernel/StreamTools.php';
 require_once __DIR__ . '/Kernel/DoctorReport.php';
 require_once __DIR__ . '/Kernel/OrphanScanner.php';
+require_once __DIR__ . '/Kernel/OrphanReclaimer.php';
 require_once __DIR__ . '/Kernel/DiagnosticsBundle.php';
 require_once __DIR__ . '/Kernel/ConfigLoader.php';
 require_once __DIR__ . '/Kernel/ConfigValidator.php';

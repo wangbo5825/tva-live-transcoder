@@ -1415,6 +1415,43 @@ TV;
         $boSup->stopChannel('bo');
     }
 
+    // T3-04：孤儿回收——只终止本安装目录下未被任务表跟踪、且身份复核通过的进程。
+    if (DIRECTORY_SEPARATOR === '/') {
+        $orphanRoot = $tmp . '/orphan-reclaim';
+        @mkdir($orphanRoot . '/var/media/hls/zombie', 0700, true);
+        @mkdir($orphanRoot . '/var/media/hls/keep', 0700, true);
+        $orphanSpawn = static function (string $marker) {
+            @file_put_contents($marker, "x\n");
+            $tail = is_file('/usr/bin/tail') ? '/usr/bin/tail' : 'tail';
+            $proc = @proc_open(
+                [$tail, '-f', $marker],
+                [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
+                $pipes
+            );
+            return is_resource($proc) ? $proc : null;
+        };
+        $orphanProc = $orphanSpawn($orphanRoot . '/var/media/hls/zombie/seg.ts');
+        $trackedProc = $orphanSpawn($orphanRoot . '/var/media/hls/keep/seg.ts');
+        usleep(400000);
+        $orphanPid = (int)(proc_get_status($orphanProc)['pid'] ?? 0);
+        $trackedPid = (int)(proc_get_status($trackedProc)['pid'] ?? 0);
+        check($orphanPid > 0 && $trackedPid > 0, 't304 orphan fixture spawned');
+        $reclaimed = \Streaming\Kernel\OrphanReclaimer::reclaim($orphanRoot, [$trackedPid], getmypid());
+        check(
+            count($reclaimed) === 1 && $reclaimed[0]['pid'] === $orphanPid && $reclaimed[0]['killed'] === true,
+            't304 orphan reclaimed with identity check'
+        );
+        check(($reclaimed[0]['channel'] ?? '') === 'zombie', 't304 orphan channel derived');
+        usleep(300000);
+        check((proc_get_status($orphanProc)['running'] ?? true) === false, 't304 orphan process terminated');
+        check((proc_get_status($trackedProc)['running'] ?? false) === true, 't304 tracked process untouched');
+        proc_terminate($trackedProc, 9);
+        proc_close($trackedProc);
+        if ($orphanProc !== null) {
+            @proc_close($orphanProc);
+        }
+    }
+
     // T4-53（C1）：已停止的任务再次 reconcile 不得重复写 task.stopped（否则事件表无限膨胀）。
     // 用独立库与独立频道，避免影响后续依赖 test:main 的用例。
     $dedupeStore = StateStore::open($tmp . '/dedupe-state.sqlite');
