@@ -160,7 +160,9 @@ fi
 
 # 6) 健康接口（可选：服务已在跑时）
 if [ -n "$PORT" ] && command -v curl >/dev/null 2>&1; then
-  code="$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$PORT/api/v1/health" 2>/dev/null || echo 000)"
+  # curl 连不上时仍会打印 000 且退出非 0；用 || true 避免再拼一个 000（历史上出现 000000）
+  code="$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$PORT/api/v1/health" 2>/dev/null || true)"
+  [ -n "$code" ] || code="000"
   if [ "$code" = "200" ]; then
     add PASS health "GET /api/v1/health 200"
   elif [ "$STRICT_HEALTH" -eq 1 ]; then

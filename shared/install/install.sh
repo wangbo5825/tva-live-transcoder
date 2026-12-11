@@ -107,6 +107,11 @@ if [ "$SUPERVISOR" = "auto" ]; then
   fi
 fi
 
+if [ "$RUN_AS" != "root" ] && ! id -u "$RUN_AS" >/dev/null 2>&1; then
+  echo "ERROR: 运行用户不存在: $RUN_AS（先创建用户，或改用 --run-as root）" >&2
+  exit 2
+fi
+
 echo "== 一键安装 $SUBSYSTEM =="
 echo "  包目录: $PKG_ROOT"
 echo "  prefix: $PREFIX"
@@ -159,6 +164,16 @@ if [ "$DRY" -eq 0 ] && [ "$PKG_ROOT" != "$(cd "$PREFIX" 2>/dev/null && pwd)" ]; 
   echo "  代码已部署到 $PREFIX"
 fi
 
+# --run-as 非 root：代码与数据目录交给运行用户（配置目录 0700，别的用户读不了）
+if [ "$RUN_AS" != "root" ] && [ "$DRY" -eq 0 ]; then
+  for d in bin src public config var; do
+    if [ -e "$PREFIX/$d" ]; then
+      chown -R "$RUN_AS" "$PREFIX/$d" || fail "运行用户" "chown -R $RUN_AS $PREFIX/$d"
+    fi
+  done
+  echo "  运行用户：$RUN_AS（代码与数据目录已移交）"
+fi
+
 step 3 "运行时"
 if [ "$SKIP_RUNTIME" -eq 1 ]; then
   echo "  （--skip-runtime：跳过运行时安装/检查，使用系统 PHP）"
@@ -184,7 +199,32 @@ else
 fi
 
 step 6 "冒烟验证"
-run bash "$HERE/verify.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --port "$PORT" --strict-health $(php_flag) || fail "冒烟验证" "sudo bash install/verify.sh --subsystem $SUBSYSTEM --prefix $PREFIX --port $PORT --strict-health $(php_flag)"
+STRICT_HEALTH=1
+if [ "$NO_SITE" -eq 1 ]; then
+  # 未安装站点时没有可访问的 HTTP 入口，健康检查不参与判定（避免 --no-site 假 FAIL）
+  STRICT_HEALTH=0
+elif [ "$SUPERVISOR" = "none" ]; then
+  # 无托管：安装过程不会启动守护进程，提示用 start.sh 启动后再验证
+  STRICT_HEALTH=0
+  echo "  （supervisor=none：安装不启动服务；站点就绪后执行 $PREFIX/bin/start.sh）"
+fi
+if [ "$DRY" -eq 0 ] && [ "$STRICT_HEALTH" -eq 1 ] && command -v curl >/dev/null 2>&1; then
+  # 服务刚启动时守护进程尚未写入租约，短暂等待健康接口 200（最多 60s），避免安装假失败
+  waited=0
+  code=""
+  while [ "$waited" -lt 60 ]; do
+    code="$(curl -s -o /dev/null -w '%{http_code}' -m 2 "http://127.0.0.1:$PORT/api/v1/health" 2>/dev/null || true)"
+    [ -n "$code" ] || code="000"
+    [ "$code" = "200" ] && break
+    sleep 2; waited=$((waited + 2))
+  done
+  echo "  （健康检查等待 ${waited}s，HTTP ${code}）"
+fi
+if [ "$STRICT_HEALTH" -eq 1 ]; then
+  run bash "$HERE/verify.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --port "$PORT" --strict-health $(php_flag) || fail "冒烟验证" "sudo bash install/verify.sh --subsystem $SUBSYSTEM --prefix $PREFIX --port $PORT --strict-health $(php_flag)"
+else
+  run bash "$HERE/verify.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --port "$PORT" $(php_flag) || fail "冒烟验证" "sudo bash install/verify.sh --subsystem $SUBSYSTEM --prefix $PREFIX --port $PORT $(php_flag)"
+fi
 
 echo
 echo "安装完成：PASS，FAIL=0"

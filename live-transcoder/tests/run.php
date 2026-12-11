@@ -1219,6 +1219,18 @@ TV;
     $leaseB = $store->leaseAcquire('owner-b', 5);
     check($leaseB !== null && $leaseB['token'] === 2, 'lease fencing token');
 
+    // 同主机 + 原 pid 已退出（崩溃/强杀）时允许立即接管，不必等 TTL（仅 Linux 用 /proc 判断）
+    if (DIRECTORY_SEPARATOR === '/') {
+        $leasePeek = new PDO('sqlite:' . $db);
+        $deadOwner = gethostname() . ':999999';
+        $deadExpires = time() + 30;
+        $leasePeek->exec("UPDATE supervisor_lease SET owner = '" . $deadOwner . "', pid = 999999, expires_at = " . $deadExpires . ' WHERE id = 1');
+        $takeoverOwner = gethostname() . ':' . getmypid();
+        $takeover = $store->leaseAcquire($takeoverOwner, 5);
+        check($takeover !== null && $takeover['token'] === 3, 'lease takeover from dead pid');
+        $store->leaseRelease($takeoverOwner, $takeover['token'] ?? 0);
+    }
+
     $store->upsertChannel('test', 'transcode', 'digest', true);
     $store->setDesiredState('test', 'on');
     $stored = $store->getChannel('test');

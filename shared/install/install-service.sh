@@ -145,7 +145,7 @@ LimitNOFILE=65536
 # 媒体处理需要访问设备与低端口时由 root 直接获得，不加额外 capability
 
 [Install]
-$( [ "$SUPERVISOR" = "systemd-user" ] && echo "default.target" || echo "multi-user.target" )
+WantedBy=$( [ "$SUPERVISOR" = "systemd-user" ] && echo "default.target" || echo "multi-user.target" )
 EOF
 }
 

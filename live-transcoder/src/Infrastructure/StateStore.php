@@ -87,11 +87,21 @@ final class StateStore
             }
 
             $expired = (int)$row['expires_at'] <= $now;
-            if (!$expired && $row['owner'] !== $owner) {
+            // 同主机且原进程已不存在：视为崩溃/强杀残留，允许立即接管（不必等 TTL 到期）。
+            // 仅 Linux 用 /proc 判断，避免 Windows 无 /proc 时误判活锁。
+            $stale = false;
+            if (!$expired && $row['owner'] !== $owner && DIRECTORY_SEPARATOR === '/') {
+                $ownerHost = explode(':', (string)$row['owner'], 2)[0] ?? '';
+                $ownerPid = (int)($row['pid'] ?? 0);
+                if ($ownerHost === gethostname() && $ownerPid > 0 && !is_dir('/proc/' . $ownerPid)) {
+                    $stale = true;
+                }
+            }
+            if (!$expired && !$stale && $row['owner'] !== $owner) {
                 return null;
             }
 
-            $token = $expired ? ((int)$row['fencing_token'] + 1) : (int)$row['fencing_token'];
+            $token = ($expired || $stale) ? ((int)$row['fencing_token'] + 1) : (int)$row['fencing_token'];
             $update = $pdo->prepare(
                 'UPDATE supervisor_lease
                  SET owner = :owner, pid = :pid, acquired_at = :now, updated_at = :now,
