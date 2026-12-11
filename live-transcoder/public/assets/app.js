@@ -293,6 +293,45 @@
     }
   }
 
+  async function suggestChannelId(button) {
+    const nameInput = document.getElementById("new-channel-name");
+    const idInput = document.getElementById("new-channel-id");
+    if (!idInput) {
+      return;
+    }
+    const name = nameInput ? String(nameInput.value || "").trim() : "";
+    if (!name) {
+      if (button) toast("先填写频道名", "error");
+      return;
+    }
+    const { response, data } = await api("/api/v1/channels/id/suggest?channel=" + encodeURIComponent(name));
+    if (response.ok && data && data.ok) {
+      idInput.value = String((data.data || {}).channel_id || "");
+      idInput.removeAttribute("data-manual");
+      if (button) toast("已重新生成频道 ID", "ok");
+    } else if (button) {
+      toast((data && data.message) || "生成频道 ID 失败", "error");
+    }
+  }
+
+  function copyText(text) {
+    if (!text) {
+      return;
+    }
+    const done = () => toast("已复制", "ok");
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(done).catch(() => {});
+      return;
+    }
+    const area = document.createElement("textarea");
+    area.value = text;
+    document.body.appendChild(area);
+    area.select();
+    document.execCommand("copy");
+    area.remove();
+    done();
+  }
+
   async function createChannel(button) {
     const form = button.closest("#new-channel-form");
     if (!form) {
@@ -308,12 +347,14 @@
     const textarea = form.querySelector("textarea");
     const raw = textarea ? textarea.value : "";
     const box = form.querySelector("[data-feedback]");
+    const idInput = document.getElementById("new-channel-id");
+    const channelId = idInput ? String(idInput.value || "").trim() : "";
 
     button.disabled = true;
     try {
       const { response, data } = await api(channelUrl(name) + "/config", {
         method: "PUT",
-        body: JSON.stringify({ raw: raw, if_digest: "", force: false }),
+        body: JSON.stringify({ raw: raw, if_digest: "", force: false, channel_id: channelId }),
       });
       if (response.ok && data && data.ok) {
         toast("频道已创建", "ok");
@@ -380,6 +421,14 @@
     }
     if (action === "create-channel") {
       createChannel(target);
+      return;
+    }
+    if (action === "suggest-channel-id") {
+      suggestChannelId(target);
+      return;
+    }
+    if (action === "copy-text") {
+      copyText(target.getAttribute("data-copy") || "");
       return;
     }
     if (action === "config-save") {
@@ -467,6 +516,25 @@
     const inputsBox = document.getElementById("wiz-inputs");
     const outputsBox = document.getElementById("wiz-outputs");
     const mergeBox = document.getElementById("wiz-merge-preview");
+
+    // 新建频道：频道 ID 默认随频道名派生；用户手改过后不再自动覆盖（「重新生成」仍可强制刷新）。
+    const wizardNameInput = document.getElementById("new-channel-name");
+    const wizardIdInput = document.getElementById("new-channel-id");
+    if (wizardNameInput && wizardIdInput && !wizardIdInput.hasAttribute("readonly")) {
+      let idTimer = null;
+      wizardIdInput.addEventListener("input", () => wizardIdInput.setAttribute("data-manual", "1"));
+      wizardNameInput.addEventListener("input", () => {
+        if (wizardIdInput.hasAttribute("data-manual")) {
+          return;
+        }
+        clearTimeout(idTimer);
+        idTimer = setTimeout(() => {
+          if (wizardNameInput.value.trim() !== "") {
+            suggestChannelId(null);
+          }
+        }, 350);
+      });
+    }
 
     const initEl = document.getElementById("wiz-init");
     const emptyInput = () => ({

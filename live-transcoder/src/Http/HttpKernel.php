@@ -258,6 +258,7 @@ final class HttpKernel
             if (!$info['exists']) {
                 throw new HttpError(404, "配置不存在: {$name}");
             }
+            $info['channel_id'] = $this->channelIdForName($name);
             $this->htmlResponse(View::editChannel($name, $info, $ctx));
             return;
         }
@@ -694,6 +695,18 @@ final class HttpKernel
             return;
         }
 
+        // T4-31/32：按当前占用集合派生频道 ID（向导「重新生成」与自动填充用，规则只在服务端）。
+        if ($method === 'GET' && $path === '/api/v1/channels/id/suggest') {
+            $name = (string)($_GET['channel'] ?? '');
+            if ($name === '') {
+                throw new HttpError(422, '缺少频道名');
+            }
+            $name = $this->safeName($name);
+            $id = \Streaming\Kernel\ChannelIdResolver::suggest($this->store, $this->tvlistDir(), $name);
+            $this->json(['ok' => true, 'data' => ['channel_id' => $id]]);
+            return;
+        }
+
         if ($method === 'GET' && $path === '/api/v1/events') {
             $limit = (int)($_GET['limit'] ?? 50);
             $this->json(['ok' => true, 'data' => ['events' => $this->store->listEvents(null, $limit)]]);
@@ -1013,6 +1026,7 @@ final class HttpKernel
             $raw = '';
             $ifDigest = '';
             $force = false;
+            $channelId = '';
             $contentType = strtolower((string)($_SERVER['CONTENT_TYPE'] ?? ''));
             if (str_contains($contentType, 'application/json')) {
                 $json = json_decode($body, true);
@@ -1022,16 +1036,19 @@ final class HttpKernel
                 $raw = (string)($json['raw'] ?? '');
                 $ifDigest = (string)($json[ApiKeys::IF_DIGEST] ?? '');
                 $force = (bool)($json['force'] ?? false);
+                $channelId = (string)($json['channel_id'] ?? '');
             } else {
                 $raw = $body;
                 $ifDigest = (string)($_SERVER[ApiKeys::HTTP_IF_DIGEST] ?? ($_GET[ApiKeys::IF_DIGEST] ?? ''));
                 $force = (string)($_GET['force'] ?? '') === '1';
+                $channelId = (string)($_GET['channel_id'] ?? '');
             }
             $response = $this->forward('config.save', [
                 'channel' => $name,
                 'raw' => $raw,
                 ApiKeys::IF_DIGEST => $ifDigest,
                 'force' => $force,
+                'channel_id' => $channelId,
             ]);
             $this->respondControl($this->enrichConfigConflict($name, $raw, $ifDigest, $response));
             return;
@@ -1659,6 +1676,20 @@ final class HttpKernel
             }
         }
         return array_values($byName);
+    }
+
+    /** 频道展示/编辑用的权威 ID：状态库优先，缺失时按占用集合派生。 */
+    private function channelIdForName(string $name): string
+    {
+        foreach ($this->collectChannels() as $row) {
+            if ((string)($row['name'] ?? '') === $name) {
+                $id = (string)($row['channel_id'] ?? '');
+                if ($id !== '') {
+                    return $id;
+                }
+            }
+        }
+        return \Streaming\Kernel\ChannelIdResolver::suggest($this->store, $this->tvlistDir(), $name);
     }
 
     /**

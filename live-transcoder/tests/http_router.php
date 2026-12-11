@@ -52,6 +52,11 @@ $config['auth'] = ['file' => $testRoot . '/var/state/admin-user.json'];
 $config['ffmpeg'] = PHP_BINARY;
 $config['ffprobe'] = PHP_BINARY;
 $config['control']['listen'] = 'tcp://127.0.0.1:1';
+// 有控制面 stub 时走真实写路径（config.save 等）；否则保持 503 语义。
+$controlPort = (int)getenv('TVA_TEST_CONTROL_PORT');
+if ($controlPort > 0) {
+    $config['control']['listen'] = 'tcp://127.0.0.1:' . $controlPort;
+}
 
 $store = StateStore::open($config['paths']['state']);
 $context = new RuntimeContext(

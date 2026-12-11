@@ -335,6 +335,42 @@ final class ControlServer
             throw new ControlError('config.conflict', '配置已被外部修改，请刷新后再保存', 409);
         }
 
+        // T4-31/32：频道 ID。创建时可指定；已有 ID 不可修改；未指定则按占用集合派生。
+        $existingRow = $this->store->getChannel($channel);
+        $existingId = is_array($existingRow) ? trim((string)($existingRow['channel_id'] ?? '')) : '';
+        if ($existingId !== '' && !\Streaming\Kernel\ChannelId::isValid($existingId)) {
+            $existingId = '';
+        }
+        $requestedId = strtolower(trim((string)($payload['channel_id'] ?? '')));
+        $tvlistDir = dirname($path);
+        try {
+            if ($existingId !== '') {
+                if ($requestedId !== '' && $requestedId !== $existingId) {
+                    throw new ControlError('channel_id.immutable', '频道 ID 创建后不可修改', 422);
+                }
+                $channelId = $existingId;
+            } elseif ($requestedId !== '') {
+                $channelId = \Streaming\Kernel\ChannelIdResolver::validateRequested($requestedId, $this->store, $tvlistDir, $channel);
+            } else {
+                $channelId = \Streaming\Kernel\ChannelIdResolver::suggest($this->store, $tvlistDir, $channel);
+            }
+        } catch (\Streaming\Kernel\ChannelIdException $e) {
+            throw new ControlError($e->reasonCode, $e->getMessage(), 422);
+        }
+
+        // 新建频道时把 ID 作为人工备注写进 tvlist（`#id <id>`）：解析器不回读，
+        // 权威始终是状态库；在计算 digest 之前注入，保证响应 digest 与文件一致。
+        if ($previousDigest === null && preg_match('/^#id\s+\S+/m', $raw) !== 1) {
+            $lines = preg_split('/\R/', $raw) ?: [];
+            $directive = '#id ' . $channelId;
+            if (isset($lines[0]) && preg_match('/^#type\s+/', $lines[0]) === 1) {
+                array_splice($lines, 1, 0, [$directive]);
+            } else {
+                array_unshift($lines, $directive);
+            }
+            $raw = implode("\n", $lines) . (str_ends_with($raw, "\n") ? "\n" : '');
+        }
+
         // 落盘前完成解析与计划预演；解析失败或缺少 #type 直接拒绝。
         if ((new ConfigLoader())->loadString($raw, $channel)->type === '') {
             throw new ControlError('config.invalid', '缺少 #type', 422);
@@ -369,11 +405,26 @@ final class ControlServer
         $this->store->addEvent(null, $channel, 'config.saved', null, null, 'control', 'digest=' . $validation['config']->digest);
 
         // #enabled 显式变化时同步期望状态；其余情况保持管理员手工 start/stop 的意图。
-        $current = $this->store->getChannel($channel);
+        $current = $existingRow;
         if (is_array($current) && $validation['config']->enabled() !== (bool)($current['enabled'] ?? false)) {
             $this->store->setDesiredState($channel, $validation['config']->enabled() ? 'on' : 'off');
-            $current = $this->store->getChannel($channel);
         }
+        // 创建即落库（不依赖 reconcile）：显式写入刚确定/指定的频道 ID；已有 ID 由 SQL 保留不被覆盖。
+        try {
+            $this->store->upsertChannel(
+                $channel,
+                $validation['config']->type,
+                $validation['config']->digest,
+                $validation['config']->enabled(),
+                $channelId
+            );
+        } catch (\PDOException $e) {
+            if ($previousDigest === null) {
+                @unlink($path);
+            }
+            throw new ControlError('channel_id.taken', '频道 ID 已被占用: ' . $channelId, 422);
+        }
+        $current = $this->store->getChannel($channel);
 
         // 运行中的频道在语义变化时重启，确保新配置立即生效。
         $restarted = $previousDigest !== null
@@ -390,6 +441,7 @@ final class ControlServer
 
         return [
             'channel' => $channel,
+            'channel_id' => $channelId,
             'digest' => $validation['config']->digest,
             'previous_digest' => $previousDigest,
             'kind' => $validation['plan']->kind,

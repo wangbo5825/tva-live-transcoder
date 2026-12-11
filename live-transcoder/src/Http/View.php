@@ -373,8 +373,10 @@ final class View
                 $channel['outputs'] ?? []
             ));
             $quality = is_array($channel['quality'] ?? null) ? $channel['quality'] : null;
+            $channelId = (string)($channel['channel_id'] ?? '');
             $rows .= '<tr data-status="' . self::e($key) . '" data-quality="' . self::e((string)($quality['state'] ?? 'none')) . '" data-search="' . self::e(strtolower($name . ' ' . ($channel['source'] ?? ''))) . '">'
-                . '<td><a class="name" href="/channels/' . rawurlencode($name) . '">' . self::e($name) . '</a><div class="sub">' . self::e($channel['type']) . '</div></td>'
+                . '<td><a class="name" href="/channels/' . rawurlencode($name) . '">' . self::e($name) . '</a>'
+                . '<div class="sub">' . ($channelId !== '' ? '#' . self::e($channelId) . ' · ' : '') . self::e($channel['type']) . '</div></td>'
                 . '<td>' . self::statePill((string)$channel['observed']) . '<div class="sub">' . self::e(self::comboInfo((string)$channel['desired'], (string)$channel['observed'])['text']) . '</div></td>'
                 . '<td>' . self::qualityCell($quality) . '</td>'
                 . '<td><span class="source-url" title="' . self::e($channel['source']) . '">' . self::e($channel['source'] ?: '—') . '</span></td>'
@@ -427,6 +429,7 @@ final class View
     {
         $values = [
             'channel' => '', 'type' => 'transcode', 'enabled' => 'false', 'desc' => '',
+            'channel_id' => '',
             'inputs' => [['url' => 'rtsp://127.0.0.1/live/new-channel', 'proto' => 'auto', 'priority' => '10']],
             'outputs' => [['name' => 'hls', 'type' => 'hls', 'profile' => 'h264-720',
                 'target' => '/data/streaming/live-transcoder/new-channel', 'segment' => '2', 'list' => '6']],
@@ -447,6 +450,7 @@ final class View
         $raw = (string)($info['raw'] ?? '');
         $fields = self::wizardArrays($raw);
         $fields['channel'] = $name;
+        $fields['channel_id'] = (string)($info['channel_id'] ?? '');
         $digest = (string)($info['digest'] ?? '');
         $caps = (array)($ctx['caps'] ?? []);
         $hooksCard = '';
@@ -581,6 +585,7 @@ final class View
             ? '<input type="hidden" id="wiz-digest" value="' . self::e($digest) . '">'
             : '';
         $nameReadonly = $isEdit ? ' readonly' : '';
+        $idReadonly = $isEdit ? ' readonly' : '';
         $profiles = [];
         foreach ((array)($ctx['profiles'] ?? []) as $profile) {
             if (is_array($profile) && (string)($profile['name'] ?? '') !== '') {
@@ -617,6 +622,14 @@ final class View
         <div class="form-grid">
           <div class="field"><label for="new-channel-name">频道名</label>
             <input id="new-channel-name" name="channel" type="text" value="' . self::e((string)$v['channel']) . '"' . $nameReadonly . ' placeholder="例如 cctv1" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" required></div>
+          <div class="field"><label for="new-channel-id">频道 ID</label>
+            <div class="config-actions">
+              <input id="new-channel-id" type="text" value="' . self::e((string)($v['channel_id'] ?? '')) . '"' . $idReadonly . ' placeholder="4–12 位小写字母或数字" pattern="[a-z0-9]{4,12}">
+              ' . ($isEdit ? '' : '<button class="btn" type="button" data-action="suggest-channel-id">重新生成</button>') . '
+            </div>
+            <div class="hint">' . ($isEdit
+                ? '创建后不可修改；发布地址 /live/' . self::e((string)($v['channel_id'] ?? '')) . '/'
+                : '默认按频道名派生，可修改；创建后不可变') . '</div></div>
           <div class="field"><label for="wiz-type">插件类型</label>
             <select id="wiz-type"><option value="transcode"' . ($v['type'] === 'transcode' ? ' selected' : '') . '>transcode</option><option value="hls"' . ($v['type'] === 'hls' ? ' selected' : '') . '>hls（legacy）</option></select></div>
           <div class="field"><label for="wiz-enabled">启用状态</label>
@@ -692,6 +705,12 @@ final class View
             $attempts += (int)($task['attempts'] ?? 0);
         }
         $combo = self::comboInfo($desired, $observed, $attempts);
+        $channelId = (string)($channel['channel_id'] ?? '');
+        $idMeta = $channelId === '' ? '' :
+            '<span>频道 ID <b class="mono">#' . self::e($channelId) . '</b>'
+            . '<button class="btn btn-sm" type="button" data-action="copy-text" data-copy="' . self::e($channelId) . '">复制</button></span>'
+            . '<span>发布地址 <b class="mono">/live/' . self::e($channelId) . '/</b>'
+            . '<button class="btn btn-sm" type="button" data-action="copy-text" data-copy="/live/' . self::e($channelId) . '/">复制</button></span>';
 
         // 原型 10 tab；quality 为现状附加 tab（原型健康页含质量检查），保留以免丢失既有能力。
         $tabs = [
@@ -740,6 +759,7 @@ final class View
       <span>状态 <b>' . self::e($combo['text']) . '</b></span>
       <span>目标 <b>' . self::e(self::desiredLabel($desired)) . '</b></span>
       <span>实际 <b>' . self::e(self::stateLabel($observed)) . '</b></span>
+      ' . $idMeta . '
     </div>
   </div>
   <div class="page-actions">

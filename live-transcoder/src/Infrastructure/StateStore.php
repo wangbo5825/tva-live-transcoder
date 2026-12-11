@@ -175,7 +175,7 @@ final class StateStore
                 type = excluded.type,
                 digest = excluded.digest,
                 enabled = excluded.enabled,
-                channel_id = COALESCE(channels.channel_id, excluded.channel_id),
+                channel_id = COALESCE(NULLIF(channels.channel_id, \'\'), excluded.channel_id),
                 updated_at = excluded.updated_at'
         );
         $stmt->execute([

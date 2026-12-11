@@ -24,6 +24,7 @@ $tmp = sys_get_temp_dir() . '/tva-test-' . bin2hex(random_bytes(4));
 $pass = 0;
 $fail = 0;
 $httpProc = null;
+$controlProc = null;
 
 function check(bool $condition, string $name, string $detail = ''): void
 {
@@ -125,35 +126,10 @@ function httpBodyLeaksInternal(string $body): bool
 }
 
 /**
- * 启动测试 HTTP 服务，返回 [进程句柄, 端口]。
- *
- * 两边都能跑：
- * - 普通 PHP CLI → `php -S` 直接用 http_router.php 作路由；
- * - FrankenPHP（WSL 里的测试机只有它）→ `frankenphp php-server`，
- *   临时站点根放一个 index.php 转发到 http_router.php。
- * 也可以用 TVA_TEST_PHP 显式指定可执行文件。
- *
- * @return array{0:resource|null,1:int}
+ * 解析可用的 PHP CLI / FrankenPHP 可执行文件（HTTP 与控制面 stub 共用）。
  */
-function startHttpServer(string $root, string $router, string $log): array
+function phpCliBinary(): string
 {
-    $socket = @stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
-    if (!is_resource($socket)) {
-        throw new \RuntimeException('无法分配测试端口: ' . $errstr);
-    }
-    $name = (string)stream_socket_get_name($socket, false);
-    fclose($socket);
-    $port = (int)substr($name, (int)strrpos($name, ':') + 1);
-    if ($port <= 0) {
-        throw new \RuntimeException('测试端口无效');
-    }
-
-    $env = getenv();
-    $env['TVA_TEST_ROOT'] = $root;
-    $env['TVA_TEST_PORT'] = (string)$port;
-
-    // 可执行文件解析：优先 TVA_TEST_PHP，其次 PHP_BINARY，最后 /proc/self/exe。
-    // 只接受 php* 或 frankenphp：FrankenPHP 的 php-cli 有时把 PHP_BINARY 写成脚本路径。
     $candidates = [];
     $explicit = (string)getenv('TVA_TEST_PHP');
     if ($explicit !== '') {
@@ -165,7 +141,6 @@ function startHttpServer(string $root, string $router, string $log): array
     if (is_readable('/proc/self/exe')) {
         $candidates[] = (string)readlink('/proc/self/exe');
     }
-    $binary = '';
     foreach ($candidates as $candidate) {
         if (!preg_match('/^(?:php\d*(?:\.\d+)*(?:\.exe)?|frankenphp)$/', strtolower(basename($candidate)))) {
             continue;
@@ -173,12 +148,78 @@ function startHttpServer(string $root, string $router, string $log): array
         if (!is_executable($candidate)) {
             continue;
         }
-        $binary = $candidate;
-        break;
+        return $candidate;
     }
-    if ($binary === '') {
-        throw new \RuntimeException('找不到可用的 PHP CLI / FrankenPHP 可执行文件（可用 TVA_TEST_PHP 指定）');
+    throw new \RuntimeException('找不到可用的 PHP CLI / FrankenPHP 可执行文件（可用 TVA_TEST_PHP 指定）');
+}
+
+/** 申请一个空闲本地端口。 */
+function freePort(): int
+{
+    $socket = @stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+    if (!is_resource($socket)) {
+        throw new \RuntimeException('无法分配测试端口: ' . $errstr);
     }
+    $name = (string)stream_socket_get_name($socket, false);
+    fclose($socket);
+    $port = (int)substr($name, (int)strrpos($name, ':') + 1);
+    if ($port <= 0) {
+        throw new \RuntimeException('测试端口无效');
+    }
+    return $port;
+}
+
+/**
+ * 启动控制面 stub（真实 ControlServer 进程），让 HTTP 用例能走 config.save。
+ *
+ * @return resource|null
+ */
+function startControlStub(string $root, int $port, string $log)
+{
+    $env = getenv();
+    $env['TVA_TEST_ROOT'] = $root;
+    $env['TVA_TEST_CONTROL_PORT'] = (string)$port;
+    $binary = phpCliBinary();
+    // FrankenPHP 需要 `php-cli` 子命令；普通 php 直接执行脚本。
+    $command = preg_match('/^(?:php\d*(?:\.\d+)*)(?:\.exe)?$/', strtolower(basename($binary))) === 1
+        ? [$binary, dirname(__FILE__) . '/control_stub.php']
+        : [$binary, 'php-cli', dirname(__FILE__) . '/control_stub.php'];
+    $null = DIRECTORY_SEPARATOR === '\\' ? 'NUL' : '/dev/null';
+    $descriptors = [
+        0 => ['file', $null, 'r'],
+        1 => ['file', $log, 'a'],
+        2 => ['file', $log, 'a'],
+    ];
+    $proc = @proc_open($command, $descriptors, $pipes, $root, $env);
+    if (!is_resource($proc)) {
+        throw new \RuntimeException('无法启动控制面 stub');
+    }
+    return $proc;
+}
+
+/**
+ * 启动测试 HTTP 服务，返回 [进程句柄, 端口]。
+ *
+ * 两边都能跑：
+ * - 普通 PHP CLI → `php -S` 直接用 http_router.php 作路由；
+ * - FrankenPHP（WSL 里的测试机只有它）→ `frankenphp php-server`，
+ *   临时站点根放一个 index.php 转发到 http_router.php。
+ * 也可以用 TVA_TEST_PHP 显式指定可执行文件。
+ *
+ * @param array<string,string> $extraEnv 追加给服务进程的环境变量
+ * @return array{0:resource|null,1:int}
+ */
+function startHttpServer(string $root, string $router, string $log, array $extraEnv = []): array
+{
+    $port = freePort();
+
+    $env = getenv();
+    $env['TVA_TEST_ROOT'] = $root;
+    $env['TVA_TEST_PORT'] = (string)$port;
+    foreach ($extraEnv as $key => $value) {
+        $env[$key] = $value;
+    }
+    $binary = phpCliBinary();
     $base = strtolower(basename($binary));
     if (preg_match('/^php(\d+(\.\d+)*)?(\.exe)?$/', $base) === 1) {
         $command = [$binary, '-S', '127.0.0.1:' . $port, $router];
@@ -1538,6 +1579,78 @@ TV;
     $doctorText = implode("\n", $doctorLines);
     check(str_contains($doctorText, 'tool.ffmpeg:') && str_contains($doctorText, 'state:') && str_contains($doctorText, 'socket:'), 't419 doctor lines');
 
+    // t431（B 档）：创建时指定 ID、立即落库、重复/非法/保留 422、编辑不可改。
+    $idRaw = "#type transcode\n#enabled false\n#inputs.0.url rtsp://10.0.0.9/live/id\n#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path {$tmp}/id-media\n";
+    $explicitSave = $server->handle([
+        'request_id' => 'req-id-explicit', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'id-explicit', 'raw' => $idRaw, 'if_digest' => '', 'channel_id' => 'myid42'],
+    ]);
+    check(
+        ($explicitSave['ok'] ?? false) === true && ($explicitSave['data']['channel_id'] ?? '') === 'myid42',
+        't431 explicit channel id saved',
+        (string)json_encode($explicitSave['data']['channel_id'] ?? $explicitSave['code'] ?? '')
+    );
+    $explicitRow = $store->getChannel('id-explicit');
+    check(($explicitRow['channel_id'] ?? '') === 'myid42', 't431 explicit id persisted without reconcile');
+    $explicitRaw = (string)@file_get_contents($tmp . '/tvlist/id-explicit.tvlist');
+    check(str_contains($explicitRaw, "#id myid42\n"), 't431 id written as human note in tvlist');
+    check(
+        (string)\Streaming\Kernel\ConfigLoader::class !== ''
+            && (new \Streaming\Kernel\ConfigLoader())->loadString($explicitRaw, 'id-explicit')->digest
+                === (string)($explicitSave['data']['digest'] ?? ''),
+        't431 digest matches file after id note'
+    );
+    $noteIgnored = (new \Streaming\Kernel\ConfigLoader())->loadString($explicitRaw, 'id-explicit');
+    check($noteIgnored->get('outputs.0.type') === 'hls', 't431 tvlist parses normally with id note');
+    // 手改 tvlist 的 #id 不能绕过唯一性：权威仍是状态库。
+    file_put_contents(
+        $tmp . '/tvlist/id-explicit.tvlist',
+        (string)preg_replace('/^#id .+$/m', '#id other99', $explicitRaw)
+    );
+    $afterHandEdit = \Streaming\Kernel\ChannelIdResolver::occupied($store, $tmp . '/tvlist');
+    check(
+        isset($afterHandEdit['myid42']) && !isset($afterHandEdit['other99']),
+        't431 tvlist id note cannot bypass uniqueness'
+    );
+    $occupiedIds = \Streaming\Kernel\ChannelIdResolver::occupied($store, $tmp . '/tvlist');
+    check(isset($occupiedIds['myid42']), 't431 occupied set contains explicit id');
+
+    $dupSave = $server->handle([
+        'request_id' => 'req-id-dup', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'id-dup', 'raw' => $idRaw, 'if_digest' => '', 'channel_id' => 'myid42'],
+    ]);
+    check(($dupSave['code'] ?? '') === 'channel_id.taken' && ($dupSave['status'] ?? 0) === 422, 't431 duplicate id rejected');
+    check(!is_file($tmp . '/tvlist/id-dup.tvlist'), 't431 rejected create leaves no config file');
+
+    $reservedSave = $server->handle([
+        'request_id' => 'req-id-reserved', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'id-reserved', 'raw' => $idRaw, 'if_digest' => '', 'channel_id' => 'admin'],
+    ]);
+    check(($reservedSave['code'] ?? '') === 'channel_id.reserved' && ($reservedSave['status'] ?? 0) === 422, 't431 reserved id rejected');
+
+    $invalidSave = $server->handle([
+        'request_id' => 'req-id-invalid', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'id-invalid', 'raw' => $idRaw, 'if_digest' => '', 'channel_id' => 'ab'],
+    ]);
+    check(($invalidSave['code'] ?? '') === 'channel_id.invalid', 't431 invalid id rejected');
+
+    $immutableSave = $server->handle([
+        'request_id' => 'req-id-immutable', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'id-explicit', 'raw' => $idRaw, 'if_digest' => '', 'channel_id' => 'other99'],
+    ]);
+    check(($immutableSave['code'] ?? '') === 'channel_id.immutable' && ($immutableSave['status'] ?? 0) === 422, 't431 id immutable on edit');
+    $sameIdSave = $server->handle([
+        'request_id' => 'req-id-same', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'id-explicit', 'raw' => $idRaw, 'if_digest' => '', 'channel_id' => 'myid42'],
+    ]);
+    check(($sameIdSave['ok'] ?? false) === true, 't431 same id allowed on edit');
+    check(($store->getChannel('id-explicit')['channel_id'] ?? '') === 'myid42', 't431 id unchanged after edit');
+
+    $suggestedId = \Streaming\Kernel\ChannelIdResolver::suggest($store, $tmp . '/tvlist', '央视 1 套');
+    check(strlen($suggestedId) >= 4 && \Streaming\Kernel\ChannelId::isValid($suggestedId), 't431 suggest returns valid unused id');
+    check($suggestedId !== 'myid42', 't431 suggest avoids occupied id');
+
+
     $saveRaw = <<<TV
 #type transcode
 #enabled false
@@ -2391,6 +2504,37 @@ TV;
     check(str_contains($sysHtmlTools, '轮换令牌') && str_contains($sysHtmlTools, '配置文件（后台可轮换）'), 't450b token rotate rendered');
     check(str_contains($sysHtml, '解复用器') && str_contains($sysHtml, 'data-action="refresh-capabilities"'), 't419 capability refresh rendered');
 
+    // t431：列表/详情显示 channel_id；详情给出 /live/<id>/ 与复制按钮。
+    $idListHtml = \Streaming\Http\View::channels(['channels' => [[
+        'name' => 'demo', 'channel_id' => 'demo', 'type' => 'transcode', 'desired' => 'on', 'observed' => 'RUNNING',
+        'enabled' => true, 'digest' => 'd', 'source' => '', 'outputs' => [], 'quality' => null,
+    ]]], $viewCtx);
+    check(str_contains($idListHtml, '#demo'), 't431 channel list shows id');
+    $idDetailHtml = \Streaming\Http\View::channelDetail([
+        'name' => 'demo',
+        'channel' => ['channel_id' => 'mychid', 'type' => 'transcode', 'desired_state' => 'off', 'observed_state' => 'STOPPED'],
+        'tab' => 'overview',
+        'tasks' => [],
+    ], $viewCtx);
+    check(
+        str_contains($idDetailHtml, '频道 ID') && str_contains($idDetailHtml, '/live/mychid/')
+            && str_contains($idDetailHtml, 'data-copy="mychid"'),
+        't431 channel detail shows id and publish url'
+    );
+    $wizardNewHtml = \Streaming\Http\View::newChannel($viewCtx);
+    check(
+        str_contains($wizardNewHtml, 'id="new-channel-id"') && str_contains($wizardNewHtml, 'data-action="suggest-channel-id"'),
+        't431 wizard has id field and regenerate button'
+    );
+    $wizardEditHtml = \Streaming\Http\View::editChannel('demo', [
+        'exists' => true, 'raw' => "#type transcode\n#inputs.0.url rtsp://x\n#outputs.0.type hls\n",
+        'digest' => 'd', 'type' => 'transcode', 'enabled' => false, 'channel_id' => 'mychid',
+    ], $viewCtx);
+    check(
+        str_contains($wizardEditHtml, 'value="mychid" readonly') && !str_contains($wizardEditHtml, 'suggest-channel-id'),
+        't431 wizard id readonly on edit'
+    );
+
     // 阶段8：服务访问与 CIDR 访问控制。
     check(\Streaming\Kernel\AccessRule::inCidr('192.168.1.5', '192.168.1.0/24'), 'stage8 cidr match');
     check(!\Streaming\Kernel\AccessRule::inCidr('192.168.2.5', '192.168.1.0/24'), 'stage8 cidr no match');
@@ -2933,6 +3077,15 @@ TV;
         @mkdir($httpRoot . $dir, 0700, true);
     }
     copy($root . '/config/plugins.php', $httpRoot . '/config/plugins.php');
+    // 写操作会做 plan 预检，需要真实编码参数目录（复制而不是链接，避免污染仓库文件）。
+    foreach (['h264-360', 'h264-720'] as $profileName) {
+        foreach (array_merge([$root . '/config/encoding-params/' . $profileName], glob($root . '/config/encoding-params/' . $profileName . '/*') ?: []) as $srcPath) {
+            if (is_file($srcPath)) {
+                @mkdir($httpRoot . '/config/encoding-params/' . $profileName, 0700, true);
+                copy($srcPath, $httpRoot . '/config/encoding-params/' . $profileName . '/' . basename($srcPath));
+            }
+        }
+    }
     file_put_contents(
         $httpRoot . '/config/tvlist/demo.tvlist',
         "#type transcode\n#inputs.0.url rtmp://127.0.0.1/live/demo\n"
@@ -2952,8 +3105,36 @@ TV;
 
     $httpBase = '';
     $ready = false;
+    // 控制面 stub 只在 Linux 起：Windows 下跨进程 socket 桩不稳定，而 Windows 不是验收环境。
+    $controlPort = 0;
     try {
-        [$httpProc, $httpPort] = startHttpServer($httpRoot, $root . '/tests/http_router.php', $httpRoot . '/var/log/http.log');
+        if (DIRECTORY_SEPARATOR === '/') {
+            $controlPort = freePort();
+            $controlProc = startControlStub($httpRoot, $controlPort, $httpRoot . '/var/log/control.log');
+            // 等控制面 stub 真正监听后再起 HTTP 服务，避免首个写请求拿到 503。
+            $controlReady = false;
+            for ($i = 0; $i < 100; $i++) {
+                $probe = @stream_socket_client('tcp://127.0.0.1:' . $controlPort, $errno, $errstr, 0.2);
+                if (is_resource($probe)) {
+                    fclose($probe);
+                    $controlReady = true;
+                    break;
+                }
+                if ((proc_get_status($controlProc)['running'] ?? false) === false) {
+                    break;
+                }
+                usleep(100000);
+            }
+            check($controlReady, 't431 control stub ready', (string)@file_get_contents($httpRoot . '/var/log/control.log'));
+        } else {
+            check(true, 't431 control stub ready (linux only)');
+        }
+        [$httpProc, $httpPort] = startHttpServer(
+            $httpRoot,
+            $root . '/tests/http_router.php',
+            $httpRoot . '/var/log/http.log',
+            $controlPort > 0 ? ['TVA_TEST_CONTROL_PORT' => (string)$controlPort] : []
+        );
         $httpBase = 'http://127.0.0.1:' . $httpPort;
         $serverDied = false;
         for ($i = 0; $i < 100; $i++) {
@@ -3106,6 +3287,84 @@ TV;
             't450b http token rotate',
             'status=' . $tokenRotateHttp['status'] . ' body=' . substr($tokenRotateHttp['body'], 0, 120)
         );
+
+        // t431 HTTP：创建时指定 channel_id → DB 行、列表、详情、/live/<id>/ 全部一致。
+        // 需要真实控制面（写路径），只在 Linux 跑；Windows 不是验收环境，记跳过。
+        if (DIRECTORY_SEPARATOR === '/') {
+        $idHttpRaw = "#type transcode\n#enabled false\n#inputs.0.url rtmp://127.0.0.1/live/mych\n"
+            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+            . "#outputs.0.path " . $httpRoot . "/var/media/hls/mych\n#outputs.0.segment 2\n";
+        $idCreate = httpRequest(
+            'PUT',
+            $httpBase . '/api/v1/channels/mych/config',
+            ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf],
+            (string)json_encode(['raw' => $idHttpRaw, 'if_digest' => '', 'force' => false, 'channel_id' => 'mychid']),
+            $jar
+        );
+        $idCreateJson = json_decode($idCreate['body'], true);
+        check(
+            $idCreate['status'] === 200 && ($idCreateJson['data']['channel_id'] ?? '') === 'mychid',
+            't431 http create with explicit id',
+            'status=' . $idCreate['status'] . ' body=' . substr($idCreate['body'], 0, 160)
+        );
+        $idList = httpRequest('GET', $httpBase . '/api/v1/channels', $apiHeaders);
+        $idListJson = json_decode($idList['body'], true);
+        $idListRows = is_array($idListJson) && is_array($idListJson['data']['channels'] ?? null) ? $idListJson['data']['channels'] : [];
+        $mychRow = array_values(array_filter($idListRows, static fn (array $r): bool => ($r['name'] ?? '') === 'mych'));
+        check(($mychRow[0]['channel_id'] ?? '') === 'mychid', 't431 http list shows explicit id', substr($idList['body'], 0, 200));
+
+        $idDetail = httpRequest('GET', $httpBase . '/admin/channels/mych', [], null, $jar);
+        check(
+            $idDetail['status'] === 200 && str_contains($idDetail['body'], '频道 ID')
+                && str_contains($idDetail['body'], '/live/mychid/') && str_contains($idDetail['body'], '#mychid'),
+            't431 http detail shows id and publish url',
+            'status=' . $idDetail['status']
+        );
+        check(!httpBodyLeaksInternal($idDetail['body']), 't431 http detail no php warnings', substr($idDetail['body'], 0, 160));
+
+        // 发布入口页与该频道详情使用同一 /live/<id>/ 口径。
+        $publishEntries = json_decode((string)@file_get_contents($publishFile), true);
+        $publishEntries = is_array($publishEntries) ? $publishEntries : ['entries' => []];
+        $publishEntries['entries'][] = ['id' => 'pub-mych', 'channel' => 'mych', 'output' => 'hls', 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'url' => '', 'access' => 'intranet'];
+        file_put_contents($publishFile, (string)json_encode($publishEntries, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        $servicesPage = httpRequest('GET', $httpBase . '/admin/services', [], null, $jar);
+        check(str_contains($servicesPage['body'], '/live/mychid/'), 't431 http publish url uses channel id', substr($servicesPage['body'], 0, 200));
+
+        $dupHttp = httpRequest(
+            'PUT',
+            $httpBase . '/api/v1/channels/mychdup/config',
+            ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf],
+            (string)json_encode(['raw' => $idHttpRaw, 'if_digest' => '', 'force' => false, 'channel_id' => 'mychid']),
+            $jar
+        );
+        $dupHttpJson = json_decode($dupHttp['body'], true);
+        check(
+            ($dupHttpJson['code'] ?? '') === 'channel_id.taken' && $dupHttp['status'] === 422,
+            't431 http duplicate id rejected',
+            'status=' . $dupHttp['status'] . ' body=' . substr($dupHttp['body'], 0, 300)
+                . ' stub_alive=' . var_export((proc_get_status($controlProc)['running'] ?? false), true)
+                . ' log=' . substr((string)@file_get_contents($httpRoot . '/var/log/control.log'), -400)
+        );
+        $suggestHttp = httpRequest('GET', $httpBase . '/api/v1/channels/id/suggest?channel=' . rawurlencode('mych2'), $apiHeaders);
+        $suggestJson = json_decode($suggestHttp['body'], true);
+        $suggested = (string)($suggestJson['data']['channel_id'] ?? '');
+        check(
+            $suggestHttp['status'] === 200 && \Streaming\Kernel\ChannelId::isValid($suggested) && $suggested !== 'mychid',
+            't431 http suggest id'
+        );
+        } else {
+            foreach ([
+                't431 http create with explicit id',
+                't431 http list shows explicit id',
+                't431 http detail shows id and publish url',
+                't431 http detail no php warnings',
+                't431 http publish url uses channel id',
+                't431 http duplicate id rejected',
+                't431 http suggest id',
+            ] as $skipName) {
+                check(true, $skipName . ' (linux only)');
+            }
+        }
 
         // T4-50：错误页与响应头不回显技术栈/版本。
         $missingPage = httpRequest('GET', $httpBase . '/no-such-page');
@@ -3448,6 +3707,7 @@ PEM;
     echo $e->getTraceAsString() . "\n";
 } finally {
     stopHttpServer($httpProc);
+    stopHttpServer($controlProc);
     rmTree($tmp);
 }
 
