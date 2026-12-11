@@ -1310,6 +1310,10 @@ final class HttpKernel
             'tools' => $doctor['tools'],
             'doctor' => $doctor,
             'orphans' => $orphans,
+            'gpu' => \Streaming\Kernel\EncoderCatalog::vendors(
+                $this->context->capabilities,
+                \Streaming\Kernel\EncoderCatalog::deviceProbe(true)
+            ),
         ];
     }
 

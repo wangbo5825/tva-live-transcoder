@@ -2186,12 +2186,17 @@ TV;
         'doctor' => ['ffmpeg' => '/usr/bin/ffmpeg', 'ffprobe' => '/usr/bin/ffprobe', 'socket' => 'unix:///tmp/x.sock',
             'capabilities' => [], 'state' => ['integrity' => 'ok'], 'tools' => []],
         'orphans' => [['pid' => 4242, 'cmd' => '/x/bin/transcoderd --skip-preflight']],
+        'gpu' => [
+            ['value' => 'nvidia', 'label' => 'NVIDIA', 'state' => 'detected', 'encoders' => 3, 'reason' => '检测到设备与编码器'],
+            ['value' => 'cpu', 'label' => 'CPU', 'state' => 'verified', 'encoders' => 10, 'reason' => ''],
+        ],
     ], $viewCtx);
     check(str_contains($sysHtmlTools, 'data-tool="ffmpeg"') && str_contains($sysHtmlTools, 'data-tool-state="ffmpeg"'), 't448 tool row rendered');
     check(str_contains($sysHtmlTools, '可用') && str_contains($sysHtmlTools, 'ffmpeg version 8.0-test'), 't448 tool version rendered');
     check(str_contains($sysHtmlTools, 'doctor 结果') && str_contains($sysHtmlTools, 'ffmpeg: /usr/bin/ffmpeg'), 't419 doctor rendered');
     check(str_contains($sysHtmlTools, '孤儿进程（1）') && str_contains($sysHtmlTools, '4242'), 't419 orphan rendered');
     check(str_contains($sysHtmlTools, '/system/diagnostics') && str_contains($sysHtmlTools, '下载诊断包'), 't419 diagnostics download link');
+    check(str_contains($sysHtmlTools, 'GPU 检测') && str_contains($sysHtmlTools, 'NVIDIA') && str_contains($sysHtmlTools, '已检测·未验证'), 't449 gpu card rendered');
     check(str_contains($sysHtml, '解复用器') && str_contains($sysHtml, 'data-action="refresh-capabilities"'), 't419 capability refresh rendered');
 
     // 阶段8：服务访问与 CIDR 访问控制。
@@ -2867,6 +2872,7 @@ TV;
 
         $sysPage = httpRequest('GET', $httpBase . '/admin/system', [], null, $jar);
         check($sysPage['status'] === 200 && str_contains($sysPage['body'], '工具路径'), 't448 http system tools card', 'status=' . $sysPage['status']);
+        check(str_contains($sysPage['body'], 'GPU 检测'), 't449 http system gpu card');
         check(str_contains($sysPage['body'], '下载诊断包') && str_contains($sysPage['body'], 'doctor 结果'), 't419 http system diagnostics section');
         check(!httpBodyLeaksInternal($sysPage['body']), 't448 http system no php warnings', substr($sysPage['body'], 0, 160));
         $diagZip = httpRequest('GET', $httpBase . '/admin/system/diagnostics', [], null, $jar);

@@ -1059,6 +1059,7 @@ final class View
     </div></div>
   </section>
 </div>
+' . self::gpuCard((array)($data['gpu'] ?? [])) . '
 <section class="card" style="margin-top:16px">
   <div class="card-hd"><div><h3 class="card-title">运行设置</h3><div class="card-sub">修改后重新启动服务生效</div></div></div>
   <div class="card-bd">
@@ -1097,6 +1098,54 @@ final class View
             . '<p class="hint">GPU 硬件编码、ABR 多码率、多输入故障切换、图片/动态水印、发布模式与访问策略、运行期钩子、质量历史与故障快照、批量操作、兼容模式与权限，均为商用能力；了解商用版请联系维护方。</p></section>';
 
         return self::layout('系统', 'system', $body, $ctx + ['crumb' => '系统', 'sub' => '运行状态与诊断']);
+    }
+
+    /**
+     * GPU 检测（T4-49）：厂商、设备、编码器与三态；只影响编码参数页的可见性。
+     *
+     * @param list<array<string,mixed>> $gpu
+     */
+    private static function gpuCard(array $gpu): string
+    {
+        $labels = ['verified' => '已实测', 'detected' => '已检测·未验证', 'absent' => '不可用', 'unknown' => '未检测'];
+        if ($gpu === []) {
+            $rows = '<tr><td colspan="4"><div class="empty">未读取到 GPU 检测结果</div></td></tr>';
+        } else {
+            $rows = '';
+            foreach ($gpu as $row) {
+                if (!is_array($row)) {
+                    continue;
+                }
+                $state = (string)($row['state'] ?? 'unknown');
+                $pill = match ($state) {
+                    'verified' => 'ok',
+                    'detected' => 'warn',
+                    'absent' => 'idle',
+                    default => 'idle',
+                };
+                $encoders = (int)($row['encoders'] ?? 0);
+                $device = ($row['value'] ?? '') === 'cpu'
+                    ? 'CPU'
+                    : ($encoders > 0 ? ($state === 'absent' ? '未检测到设备' : '已检测到设备') : '—');
+                $rows .= '<tr>'
+                    . '<td>' . self::e((string)($row['label'] ?? $row['value'] ?? '')) . '</td>'
+                    . '<td>' . self::e($device) . '</td>'
+                    . '<td>' . $encoders . '</td>'
+                    . '<td><span class="pill ' . $pill . '" title="' . self::e((string)($row['reason'] ?? '')) . '">'
+                    . self::e($labels[$state] ?? $state) . '</span></td>'
+                    . '</tr>';
+            }
+        }
+
+        return '<section class="card" style="margin-top:16px">'
+            . '<div class="card-hd"><div><h3 class="card-title">GPU 检测</h3>'
+            . '<div class="card-sub">只影响编码参数页的可选厂商；不改变已保存的频道配置</div></div></div>'
+            . '<div class="card-bd">'
+            . '<div class="table-wrap"><table><thead><tr><th>厂商</th><th>设备</th><th>编码器</th><th>状态</th></tr></thead><tbody>'
+            . $rows . '</tbody></table></div>'
+            . '<div class="config-actions"><a class="btn" href="/system">重新检测</a>'
+            . '<span class="hint">重新扫描设备与编码器清单后刷新本页</span></div>'
+            . '</div></section>';
     }
 
     /**
