@@ -1,0 +1,213 @@
+# AGENTS.md — live-transcoder 开发说明与进度
+
+> 面向在本仓库工作的 AI / 人类开发者。需求与设计文档见 [../README.md](../README.md)、[01-design.md](01-design.md)、[02-tasks.md](02-tasks.md)、[03-ui-design.md](03-ui-design.md)、[04-functional-design.md](04-functional-design.md)、[11-editions.md](11-editions.md)；运维接入（spug HTTP 监控）见 [../09-operations.md](../09-operations.md)。
+> 最近更新：2026-12-12（**0.6.0 已完成、未发版**：安装简化 `7c3593f`/`4af6d25`/`d092269`、系统页 `797172e`/`42f82a9`/`e77bb5b`/`b2038a1`、频道 ID B 档 `254017b`、转码日志级别 `3dc8296`；**不出 0.5.4，以上并入 0.6.0 一次发，VERSION 未 bump、未打 tag**。当前发布仍为 **0.5.2**（tag `v0.5.2` → `71a4323`，标准版 `224,230 字节/118 条目/sha256 d4397eb7…59e136`）；测试标准版 core **642**（WSL）。`0.5.1` 及更早包/tag 冻结；`0.3.0` 不可用于真机；`0.2.0` 为无授权版；公开仓库已本地导出 `tva-live-transcoder`（首个提交 `ce0992d`、103 文件，待推送 GitHub））。
+
+## 1. 项目定位
+
+`live-transcoder` 是 `streaming2026` 的第一个子系统：把 RTSP / RTMP / SRT / HTTP / UDP 等源流，通过 ffmpeg 转码为 HLS、DASH、FLV、RTMP、UDP、文件等输出，并提供单机可对账的运行时、健康检查、质量检查、清理与管理台。
+
+不负责：对外分发（live-distributor）、录制/回看（recorder）、点播（vod）、CDN、DRM。
+
+## 2. 技术栈与运行形态
+
+- PHP 8.x（frampp），无框架；前端为服务端渲染 + 原生 JS，无 SPA 构建链。
+- ffmpeg / ffprobe 作为媒体引擎；本地 Windows 开发机可能未安装，计划/预检代码在无 ffmpeg 时会给出能力警告。
+- SQLite（WAL）作为唯一状态源：频道、任务、运行、事件、审计、计划快照、健康与质量采样。
+- Web 只读查询直接读 SQLite / tvlist；所有写操作经控制面 `ControlClient` → control socket → `ControlServer`，保证单写者。
+- Linux 控制面默认 `unix://var/run/transcoder.sock`；Windows 自动回退 `tcp://127.0.0.1:18199`。
+- 管理台鉴权：目标为**用户名 + 密码**登录（Session + CSRF），凭据本地哈希存储、口令不落日志，暂单用户；密码初始化/重置走 CLI（`user:init` / `user:passwd`，见 02-tasks.md T4-16/17）。**当前实现仍为单一 Token 登录**（`HttpKernel::login()` 比对 `config.api.token`），用户名密码改造未落地。
+- API 鉴权：`Authorization: Bearer <token>`，默认 `dev-token`（`TVA_API_TOKEN` 覆盖）；token 与登录口令分离。
+
+## 3. 目录结构
+
+```
+live-transcoder/
+├── bin/            # tvatask（CLI）、transcoderd（常驻守护进程）
+├── config/         # app.php、plugins.php、encoding-params/、tvlist/
+├── public/         # index.php 入口、assets/app.css、assets/app.js
+├── src/
+│   ├── Contract/   # ChannelConfig、TaskPlan、ProcessSpec、插件接口
+│   ├── Kernel/     # ConfigLoader/Validator、Planner、Reconcile、Supervisor、Health/Quality、AlertEvaluator、App
+│   ├── Infrastructure/ # StateStore、Migrator、ProcessBackend、ProfileRegistry、Cleanup
+│   ├── Control/    # ControlClient / ControlServer
+│   ├── Http/       # HttpKernel（路由/鉴权）、View（服务端渲染）
+│   └── Plugin/Transcode/ # transcode 插件与 Schema
+├── tests/run.php   # 单文件全量测试（含控制面、告警）
+└── var/            # state/、log/、media/、run/
+```
+
+## 4. 架构与数据流
+
+1. `ConfigLoader` 解析 `config/tvlist/*.tvlist` → `ChannelConfig`（含 digest）。
+2. `Planner` 按插件生成 `TaskPlan` / `ProcessSpec`，`PreflightRunner` 产出预检结果。
+3. `ReconcileEngine` 对比期望/观测状态，`Supervisor` 通过 `ProcessBackend` 拉起/停止进程组，写入 SQLite 与事件。
+4. `transcoderd` 常驻循环：租约续期 → reconcile → 健康采样 → 质量检查 → 清理；控制面处理写命令。
+5. `HttpKernel` 读取 SQLite/tvlist 提供 API 与页面；写动作转发控制面；`AlertEvaluator` 按状态库实时评估告警。
+
+## 5. 本地开发与验证
+
+本机（Windows）PHP 路径示例：
+
+```powershell
+$php = /path/to/php    # 用本机 PHP；Linux/WSL 验收以系统或 FRAMPP 的 PHP 为准
+```
+
+启动 Web 管理台（默认端口 18100）：
+
+```powershell
+& $php -S 127.0.0.1:18100 -t public public/index.php
+```
+
+启动守护进程（控制面 Tcp 18199）：
+
+```powershell
+& $php bin/transcoderd --skip-preflight
+```
+
+常用验证：
+
+```powershell
+& $php -l src/Http/HttpKernel.php     # 单文件语法检查
+& $php tests/run.php                  # 标准版 642 项全绿（本人 Linux/WSL 实跑）；Windows 不作为验收环境
+curl.exe http://127.0.0.1:18100/api/v1/health
+```
+
+本地已实测：管理台 `http://127.0.0.1:18100`（Token `dev-token`），控制面 `tcp://127.0.0.1:18199`，`/api/v1/health` 返回 `daemon: true`。
+
+Linux 验证环境用 `本地 WSL + frampp 运行时`（WSL + frampp，PHP 8.5.9、系统 ffmpeg 9.0），真实转码与控制面 socket 均在此验证，见 本地 Linux/WSL 验证记录（不随仓）。
+
+## 6. 开发约定（必须遵守）
+
+- 写操作只走控制面：新增写能力时在 `ControlServer` 注册 action，HTTP/CLI 经 `ControlClient` 调用；禁止在 Web 层直接改 tvlist 或写状态库。
+- 配置保存：先解析/校验/dry-run，`.staging` + 原子替换；带 `if_digest`，冲突返回 409；删除归档到 `config/tvlist/.archive`。
+- 错误码统一：400 / 401 / 404 / 409 / 422 / 503。
+- 状态权威：页面与 API 的运行状态来自 SQLite，不做推断或缓存伪造。
+- 进程管理：身份三元组（pid / start_ticks / boot_id）判活，进程组 TERM → KILL；禁止 shell 拼接与 `eval`。
+- 配置与注释使用简体中文；改动尽量最小、可测试；测试新增用例后必须跑 `tests/run.php`。
+- 不引入新依赖/框架；管理台复用现有 `public/assets/app.css` 与 `app.js`。
+
+## 7. 当前进度（2026-12-08 校准）
+
+> **校准原则**：以代码为准，逐项标「已验证 / 未验证 / 未落地」，附文件与函数证据；不再用「基本完成/大部分完成」。完整三态证据见 [02-tasks.md 进度快照](02-tasks.md#进度快照2026-12-06-校准)，UI 逐页对照见 [03-ui-design.md 第 9 节](03-ui-design.md#9-原型设计-vs-实现现状2026-12-06-校准)。
+> 下列「已完成」仅指**有代码证据且经真机验证**的能力；运行态结论以 `本地 Linux/WSL 验证记录（不随仓）` 的 WSL 验证为准（Chief 独立复跑）。
+
+### 已完成（已验证：有代码/函数证据）
+
+- 核心契约、tvlist 解析、Schema 校验、编码参数 `name@N` 版本化、能力探测与预检。
+- 计划与执行：多输入/多输出、HLS/DASH/FLV/RTMP/UDP/文件、`encode-unit`（tee 合并）与 `per-output`、水印滤镜、动态水印计划。
+- 运行时：SQLite 迁移/WAL、租约与 fencing token、任务/运行/事件/审计/计划快照、`reconcile`、进程组启停、退避、**定期重启（`Supervisor::scheduledRestartDue()`/`nextRestartAt()`，进程级到期触发 `restart.scheduled`）**、日志清理、预览图清理。
+- 健康与质量：`HealthEngine` stall 采样与降级、`QualityProbe`/`QualityEngine` 质量检查与采样；**T4-26~29 已落地（`793f952`）**：`QualityEvaluator` 多方法指标（segment/manifest/growth/progress/artifact/process）+ 1×/2×/3× 分级与连续升级/恢复、`health_aggregates` 1m/1h 桶、`incident_logs` 故障首尾快照；列表质量列、健康页质量卡、监控 24h~90d 质量历史、日志页快照与下载。
+- 控制面（`ControlServer::dispatch()` 共 13 个 action）：`ping`、`channels`、`status`、`plan`、`health`、`start`、`stop`、`restart`、`config.save`、`config.delete`、`quality.check`、`reconcile`、`doctor`，`request_id` 幂等。设计文档 6.3 中的 `channel.*`/`source.*`/`profile.*`/`publish.*`/`query.*` 未落地。
+- HTTP API（约 12 端点，以 `HttpKernel::handleApi()` 为准）：`/api/v1/health`（公开）、`metrics`、`alerts`、`alert/check`、`system`、`channels`、`events`，以及 `/channels/{name}` 的 `plan/health/quality/events/validate/config(GET|PUT|DELETE)`、`actions/start|stop|restart`、`quality-check`。`/overview`、`/schema`、`/drivers`、`/playlist`、`/runs`、`/logs`、`/previews`、`/profiles*`、`/publish*` 未落地。
+- 监控与告警（本次新增）：
+  - `src/Kernel/AlertEvaluator.php`：daemon 离线、频道 FAILED/QUARANTINED、DEGRADED、stall 超阈值、最新质量失败；实时计算，不落库。
+  - `GET /api/v1/metrics`：频道/任务计数、每频道最新健康与质量、磁盘剩余（不可用显式标注）。
+  - `GET /api/v1/alerts`：告警列表与计数。
+  - `GET|POST /api/v1/alert/check`：无 critical 返回 200，否则 503，供 spug 轮询。
+  - 管理台 `/monitor`：告警表、KPI、频道指标与最近事件，导航新增“监控”。
+- 管理台：登录、总览、频道列表/详情（概览/健康/质量/配置）、新建频道与保存前预检、系统页、监控页。
+- 真实媒体环境联调修复（2026-12-06，Linux + ffmpeg 9.0）：
+  - **GOP 跟随切片时长**：`gopArgs()` 按 `segment × fps` 下发 `-g/-keyint_min`；此前 segment=2 实际切出 10 秒。
+  - **启动依赖门控**：`Supervisor::startReady()` 使用此前空置的 `dependsOn`，并可声明 `awaitPlaylist`；预览任务等 playlist 有切片后才启动，不再冷启动 exit 254。
+  - **质量检查就绪判定**：`QualityEngine::targetReady()`，playlist 无切片时跳过，冷启动不再误报 `quality.failed`。
+  - **控制面 socket 残留**：`ControlServer::open()` 改用 `file_exists()` 清理，修复守护进程重启后因残留 unix socket 启动失败。
+- 测试：公开树 `tests/run.php`（标准版）**642 项检查全绿（642 passed / 0 failed）**（2026-12-12 频道 ID B 档 + 转码日志级别后，本人在 Linux/WSL 实跑）。商用插件测试在私有仓，不计入本数。历史：系统页 573、0.6.0 安装 539、0.5.2 538、0.5.1 535、0.5.0 530、0.4.0 520、0.3.1 发布 605。
+> **环境限制（非产品缺陷）**：**Windows 不作为验收环境**；本机 Windows PHP 8.3.14 跑到 T4-71 门禁测试段（`tests/run.php` 约 3278–3330 行）会挂起、需手工结束，验收以 Linux/WSL 为准，不影响任务状态。
+- **编码参数编辑器已补全（`2c32eeb，T4-40）**：`EncoderCatalog` 提供厂商友好名（NVIDIA/AMD AMF/AMD VAAPI/Intel QSV/Intel VAAPI/Apple/CPU）与编码器三态（verified/detected/absent）；视频/音频编码器改下拉并按能力过滤，absent 置灰、detected 标注未验证；video 支持码控 bitrate/cbr/vbr/crf/cq、maxBitrate/bufSize、preset/profile/level/GOP/tune/x264-x265 参数，音频支持采样率/声道/布局/响度；保存前校验非法 preset/profile/level/CRF。Linux 实测 argv 与输出 1920x1080/aac 48000。
+- **文字水印与多水印项已落地（`2c32eeb，T4-41）**：`watermark.items[]` 支持 image/text 混排，图片沿用轮换/随机位置，文字用 drawtext（内容/字体/字号/颜色/背景框/透明度/九宫格位置/行距/时间窗），缺字体或 drawtext 不可用时 plan 报错；兼容旧 `watermark.files` 写法。Linux 用真实 ffmpeg 叠加红图+白字并通过帧亮度校验（图区 YAVG 81 对 16、文字区 YMAX 235 对 16）。
+- **批量切换版本已落地（`2c32eeb，T4-42）**：`profile.assign` 支持 `channel=all`，遍历全部引用该参数的频道/输出，逐频道落盘并滚动重启，返回每频道结果；部分失败不回滚已完成项，审计记录 all。Linux 经真实 API 验证 updated=2、逐条结果与 tvlist 落盘。
+
+### 部分完成 / 未落地 / 已知限制
+
+- 管理台为自研样式（未引入 AdminLTE，原型也不依赖 AdminLTE）。**2026-12-07 复核**：编码参数页、服务访问页、频道详情 11 tab 已落地（`HttpKernel` 路由 + `View` 渲染，见 03 第 9 节）；仍缺批量操作；监控页无历史曲线/自动刷新/立即采集。运行态未验证。
+- **登录改造已落地（代码）**：`AdminUserStore` 以 `password_hash(..., PASSWORD_BCRYPT)` 存哈希、`password_verify` 校验；`bin/tvatask user:init|user:passwd` 初始化/重置；改密递增 `auth_version` 使旧会话失效。Linux 验证由实现方完成（登录链路完整）。
+- **T4-19 展示层收敛已落地（`84cbc0d`，T4-19b 收尾 `ba30608`）**：列表/详情去 digest、配置与转码的 argv 进「诊断信息」折叠、原始 tvlist 进「高级模式」折叠、系统页 listen/paths 进诊断折叠、概览去 plan digest/spec_hash；35 个按钮与 `data-action` 审计无静默项。
+- 水印真实素材运行验证已完成（T4-41，`2c32eeb）：真实 ffmpeg 图片+文字叠加、帧亮度校验通过；deep 质量检查已在 Linux 用真实 ffmpeg/ffprobe 验证通过（已验证）。
+- 源池/主备切换、运行期受限重写、孤儿回收、tmpfs critical 保护未实现。
+- 服务访问（HLS/DASH 子路径、独立端口、IP/CIDR 访问控制）与 `caddy-access` 未实现。
+- **兼容模式（旧版绿色界面，迁移用）已落地（`41b9b1a`）**：入口、列表、单/全部启停、增改删、日志；英文旧样式，资产复制自 old（哈希一致）。当前路由 `/legacy`，**2026-12-08 起迁 `/admin/legacy`**（T4-44）；见 03 第 5.9 节与 02 T4-20~22。
+- **修改密码页与登录页重置提示已落地（`41b9b1a`）**：`/account/password` 校验旧密码（控制面 `user.passwd`）+ 登录页「?」提示 CLI 重置；改密后旧会话失效。见 03 第 5.10 节与 02 T4-23。运行态以实现方 Linux 回报为准。
+- **测试信号源与本地文件源已落地（`c090973`，T4-24/25）**：`inputs[].kind=test`（lavfi + drawtext 时间码 + 正弦音频）、`file://` 与 `loop`（`stream_loop -1`）、存在性预检。端到端 8 项已验证。
+- **输出质量评估已落地（`793f952`，T4-26/27）**：六类指标、1×/2×/3× 分级、连续 3 次升级/2 次恢复、冷启动宽限、unknown 不告警；任务 `quality_*` 字段、样本 `metric/value/threshold/factor`、列表质量列与健康页质量卡、API 字段。筛选/排序与“异常优先”排序仍待补。
+- **长期质量历史已落地（`793f952`，T4-28）**：`health_aggregates` 1m/1h 桶（7d/90d 保留、每小时清理），监控页 24h/7d/30d/90d 窗口，断档断开；“点选跳事件/故障日志”未接。
+- **ffmpeg 故障日志快照已落地（`793f952`，T4-29）**：`incident_logs` 首 50 行+末 200 行（≤64KB），spawn 失败/异常退出/质量 critical 触发，保留 50 条/30d，日志页展开与下载；`log.ffmpegLevel` 可配尚未接。
+- **文案清理已落地（`8e051cf`，T4-30）**：9 个管理页动态扫描无 SQLite/控制面/reconcile/if_digest/argv 字样，`Server` 头已移除（T4-50）。
+- **频道 ID 已落地（`30b894f` + B 档 `254017b`）**：`ChannelId` 名称派生（4–12 位、保留名拒绝、冲突加摘要）、`ChannelIdResolver` 占用集、`channels.channel_id UNIQUE`、历史回填；创建可指定且**创建即落库**、不可变（`channel_id.immutable`）、`#id` 仅备注。`cctv1/demo` 保持可读。**发布地址展示/复制已落地**（`/live/<id>/`）；根路径兼容、独立端口、`svc-<id>-...`、`media/<id>` 输出目录与旧入口提示仍未落地（T4-32）。C 档（改名/旧 ID 历史）未实现。
+- **输入协议/高级参数部分落地（`0d533bb`，T4-33）**：format 覆盖、rtsp_transport、UDP buffer、rw_timeout、protocol 预检；probesize/-ss/-t/硬解/重连与独立“改协议不改路径”断言未做。
+- **多输入角色部分落地（`0d533bb`，T4-34）**：role video/audio/data + 按角色 map；`failover.mode=sequential` 仅用活动输入；运行时按 ordinal 逐个重试留 T3-02/07。
+- **输出模型部分落地（`0d533bb` + `3b24b9b` + `8a66f80` + `53ed74b`，T4-35）**：自动命名、默认发布路径、image2 图片序列、profile 下拉；单码率 `playlist.m3u8` + `master.m3u8` 软链别名；**ABR 主从已落地**（`abr.enabled` + `abr.renditions.M.profile`，单进程 `-var_stream_map`、`-master_pl_name master.m3u8`、`rendition_%v.m3u8`）。**仍未落地**：发布 URL 对 ABR 频道仍生成 `playlist.m3u8`（应 `master.m3u8`，下一步提交）；Linux 真实双档出流与客户端选档未验证；多输入 + ABR 仅 warning、额外输入不进各档；已持久化的 dedicated-port 老入口需重新保存发布才改名。
+- **HLS 极简模式部分落地（`0d533bb`，T4-36）**：`#hls.simple` 默认 segment/list/路径；独立三步向导未做。
+- **加密流**：HLS AES-128/CENC/DRM 仅登记为下一步计划（P2·待讨论），本版不实现（T4-37）。
+- ~~频道生成工具未实现~~ **已落地（`d94a5ff`，T4-38）**：`capture:udp`/`probe:stream`、`inputs[].streams[]`（PID+流索引→`-map 0:<index>`）、停用草稿、tshark 缺失明确降级；控制面执行，Web 不跑 tcpdump。
+- ~~运行期钩子未实现~~ **已落地（`d94a5ff`，T4-39）**：`hooks[]` 四阶段由 Supervisor 执行，argv 直传不经 shell，限 hooks 目录并拒绝符号链接/`..`、属主与权限校验、超时终止进程组、fatal 阻止启动并写事件+快照。
+- ~~编码参数编辑器不完整~~ **已补全（`2c32eeb，T4-40）**：厂商友好名与编码器三态、视频/音频编码器下拉、码控细分、preset/profile/level/GOP/tune/x264-x265、音频布局/响度；GPU 设备级判定已由 **T4-49（`bf457de`）** 落地（本机无 GPU 时 `nvidia`/`intel-qsv`/`vaapi` 均 `absent`、UI 置灰「当前机器不可用」、`cpu=verified`）；真机厂商识别与硬编实跑仍待验证。
+- ~~批量切换版本未实现~~ **已落地（`2c32eeb，T4-42）**：频道下拉含「全部频道」，按引用批量切换、逐频道报告、部分失败不回滚。
+- **发布阻断已解除（`484e814`+`42bcc96` T4-43，`286d2a7` T2-22，`7f7f65b` T4-45 最小闭环）**：入口状态由真实 HTTP 探针判定、`/live/<channel_id>/` 已映射、访问规则经受管区块下发且支持 backup/validate/restart/自测/回滚。根路径兼容与 `dedicated-port` 仍未做。
+- **管理面已迁 `/admin`（`3d449e7`，T4-44）**：`/admin/*` 与 `/admin/api/v1/*`，根路径留给媒体。
+- **发布模式未实现 root-compat/live-path**：当前入口路径自定义，未按 `/<id>/`（单码率）与 `/live/<id>.m3u8` 约定生成；单码率文件名已是 `playlist.m3u8`（`3b24b9b`），ABR `master.m3u8` 尚未生成；保留名未拦截（T4-45）。
+- **发布根 tmpfs 配额与频道数准入未实现**：不能把根指到 `/dev/shm` 并按容量限制频道数（T4-46）；访问策略管理与“只输 IP 的测试”未实现（T4-47）。
+- **工具路径与 GPU 检测已落地（2026-12-11）**：T4-48 `797172e` ffmpeg/ffprobe/tcpdump/tshark/ip 可配路径与检测（`TVA_*` 优先、`config/tools.json`、非法键 422、`doctor` tool.*）；T4-49 `bf457de` 设备级探测 + `b2038a1` 系统页 GPU 卡（厂商/设备/编码器/三态）；系统页诊断补全 `42f82a9`（doctor/孤儿/诊断包、日志脱敏）、转码能力 `e77bb5b`（解复用器 + 重检）。**剩余运行设置（路径/端口 T4-75、配额 T4-46、Token 轮换 T4-50b）单独立项**。
+- ~~技术栈暴露~~ **已修复（`8e051cf` + 环境侧 `header -Server`，T4-50）**：页面与响应头均无技术栈字样；系统设置页的工具路径为设计允许的例外。**T4-50b（`84f8df2`）**：API token 不再有可预测默认值（`TVA_API_TOKEN` → `var/state/api-token.txt` → 仅 `TVA_ENV=dev` 兜底）；生产未配置时 401 并给配置提示；`init-dirs.sh` 首装生成随机 token（0600，升级不覆盖）；Linux 实测 token 文件 200、错误 token 401。
+- **专用流端口与两层访问策略未实现**：当前只有单一站点，无“只流、无管理”的专用端口；IP 策略未区分流访问与管理访问（T4-51/52）。
+- 监控：`shared/monitor` 未引入（`shared/` 仅 README），无采样存储/规则引擎/host/网络/GPU 采集；告警为 `AlertEvaluator` 实时计算不落库。
+- **安装/升级/回滚已落地（`shared/install/`）**：`check-env.sh` `6322a85`、`init-dirs.sh` `8a5d3c5`、`install-runtime.sh` `ff83642`、`install-service.sh` `d849708`（真 systemd）、`verify.sh` `5dfc9d5`、`uninstall.sh` `bb2394c`、`upgrade.sh` `59a7b5c`；**0.3.1（`8964c7d`）新增 `install-site.sh`（frampp 站点片段 + 重载说明）、`install-service.sh` 显式 PHP 绝对路径与 `--run-as root`、脚本自动发现 `/opt/frampp/bin/php`、`verify --strict-health`**。真机演练：干净前缀安装 **18/18**、升级/回滚 **9/9**；沙箱 33 项自测全过。
+- **环境能力边界（未验证）**：本机无 `tcpdump`/`tshark`，T4-38 只验证“缺工具报错清晰、不误报可用”，抓包主路径未在真机验证；本机无 GPU（`/dev/dri`、`nvidia-smi`、`rocm-smi`、`vainfo` 均无），T4-49 已验证设备级探测与 absent 降级（含 UI 置灰），**真实厂商识别与硬编实跑未验证**。
+- **待补设计差距**：ABR 发布 URL 仍生成 `playlist.m3u8`（应 `master.m3u8`，下一步提交）；Linux 真实双档 HLS 出流与客户端选档未验证；多输入 + ABR 只给 warning。单码率 `playlist.m3u8` + ABR 主从已由 `3b24b9b`/`8a66f80`/`53ed74b` 落地。
+- **fix 批次收口（2026-12-09）**：C1 事件表泄漏（`T4-53`，修前静置 60s +177/单次启停 +47 → 修后 **+0/+1**，`a235ade`）、C2 质量恢复滞回（`T4-54`，2.25/1.5/0.8 边界复验通过，`6c9fe79`；此前「死常量」说法为误判）、C11 `options.*` 报错（`T4-55`）、C12 image2 参数去重（`T4-56`）、C17 钩子 fatal 退避（`T4-61`）在 `c6cdf0e`、C14 tvlist 水印字段报错（`T4-57`，`1db673f`）双证据收口、C4/C5 快照整读与脱敏（`T4-58/59`，`0183c74`+`5f8917a`：200MB 日志 0.00s/0MB 增量/45KB 快照，快照与日志页凭据全掩码）、C18 短令牌返回 500（`T4-62`，`3a45dd0`）。
+- **授权功能（商用插件范围，0.3.1 起）**：设备指纹/授权码/门禁/激活页等细节均在私有仓商用文档，公开文档不展开；与本仓相关的事实是：标准版**不含授权代码**、发布包无任何密钥文件；0.3.1 补 `install-site.sh`、显式 PHP、`verify --strict-health`，真机安装 18/18、升级/回滚 9/9。`0.2.0` 为无授权版本。
+- **Phase 1 双版本工程（2026-12-10，随 0.4.0 发布）**：`cbb3385` 插件骨架（授权逻辑移出标准版核心）、`951f991` 双构建（标准版剔除插件与授权代码、拒绝注入密钥）、`db35d5f` 能力目录与置灰（`CapabilityCatalog`、`data-caps` locked + 「商用版」标签）、`dda4fd7` 未注册管理路径 404、`7d86899` 发布包固化 edition。真跑：标准版无授权门禁、`/health` 无授权字段；商用版未激活时按插件行为拦截。
+- **Phase 1.5（`d28feb9`）**：`app.js` 读 `data-caps` 对 GPU 厂商/编码器、图片水印按钮输出 `disabled +（商用版）`，编辑页追加 ABR/多输入禁用卡片；点击置灰区按能力键 `sessionStorage` 去重只提示一次（2.6s 轻提示），`title` 一行说明；置灰项无真实路由。`Edition` 新增 `eventRetentionSeconds()`/`qualityRetentionSeconds()`，`bin/transcoderd` cleanup 改用派生值（社区事件 7 天、企业 30 天，质量两版 7 天）。
+- **T6-11（`81a11df`）**：授权断言拆到私有仓插件测试（2026-12-10 重排）；标准版 `tests/run.php` 在无插件时独立全绿（当时 530 passed / 0 failed）。**0.4.0 双版本已发布**：标准版 217,253 字节/115 条目/sha256 `fdb725dd…0101c8`；商用版由私有仓分发。发布验收：标准版装完即用、商用版激活后可用、0.3.1→0.4.0 升级/回滚 13/13。
+- **0.5.0 已发布（2026-12-10，tag `v0.5.0` → `2785d62`）**：公开仓只发**标准版** `live-transcoder-0.5.0-linux-x86_64.tar.gz`（223,340 字节/118 条目/sha256 `10111f11…36cfa`，`MANIFEST edition: standard`）；商用插件包由私有仓按客户分发（公开文档不记录包名/大小/校验值）。标准版：装完即用、无授权门禁；安装商用插件后需激活才能使用商用能力。**插件框架结构支持多插件**（`plugins/*/plugin.php` 扫描、同名升级保留上一版、异名共存、各自签名与版本）；冲突规则/依赖声明/共享授权基础插件为 T6-14/T6-15（后续）。详见 `11-editions.md` 第 3 节。
+- **0.5.1 已发布（2026-12-10，tag `v0.5.1` → `0cb5cca`）**：`HttpKernel` knownPath 补 `/` 与 `/channels/<name>`（修复 `/admin`、频道详情 404）；`install-service.sh` enable 后执行 `systemctl start`，安装后 daemon 立即运行；社区服务器复验六项全过、升级 PASS=17 WARN=3 FAIL=0；公开树 core 535/0。
+- **0.5.2 已发布（2026-12-10，tag `v0.5.2` → `71a4323`）**：FIX-3 `install-site.sh` 可选 `--manage-allow`/`--access-rules-file` 注入 `/admin*` 访问控制（非白名单 403，不传参数行为不变）；FIX-4 `verify.sh` 非 root 降级 WARN；FIX-5 注释统一 `/api/v1/health`；FIX-6 favicon data URI；`upgrade.sh` 升级/回滚同步替换 `install/`（**已装机器升级后 install/ 脚本会同步刷新**，回滚恢复旧脚本）。标准版 `224,230 字节/118 条目/sha256 d4397eb7…59e136`；测试标准版 core 538。
+- **0.6.0 安装简化（公开仓 `7c3593f`/`4af6d25`/`d092269`，未发版）**：`install.sh` 零参数标准安装；`bin/start.sh|stop.sh|status.sh` 无 systemd 直接启停（非 root，前缀/var 可写）；`install-service.sh --supervisor systemd|systemd-user|none` + `uninstall-service.sh`；真跑修复 5 个缺陷：unit 缺 `WantedBy=` 致 enable 静默失败（补后 `is-enabled=enabled`）、装完 strict-health 早于租约落库（改等 60s 健康 200）、`--no-site` 假 FAIL（改非 strict）、`--run-as` 需 chown config/var、停机后残留租约挡住重启（同主机原 pid 退出即接管，fencing token 递增）。WSL 真跑 rc=0、`PASS=8 FAIL=0`、service active/enabled、`/health` 200；`systemd-user` 缺真机、服务收 TERM 偶发 SEGV（frankenphp，未修，重启由租约接管兜底）。
+- **系统页 5.8 补全（2026-12-11，公开仓）**：`797172e` T4-48 工具路径与检测（五项、`TVA_*` 优先、`config/tools.json`、非法键 422、`doctor` tool.*）；`42f82a9` 诊断补全（doctor 结果、孤儿进程、诊断包下载、日志脱敏 `rtsp://user:pass@`→`***`、`token=***`）；`e77bb5b` 转码能力（解复用器计数=363 + 重新检测）；`b2038a1` GPU 检测卡（厂商/设备/编码器/三态）。真跑 `/admin/system`、诊断 zip、capabilities refresh 均通过。剩余运行设置（路径/端口 T4-75、配额 T4-46、Token 轮换 T4-50b）单独立项。
+- **0.6.0 频道 ID B 档（2026-12-12，公开仓 `254017b`，已验证）**：新增 `ChannelIdResolver`（占用集 = 状态库 `channel_id` + 仅 tvlist 存在者的派生值，按名排序）；`config.save` 支持 `channel_id`，创建可指定或派生并**立即 `upsertChannel` 落库**；`COALESCE(NULLIF(...))` 保证已存 ID 不被覆盖；编辑改 ID 返回 422 `channel_id.immutable`；`channel_id.invalid/.reserved/.taken` 均 422 字段级；`#id` 仅人工备注、解析器不回读（权威为状态库），digest 在注入后计算。UI 列表 `#<id> · 类型`、详情「频道 ID」「发布地址 /live/<id>/」可复制、新建可填 ID +「重新生成」。**C 档未实现**：改名、旧 ID 保留历史。
+- **0.6.0 转码日志级别（2026-12-12，公开仓 `3dc8296`，T4-76，已验证）**：运行设置 `log_ffmpeg_level` 五档、默认 `warning`；经 `RuntimeContext::logFfmpegLevel` 进 argv，预览图固定 `error`；非法保存 422 `settings.invalid`、读盘回落 `warning`；写盘前合并 `runtime.json` 防数值设置被冲回默认。实测 10s 出流：`warning` 111 字节、`info` 4,214 字节（含 `Input #0` 与每秒统计，用于判断源状态）。页面标签「转码日志级别」以过 T4-50 技术栈断言。
+- **0.6.0 发版口径**：**不出 0.5.4**；上述安装简化 + 系统页 + 频道 ID B 档 + 转码日志级别合并为 **0.6.0 一次发**；当前 VERSION 未 bump、未打 tag，正式发布仍是 0.5.2。
+- **私有目录重排 + 公开仓库本地导出（2026-12-10）**：公开仓库导出到 `tva-live-transcoder`（全新历史，首个提交 `ce0992d`、103 文件；公开树 core 573 passed / 0 failed，可构建标准包，包内无插件/密钥），**待推送 GitHub**；商用插件仓库与其工具、密钥、测试不进公开仓。0.5.x 产物 sha/tag 与许可口径不变。
+- **仍未闭环**：C8/C9/C10 打磨项（编号 T4-65/66/67，题目与验收点待给）、C13 ABR 发布 URL 改 `master.m3u8`（下一步提交）+ Linux 真实双档出流未验。C3 保留期（`T4-60`，`43ae6a2`）、C6 0 字节快照（`a547aa1`）、C7 failover 频道级（`0b841c2`）、T4-49 GPU 设备探测与 T4-68 `/health` 200/503（`bf457de`）已闭环；T4-35 其余部分（命名/默认路径/image2/profile 下拉/单码率 `playlist.m3u8`/ABR 主从）已由 `0d533bb` + `3b24b9b` + `8a66f80` + `53ed74b` 落地。
+- legacy 插件适配、cgroups 资源限制未实现。
+- RTSP/RTMP/SRT 真实源尚未联调（当前只用 UDP/本地 lavfi 源验证）。
+- 测试与页面走查已由 Chief 在 WSL 环境独立复跑（当时 351 个用例全绿）；本机 Windows 亦有 PHP 8.3.14，但**Windows 不作为验收环境**，验收以 Linux/WSL 为准。**批次 6 后 427 个用例，频道 ID + 日志级别后标准版 642 项检查全绿（本人 Linux/WSL 实跑）**。
+
+## 8. 下一步建议
+
+1. ~~发布阻断~~ **已完成**：T4-43 真实探针 + T2-22 访问控制 + T4-45 最小发布映射均已落地并端到端验证。
+2. **产品侧校准**：全部批次完成后由「流媒体Live产品」做一次文档与代码一致性复查。
+3. ~~下一批~~ **已完成（`793f952`）**：T4-26~29 输出质量评估、长期历史、故障日志快照。
+4. ~~测试信号源~~ **已落地（`c090973`）**：无真实源即可建频道出流，后续联调与演练均依赖它。
+5. ~~输出质量评估（T4-26/27）~~ **已落地（`793f952`）**；列表筛选/排序待补。
+6. ~~长期质量历史与故障日志（T4-28/29）~~ **已落地（`793f952`）**；质量图“点选跳事件/日志”待补。
+7. ~~文案清理~~ **已落地（`8e051cf`）**。
+8. **频道 ID**：T4-31 **B 档已实现（`30b894f` + `254017b`）**——名称派生、保留名、唯一索引、创建可指定/即落库/不可变、`#id` 仅备注；发布地址 `/live/<id>/` 展示与复制已做；T4-32 其余（根路径兼容、独立端口、`svc-<id>-`、`media/<id>`）未实现；C 档（改名/旧 ID 历史）未实现。
+9. **输入/输出模型（T4-33~36）**：协议识别与高级参数、多输入角色/顺序重试、输出命名/目标/ABR 主从/图片序列、HLS 极简模式。
+10. **加密流（T4-37，待讨论）**：AES-128/CENC/DRM 后续单独讨论，本版不实现。
+11. ~~频道生成工具（T4-38）~~ **已落地（`d94a5ff`）**：抓包/解析/PID 选择与草稿生成；真实抓包待有 tcpdump 的机器补验。
+12. ~~运行期钩子（T4-39）~~ **已落地（`d94a5ff`）**：Supervisor 执行外挂脚本（路由/mount），限目录、超时、fatal 阻断。
+13. ~~编码参数编辑器（T4-40/41）~~ **已落地（`2c32eeb）**：厂商友好名、编码器下拉、码控/preset/profile/level/GOP/tune、文字水印与多水印项。
+14. ~~批量切换版本（T4-42）~~ **已落地（`2c32eeb）**：频道下拉含「全部频道」，逐频道报告结果。
+15. ~~管理面迁 /admin~~ **已落地（`3d449e7`）**。
+16. **发布模式与存储（T4-45/46）**：root-compat/live-path、playlist/master 命名、tmpfs 配额与频道数准入。
+17. **访问策略管理与测试（T4-47）**：策略 CRUD，测试只输 IP。
+18. ~~工具路径检测（T4-48）~~ **已落地（`797172e`）**：ffmpeg/ffprobe/tcpdump/tshark/ip 可配可检；GPU 厂商探测与下拉过滤 `bf457de` + 系统页卡 `b2038a1`；剩余运行设置路径/端口（T4-75）、配额（T4-46）、Token 轮换（T4-50b）单独立项。
+19. ~~隐藏技术栈~~ **已落地（`8e051cf` + 环境侧 `header -Server`）**。
+20. **端口与访问分层（T4-51/52）**：专用流端口只流；流/管理两套独立 IP 策略。
+21. ~~ABR 主从~~ **已落地（`53ed74b`）**：`abr.enabled` + `abr.renditions.M.profile`、单进程 `-var_stream_map`、`master.m3u8`；待补发布 URL 对 ABR 用 `master.m3u8`（下一步提交）与 Linux 双档真跑。
+22. **频道列表批量操作**（多选启停）。
+3. HLS 重启后 MEDIA-SEQUENCE 连续性、断流切源与 stall 降级实测（质量检查已通过）。
+4. HLS 播放/发布：子路径与独立端口映射、IP/CIDR 访问控制及回滚（T2-21/22）。
+5. 监控页增强与 `shared/monitor`：历史曲线、5 秒自动刷新、采集与规则引擎（T5）。
+6. 源池与切源防抖、运行期健康映射（T3-07/08/09）。
+7. 安装与升级脚本、legacy 插件适配。
+
+## 9. 文档索引
+
+- [README.md](README.md)：范围、快速开始、已实现清单、API 示例。
+- `docs/` 内其余文档：01 设计、02 任务、03 UI、04 功能设计、11 版本与许可。
+- [01-design.md](01-design.md)：架构、插件、运行时、配置、状态、接口。
+- [02-tasks.md](02-tasks.md)：任务分解与验收、进度快照。
+- [03-ui-design.md](03-ui-design.md)：信息架构与页面设计。
+- [04-functional-design.md](04-functional-design.md)：功能清单与关键流程。

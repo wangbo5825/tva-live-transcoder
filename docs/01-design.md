@@ -1,0 +1,2091 @@
+# 直播转码子系统设计
+
+> 设计文档导航：[README.md](README.md) · 版本与许可：[11-editions.md](11-editions.md) · 仓库约定：[AGENTS.md](AGENTS.md)
+
+> **设计基线（2026-12-06 校准）**：本文描述**目标设计**，不等于当前实现。实现现状与证据见 [03-ui-design.md 第 9 节](03-ui-design.md#9-原型设计-vs-实现现状2026-12-06-校准) 与 [AGENTS.md 第 7 节](AGENTS.md#7-当前进度2026-12-06)。标记：**已验证**（有代码/函数证据）／**未验证**（本机 Windows 无 PHP，未复核）／**未落地**（设计存在但代码无对应实现）。
+> 组件图、类清单、API 表中带有「〔未落地〕」标记的条目，均为设计意图而非既成事实，禁止据此宣称已完成。
+
+> 参考：
+> - 旧插件契约：[v2026 _default.php](../../v2026/lib/inc/plugin/_default.php)（old 插件方式的当前可读实现）
+> - v2026 插件拆分：[hls.php](../../v2026/lib/inc/plugin/hls.php)、[timeshift.php](../../v2026/lib/inc/plugin/timeshift.php)、[streampush.php](../../v2026/lib/inc/plugin/streampush.php)
+> - 运行时与源健康：以本目录 [04-functional-design.md](04-functional-design.md) 的契约实现，不再依赖外部草案。
+
+---
+
+## 1. 设计概览
+
+### 1.1 目标
+
+用一个 **PHP 任务管理器** 管理 **ffmpeg 转码任务**：频道配置（tvlist）→ 插件生成任务计划 → 运行时拉起进程 → 健康探测与自愈 → 状态落 SQLite。插件决定“做什么”，运行时决定“怎么可靠地跑”。
+
+### 1.2 组件图
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ 接入层   bin/tvatask（CLI）   htdocs / API（frampp 站点）      │
+├──────────────────────────────────────────────────────────────┤
+│ 控制层   ControlClient → var/run/transcoder.sock → CommandBus │
+├──────────────────────────────────────────────────────────────┤
+│ 运行时   transcoderd（单实例常驻）                             │
+│          ReconcileEngine → Planner → Scheduler → Supervisor   │
+│          LeaseKeeper / HealthEngine / SourceManager           │
+│          StateStore / LogManager / CleanupManager             │
+├──────────────────────────────────────────────────────────────┤
+│ 插件层   transcode（内置） | legacy 适配器（hls/timeshift/…）  │
+│          manifest + schema + plan                             │
+├──────────────────────────────────────────────────────────────┤
+│ 适配层   SourceAdapter / SinkAdapter / ProfileResolver /      │
+│          WatermarkBuilder / PublishDriver                     │
+├──────────────────────────────────────────────────────────────┤
+│ 基础设施 SQLite / ProcessBackend / ffmpeg / frampp Caddy      │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### 1.3 关键原则
+
+- 插件**只描述**任务，不执行进程、不写状态库。
+- `transcoderd` 是唯一写配置与状态库、唯一创建/停止进程的进程；CLI/HTTP 通过控制 socket 提交命令。
+- 配置与状态分离：tvlist 是配置权威，SQLite 是运行状态权威，内存状态可随时重建。
+- 计划与执行分离：Planner 生成 argv，运行时只做白名单渲染与受限重写。
+- 状态可对账：desired 与 observed 同时持久化，进程身份三元组校验，禁止 PID 权威。
+- 先 CLI 后 UI；先单机后多节点。
+
+### 1.4 分层与依赖规则
+
+| 层 | 主要内容 | 允许依赖 |
+|---|---|---|
+| 接入层 | CLI 命令、HTTP 控制器、Web 页面 | 应用层、控制客户端 |
+| 应用层 | 频道、编码参数、发布、系统用例编排 | 控制客户端、领域契约 |
+| 控制层 | Unix socket 服务端、命令总线、幂等与审计 | 运行时用例、领域契约 |
+| 运行时 | reconcile、计划、调度、进程、健康、源、租约、清理 | 领域契约、插件接口、基础设施接口 |
+| 插件层 | `transcode` 与 legacy 适配器 | 领域契约、适配层接口 |
+| 适配层 | 输入/输出/参数/水印/发布驱动 | 领域契约、基础设施接口 |
+| 基础设施 | SQLite、进程、文件、时钟、ffmpeg、Caddy | 无（最底层） |
+
+规则：
+
+- 依赖只能自上而下；基础设施不得反向依赖运行时或插件。
+- 运行时只依赖 `PluginInterface`，不依赖具体插件类。
+- 插件禁止依赖 `StateStore`、`ProcessBackend`、`Supervisor` 等具体实现。
+- 所有外部副作用（DB、文件、进程、网络）只允许出现在基础设施层。
+- 通过构造注入接口，便于单测替换时钟、进程与文件系统。
+
+### 1.5 进程模型与调度循环
+
+- 进程拓扑：`frampp`（Web/API，可多 worker）＋ `transcoderd`（单实例）＋ ffmpeg 子进程＋ frampp 内嵌 Caddy。
+- `transcoderd` 单线程事件循环，默认 tick 1000ms；单轮工作量预算 200ms，超时工作切片到后续 tick。
+- 子进程：`proc_open`（argv 数组）+ `setsid`；stdout/stderr 非阻塞读取；`proc_get_status` 回收；禁止 shell。
+- 探针：非阻塞 socket/`stream_select` + 严格 deadline；单轮总预算 2000ms 且不超过租约 TTL/2，不得阻塞 reconcile。
+- 数据库：WAL、单写者；状态迁移与事件同事务；`busy_timeout=5000`；读连接使用只读模式。
+- 周期作业：`Scheduler` 按 interval/timeout 执行健康采样、清理、日志轮转、预览图、质量检查；重叠抑制，不与 reconcile 争抢。
+- 时间：超时使用单调时钟，状态时间使用 UTC epoch 秒。
+- 信号：SIGTERM/SIGINT → 停止接收命令 → 停止子进程 → 释放租约 → 退出；未捕获异常记录后进入下一 tick，连续异常使 `/health` 降级。
+
+### 1.6 控制平面与数据所有权
+
+为避免 Web 进程与守护进程同时写状态，采用单写者模型：
+
+- CLI 与 HTTP 不直接写 SQLite，也不直接改 tvlist；统一通过 `var/run/transcoder.sock`（`root:root 0600`）发送 JSON 命令。
+- 命令包含 `request_id`、`actor`、`action`、`payload`、可选 `if_digest`；服务端按 `request_id` 去重，串行执行。
+- 配置写入只在守护进程内完成：`ConfigService` 写 `.staging` → 校验/预检/计划 → `rename` 原子替换 → 计算 digest → 触发 reconcile。
+- 读取：UI/API 默认使用只读 SQLite 连接或 socket `query`；不读进程内缓存，不推算状态。
+- 守护进程未运行：写命令返回 `503 control.unavailable`，CLI 退出码 3；UI 显示“管理器未运行”。
+
+数据所有权：
+
+| 数据 | 唯一写者 | 读取方 |
+|---|---|---|
+| `config/tvlist/*` | `ConfigService`（守护进程内） | API、Planner、审计 |
+| `channels/tasks/task_runs/task_events` | `StateStore`（守护进程内） | UI、API、CLI |
+| `source_pool` / `supervisor_lease` | `StateStore` | UI、审计 |
+| `plan_snapshots` | `Planner` | UI、diff、审计 |
+| `stream_health_samples` / `quality_samples` | `StallMonitor` / `QualityProbe` | UI、告警 |
+| `publish_mappings` | `PublishService` | UI、探针 |
+| `metrics_samples` | `shared/monitor` 采集器 | UI、告警 API |
+| 实例日志 | `LogManager` | UI、下载 |
+
+事务边界：
+
+- 一次状态迁移一个事务；状态与对应事件必须同事务提交。
+- 先写 `STARTING/STOPPING` 意图，再执行进程副作用，最后写实际结果；失败写 `FAILED` 并保留原因。
+- 进程副作用失败不得回滚已提交事件；通过后续状态修正保证可对账。
+
+### 1.7 模块与类清单
+
+| 模块 | 主要类 | 职责 |
+|---|---|---|
+| 接入 | `CliApplication`、`HttpController` | 参数解析、鉴权、调用控制客户端 |
+| 控制 | `ControlServer`、`CommandBus`、`ControlClient` | socket 收发、幂等、审计、错误码 |
+| 应用 | `ChannelService`、`ProfileService`、`PublishService`、`SystemService` | 用例编排与权限边界 |
+| 配置 | `ConfigLoader`、`ConfigValidator`、`ConfigSchema`、`ConfigService` | 解析、校验、默认值、原子写 |
+| 计划 | `Planner`、`PlanSnapshot`、`PreflightRunner` | 生成与预检、快照、diff |
+| 调度 | `ReconcileEngine`、`Scheduler`、`QueueScheduler`、`LeaseKeeper` | 单轮对账、周期作业、容量排队、租约续租 |
+| 执行 | `Supervisor`、`ProcessBackend`、`ProcessHandle`、`ProcessIdentity` | 拉起、停止、判活、adopt |
+| 健康 | `HealthEngine`、`ProbeRegistry`、`StallMonitor`、`SourceManager`、`SourceProbe` | 探针、stall、降级、切源、防抖 |
+| 参数 | `ProfileRegistry`、`ProfileResolver`、`WatermarkBuilder` | `name@N` 版本、合并键、水印 |
+| 发布 | `PublishService`、`PublishDriver`、`CaddyAccessClient` | 子路径/端口、访问规则、探针 |
+| 状态 | `StateStore`、`Migrator`、`EventLog` | SQLite 访问、迁移、事件 |
+| 运维 | `LogManager`、`CleanupManager`、`CapabilityProbe`、`CapabilityIndex`、`QualityProbe`、`PreviewExporter`、`StorageGuard` | 日志、清理、能力、质量检查、预览图、存储保护 |
+| 共享 | `shared/monitor` 的 `Collector`、`RuleEngine`、`AlertApi` | 指标、规则、告警接口 |
+
+**类清单落地状态（以 `src/bootstrap.php` 实际加载为准）**：
+
+- **已落地**：`ControlServer`/`ControlClient`、`ConfigLoader`/`ConfigValidator`、`Planner`、`PreflightRunner`、`ReconcileEngine`、`Supervisor`、`Scheduler`、`HealthEngine`、`QualityProbe`/`QualityEngine`、`AlertEvaluator`、`StateStore`/`Migrator`、`ProcessBackend`/`ProcessHandle`/`ProcessIdentity`、`ProfileRegistry`、`CapabilityProbe`/`CapabilityIndex`、`LogCleaner`、`CleanupManager`、`HttpKernel`/`View`、`AdminUserStore`（用户名密码登录）、`transcode` 插件。
+- **〔未落地〕**：`Application` 层全部（`ChannelService`/`ProfileService`/`PublishService`/`SystemService`）、`Adapter` 层（`SourceAdapter`/`SinkAdapter`/`ProfileResolver`/`WatermarkBuilder`/`PublishDriver`）、`CommandBus`、`SourceManager`/`SourceProbe`/`StallMonitor`/`ProbeRegistry`、`QueueScheduler`/`LeaseKeeper`（租约逻辑直接在 `transcoderd` 与 `StateStore`）、`LogManager`/`PreviewExporter`/`StorageGuard`、`PublishService`/`CaddyAccessClient`、`legacy` 适配器、`shared/monitor` 全部（`shared/` 目前仅 `README.md`）。
+- 说明：当前能力由 `transcode` 插件内直接实现（如水印/合并/预检在 `src/Plugin/Transcode/Plugin.php`），尚未抽成本文所列的适配层接口；告警为 `AlertEvaluator` 实时计算，**不落库**，与第 7 章「采样存储/规则引擎」描述有差距。
+
+### 1.8 关键流程（模块协作）
+
+| 流程 | 入口 | 协作顺序 | 结果 |
+|---|---|---|---|
+| 保存配置 | `PUT /channels/{name}` | ControlServer → ChannelService → ConfigLoader/Validator → Planner/preflight → ConfigService 原子写 → digest → Reconcile | 409/422 或提交成功 |
+| 单轮对账 | tick | ReconcileEngine → StateStore → Planner → QueueScheduler → Supervisor → ProcessBackend | 启动/停止/重启/adopt |
+| 启动实例 | 对账 | 租约校验 → preflight → prepare → 渲染 argv → spawn → `task_runs` | RUNNING 或 FAILED |
+| 停止实例 | 命令/对账 | Supervisor → StopPolicy → TERM/KILL 进程组 → 状态 | STOPPED/ORPHANED |
+| 切源 | HealthEngine | SourceManager → SourceProbe → 受限重写 → Supervisor 重启 → 事件 | `source.switch` |
+| 发布入口 | `POST /publish` | PublishService → PublishDriver → CaddyAccessClient → 映射/探针 | active/error 或回滚 |
+| 升级 | CLI | 停服务 → 备份 → 迁移 → 启动 → doctor | 可回滚 |
+
+### 1.9 错误模型
+
+统一响应：`{ok:false, code, message, field?, details?, retryable?}`。
+
+| 类别 | 典型 code | 处理 |
+|---|---|---|
+| 参数/配置 | `config.invalid`、`schema.invalid` | 400/422，字段定位，不重试 |
+| 冲突 | `config.conflict`、`channel.exists`、`delete.busy` | 409，提示覆盖/重试 |
+| 鉴权 | `auth.missing`、`auth.invalid` | 401，不重试 |
+| 控制面 | `control.unavailable` | 503，提示启动 transcoderd |
+| 容量 | `capacity.exhausted` | 队列等待，非错误 |
+| 运行时 | `preflight.failed`、`spawn.failed`、`health.failed` | 任务 FAILED/BACKOFF，写事件 |
+| 发布 | `publish.apply_failed` | 回滚旧规则，保留错误 |
+
+- 所有错误必须落事件或日志，禁止只返回空响应。
+- 对外响应不含堆栈、绝对路径、SQL/表名、组件版本；管理端错误页只给原因与错误码，详细信息只进日志。
+- 可重试错误带 `retryable=true` 与建议等待时间；不可重试错误带修复建议。
+- HTTP 状态码只表达协议语义，具体原因在 `code` 与事件中。
+
+### 1.10 扩展点
+
+| 扩展点 | 契约 | 用途 |
+|---|---|---|
+| 插件 | `PluginInterface` + `PluginManifest` | 新流/协议/业务类型 |
+| 输入 | `SourceAdapter` | 新输入协议与选项 |
+| 输出 | `SinkAdapter` | 新封装/推流目标 |
+| 参数 | `ProfileResolver` | 新编码器/硬件/滤镜组合 |
+| 水印 | `WatermarkBuilder` | 新水印策略 |
+| 发布 | `PublishDriver` | 新发布方式 |
+| 探针 | `ProbeRegistry` | 新健康判定 |
+| 清理 | `CleanupPolicy` | 新保留策略 |
+
+契约稳定性：`manifest.version` 与 `#schema <n>` 共同标识兼容性；新增可选字段向后兼容，删除/改义必须升版本并写迁移说明。
+
+### 1.11 技术选型
+
+- PHP 8.5 CLI + FrankenPHP/frampp；类型声明严格，禁止 `eval`。
+- SQLite 3（WAL）；不引入 MySQL/Redis/消息队列。
+- 配置：tvlist 文本 + JSON 编码参数版本；状态：SQLite；控制：Unix socket + JSON。
+- 进程：systemd 托管；root 运行；子进程独立进程组。
+- 媒体：ffmpeg/ffprobe 7.x，能力清单启动时探测并落盘。
+- 平台：x86_64 / aarch64，单机部署。
+
+---
+
+## 2. 插件模型
+
+### 2.1 与 old/v2026 的关系
+
+| old/v2026 | 新模型 | 说明 |
+|---|---|---|
+| `#type xxx` + `createPlugin()` + `eval` | `#type` 查显式注册表 | 删除 eval 与动态路径 |
+| `_load_config()` 各插件自行解析 | 内核 `ConfigLoader` + 插件 `ConfigSchema` | 统一解析、校验、默认值 |
+| `start()` 内拼 shell + `nohup` | 插件 `plan()` 产出 `TaskPlan` | 无 shell、可 dry-run |
+| `stop()` TERM + 删 PID + `killall` | 运行时 `StopPolicy` 进程组停止 | 无 PID 权威、无误杀 |
+| `restart()` stop+clean+start | 计划 diff / 单任务重启 | 重启不默认清理 |
+| `status()` 读 `/proc/<pid>/exe` | 身份三元组 + 健康探针 | 防 PID 复用、支持“进程活但流断” |
+| `utime()` mtime 心跳 | `file-fresh` / `output-progress` 探针 | 由运行时统一实现 |
+| `clean()` | `CleanupPlan` + 定时清理 | 与重启解耦 |
+| `showlog()` | `LogManager` | 统一命名/轮转/索引 |
+
+### 2.2 插件注册表
+
+唯一权威：`config/plugins.php`。
+
+```php
+<?php
+return [
+    'transcode'  => \Streaming\Plugin\Transcode\Plugin::class,
+    'hls'        => \Streaming\Plugin\Transcode\Plugin::class,   // legacy 别名
+    'timeshift'  => \Streaming\Plugin\Transcode\Plugin::class,   // legacy 别名
+    'streampush' => \Streaming\Plugin\Transcode\Plugin::class,   // legacy 别名
+];
+```
+
+- 运行时只接受注册表 key；`#type` 非法直接进入 `INVALID`。
+- 开发期提供 `tvatask lint` 扫描插件目录与注册表一致性，仅用于校验。
+
+### 2.3 插件接口
+
+```php
+namespace Streaming\Contract;
+
+interface PluginInterface
+{
+    /** 插件 key，必须与注册表一致；纯静态、无环境依赖 */
+    public static function key(): string;
+
+    /** 能力声明，用于 UI、匹配与依赖检查 */
+    public function manifest(): PluginManifest;
+
+    /** 字段声明，用于解析、校验、生成表单 */
+    public function schema(): ConfigSchema;
+
+    /** 纯函数：配置 + 上下文 → 任务计划；不得建目录/起进程/探测网络 */
+    public function plan(ChannelConfig $config, RuntimeContext $context): TaskPlan;
+
+    /** 可选：清理语义，只描述不执行 */
+    public function cleanupPlan(ChannelConfig $config, RuntimeContext $context): ?CleanupPlan;
+}
+```
+
+### 2.4 能力声明
+
+```php
+final class PluginManifest
+{
+    public function __construct(
+        public readonly string $key,
+        public readonly string $displayName,
+        public readonly string $version,
+        public readonly string $description,
+        /** @var list<string> service|batch|periodic */
+        public readonly array $taskKinds,
+        /** @var list<string> rtsp|rtmp|srt|http-ts|http-flv|hls|udp|file */
+        public readonly array $inputs,
+        /** @var list<string> hls|dash|flv|rtmp|srt|udp-ts|file */
+        public readonly array $outputs,
+        /** @var list<string> copy|h264|h265|av1|vp9 */
+        public readonly array $videoCodecs,
+        /** @var list<string> copy|aac|mp3|mp2|opus|ac3 */
+        public readonly array $audioCodecs,
+        /** @var list<string> hls|dash|mpegts|flv|mp4|matroska|image2 */
+        public readonly array $containers,
+        /** @var list<string> none|nvidia|qsv|vaapi|videotoolbox */
+        public readonly array $hwaccel,
+        /** @var list<string> abr|multi-output|dash|thumbnail|watermark|timeshift */
+        public readonly array $features,
+        /** @var list<array{name:string,binary?:string,minVersion?:string,optional?:bool}> */
+        public readonly array $requires,
+        /** @var array<string,mixed> 表单分组、图标、提示等 UI 元数据 */
+        public readonly array $ui = [],
+    ) {}
+}
+```
+
+插件匹配：`CapabilityIndex::match(CapabilityQuery)` 按输入/输出/编码/任务类型/硬件/特性反查插件；新建频道时先选输入协议再过滤，避免把所有插件字段摊给用户。
+
+### 2.5 任务计划
+
+```php
+final class TaskPlan
+{
+    public function __construct(
+        public readonly string $kind,          // service|batch|periodic
+        /** @var list<ProcessSpec> */
+        public readonly array $processes,
+        /** @var list<CleanupStep> */
+        public readonly array $cleanup = [],
+        /** @var list<PreflightCheck> 启动前检查；fatal 失败阻断启动 */
+        public readonly array $preflight = [],
+        /** @var array<string,mixed> 供 UI/审计展示；warnings/todos 必须可见 */
+        public readonly array $meta = [],
+    ) {}
+}
+
+final class ProcessSpec
+{
+    public function __construct(
+        public readonly string $role,          // main|thumbnail|publisher…
+        public readonly string $binary,        // 绝对路径或 PATH 名
+        /** @var list<string> argv 数组，绝不经过 shell */
+        public readonly array $argv,
+        public readonly ?string $cwd = null,
+        /** @var array<string,string> */
+        public readonly array $env = [],
+        /** @var list<array{kind:string,target?:string,link?:string,source?:string}> 建目录/软链/写权限探测 */
+        public readonly array $prepare = [],
+        /** @var list<HealthProbe> */
+        public readonly array $health = [],
+        public readonly RestartPolicy $restart = new RestartPolicy(),
+        public readonly StopPolicy $stop = new StopPolicy(),
+        public readonly ResourceLimits $resources = new ResourceLimits(),
+        public readonly LogPolicy $log = new LogPolicy(),
+        /** @var list<array{kind:string,target:string}> */
+        public readonly array $outputs = [],
+        public readonly ?string $singletonKey = null,
+        /** @var list<string> 依赖的 role */
+        public readonly array $dependsOn = [],
+        /** @var array<string,string> 用于筛选/统计 */
+        public readonly array $labels = [],
+    ) {}
+}
+```
+
+策略对象（简化版，取值可配置）：
+
+```php
+final class PreflightCheck
+{
+    public function __construct(
+        /** @var string binary|dir-writable|output-target|template|capability|copy-filter|watermark|port */
+        public readonly string $check,
+        public readonly string $target,
+        public readonly bool $fatal = true,
+        public readonly string $message = '',
+    ) {}
+}
+
+final class RestartPolicy
+{
+    public function __construct(
+        public readonly string $mode = 'on-failure', // never|on-failure|always
+        public readonly int $initialDelayMs = 1000,
+        public readonly int $maxDelayMs = 60000,
+        public readonly int $maxAttempts = 5,
+        public readonly int $windowMs = 600000,
+        public readonly int $circuitOpenMs = 900000,
+    ) {}
+}
+
+final class StopPolicy
+{
+    public function __construct(
+        public readonly int $signal = 15,
+        public readonly int $graceMs = 5000,
+        public readonly int $killSignal = 9,
+        public readonly int $killGraceMs = 2000,
+    ) {}
+}
+
+final class LogPolicy
+{
+    public function __construct(
+        public readonly int $rotateBytes = 52428800,
+        public readonly int $keepFiles = 8,
+        public readonly bool $compress = true,
+    ) {}
+}
+
+final class ResourceLimits
+{
+    public function __construct(
+        public readonly ?int $cpuWeight = null,
+        public readonly ?int $memoryBytes = null,
+        public readonly ?int $maxProcesses = null,
+        public readonly ?int $nice = null,
+        public readonly int $priority = 50,
+    ) {}
+}
+
+final class HealthProbe
+{
+    public function __construct(
+        public readonly string $kind,     // process|file-fresh|output-progress|tcp|http|ffprobe
+        public readonly int $intervalMs,
+        public readonly int $timeoutMs,
+        public readonly int $failureThreshold = 3,
+        /** @var array<string,mixed> */
+        public readonly array $args = [],
+    ) {}
+}
+```
+
+#### 2.5.1 计划预检（preflight）
+
+`plan()` 只产出检查项，不执行破坏性操作；运行时在首次拉起前执行，`tvatask plan` 执行只读子集并在输出中标注。
+
+必查项：
+
+| 检查 | 判定 | 级别 |
+|---|---|---|
+| `binary` | ffmpeg/ffprobe 可执行且版本满足 | fatal |
+| `dir-writable` | 输出/临时目录的父目录存在且可写；实际创建交给 `prepare` | fatal |
+| `output-target` | 非 HLS 输出必须提供目标；HLS 目录非空 | fatal |
+| `template` | 编码参数 `name@N` 存在且版本可读 | fatal |
+| `capability` | 编码器/滤镜/复用器在当前能力清单中 | fatal |
+| `copy-filter` | `video.codec=copy` 时不得缩放、改帧率或加滤镜 | fatal |
+| `watermark` | 水印文件存在、格式可解码、overlay 可用 | fatal |
+| `port` | 独立发布端口已分配且未被占用 | fatal |
+| `input-source` | `kind=url` 且协议为 file：路径存在、可读、非目录 | fatal |
+| `lavfi` | `kind=test`：ffmpeg 有 lavfi 解复用器与所选源滤镜（smptebars/testsrc2/testsrc/color/sine） | fatal |
+| `font` | `test.timecode=true`：drawtext 滤镜可用且字体文件存在 | fatal（可关闭 timecode） |
+
+规则：
+
+- fatal 检查失败：任务不拉起，进入 `FAILED` 并写 `preflight.failed` 事件，错误含 `check/target/message`。
+- 非 fatal 检查失败：写入 `meta.warnings`，任务可继续，但 UI 与 dry-run 必须显示。
+- `meta.todos` 记录尚未实现的字段/能力（如未完成的 P2 特性），禁止静默忽略。
+- `warnings`/`todos` 统一结构 `{code, field, message}`，页面按字段定位，CLI 在退出码非 0 时也能输出。
+- 预检与 `prepare` 分工：预检只判断前置条件；`prepare` 才执行 `mkdir`/软链/锁文件创建。
+
+### 2.6 内置插件：`transcode`
+
+一个统一插件覆盖 v2026 的 hls/timeshift/streampush 能力，并在其基础上**充分暴露 ffmpeg 能力**。本子系统不限制固定编码器/容器清单。
+
+- 输入：单源/多源/多输入，源池按顺序失败切换；每输入可独立设置协议、格式、传输参数、超时、重连、probesize/analyzeduration、`-ss/-t`、解码硬件加速。
+- 视频：`copy` 或任意 ffmpeg 编码器（libx264/libx265/libsvtav1/libvpx-vp9/h264_nvenc/hevc_qsv/av1_vaapi…）；码控（bitrate/CRF/CQ）、preset、GOP、profile/level、分辨率、帧率、像素格式、色域/色调映射。
+- 音频：`copy` 或任意 ffmpeg 音频编码器；码率、采样率、声道、布局、响度归一化。
+- 输出：HLS、FLV、RTMP、SRT、UDP-TS、文件；支持任意 ffmpeg 可用的容器/复用器与复用器选项。
+- 多输出：同一频道可同时输出 HLS + RTMP + UDP-TS + 文件，每路独立编码/滤镜/切片参数。
+- ABR：`abr.ladder[]`，每档独立分辨率/码率/编码/滤镜，生成 master playlist。
+- 硬件：`hwaccel.mode`（off/auto/force）、厂商、设备、降级链；解码与编码可分别配置。
+- 缩略图：独立 BATCH 进程，按时间点生成。
+- 容错：重连、probesize/analyzeduration、stall/freeze 探测、退避。
+
+legacy 别名 `hls/timeshift/streampush` 映射到 `transcode` 的不同默认参数组合，保证旧 tvlist 可直接解析。
+
+#### 2.6.1 系统工具路径与 GPU 检测（2026-12-08）
+
+系统设置提供必需工具的路径与检测，避免把不存在的工具/显卡当作可用。
+
+| 工具 | 配置键（环境变量） | 默认 | 用途 | 必需 |
+|---|---|---|---|---|
+| ffmpeg | `tools.ffmpeg`（`TVA_FFMPEG`） | `/usr/bin/ffmpeg` | 转码、测试信号、封装 | 是 |
+| ffprobe | `tools.ffprobe`（`TVA_FFPROBE`） | `/usr/bin/ffprobe` | 探测、质量、TS 解析 | 是 |
+| tcpdump | `tools.tcpdump`（`TVA_TCPDUMP`） | `/usr/bin/tcpdump` | 网卡抓 UDP | 否（捕获工具） |
+| tshark | `tools.tshark`（`TVA_TSHARK`） | 空 | pcap 重组/解析 | 否（缺失降级） |
+| ip | `tools.ip`（`TVA_IP`） | `/usr/bin/ip` | 网卡/路由查看 | 否（辅助工具） |
+
+- 每个工具可配路径、可点「检测」：校验存在、可执行、版本；保存前校验，失败给字段级错误。
+- 缺失不阻塞核心转码：ffmpeg/ffprobe 缺失为 fatal；tcpdump/tshark/ip 缺失只禁用对应功能并在工具页标「不可用」，不写解释性文案到业务页面。
+- `tvatask doctor` 输出工具清单与状态；环境变量优先于配置文件。
+
+**GPU 检测**：
+
+- 探测顺序：`nvidia-smi`（NVIDIA）→ `rocm-smi`（AMD）→ `vainfo`（VAAPI 厂商）→ `lspci` 兜底；再用 ffmpeg `-hwaccels` / `-encoders` 交叉验证编码器。
+- 输出来源厂商（NVIDIA/AMD/Intel/Apple/None）、设备、可用编码器与 `verified/detected/absent` 三态；结果缓存，支持「重新检测」。
+- 编码参数编辑器的厂商下拉**只列检测到的厂商**（不存在的隐藏或置灰并说明）；编码器按厂商+能力过滤；`force` 不可用保存前报错。
+- GPU 检测不依赖外部监控；`nvidia-smi`/`rocm-smi`/`vainfo` 缺失只标记 `absent`，不报错。
+
+#### 2.6.2 极简模式（插件类型 `hls`）
+
+- 第一步选 `hls`（legacy）时进入极简向导：**一路输入、一种编码参数、一个 HLS 输出**。
+- 输出目标按「服务访问」路径自动生成（`/live/<id>` 或独立端口根目录）；切片时长/列表长度用默认（2s / 6），不要求用户填。
+- 输入只保留 URL/协议与必要参数；多输入、多输出、ABR、协议高级参数隐藏。
+- 极简模式生成的仍是标准 tvlist（`#type hls`，映射到 transcode）；切到“高级模式”可继续用完整向导编辑，不丢配置。
+- 极简模式不是新插件，只是同一插件的字段裁剪；计划、预检、运行时行为与完整模式一致。
+
+### 2.7 ffmpeg 能力模型与多输出
+
+#### 2.7.1 能力探测
+
+启动或 `tvatask doctor` 时执行并缓存：
+
+| 探测 | 用途 |
+|---|---|
+| `ffmpeg -version` | 版本、构建选项、可用硬件 |
+| `ffmpeg -demuxers` / `-muxers` | 输入格式、输出容器校验与下拉 |
+| `ffmpeg -decoders` / `-encoders` | 编解码器是否存在、软/硬编区分 |
+| `ffmpeg -protocols` | 输入/输出 URL 协议（rtsp/rtmp/srt/udp/http/file…） |
+| `ffmpeg -filters` | 滤镜可用性校验 |
+| `ffmpeg -hwaccels` | 解码硬件加速能力 |
+
+能力清单落 `var/state/ffmpeg-capabilities.json`，带 ffmpeg 版本与生成时间；版本变化时失效重探。
+
+#### 2.7.2 输入模型
+
+`inputs[]` 每个元素表示一个 ffmpeg 输入（对应一个 `-i`）：
+
+| 字段 | 说明 |
+|---|---|
+| `kind` | `url`（默认，网络流/本地文件）/ `test`（ffmpeg lavfi 测试信号） |
+| `url` | 输入地址；`kind=url` 必填。支持 `rtsp://`、`rtmp://`、`srt://`、`http(s)://`、`udp://`、绝对路径或 `file://` |
+| `loop` | 本地文件循环；`true` 时加 `-stream_loop -1`（把文件当连续测试信号） |
+| `test.pattern` | `smptebars`（默认，彩条）/ `testsrc2` / `testsrc` / `color` |
+| `test.size` / `test.rate` | 默认 `1280x720` / `25` |
+| `test.duration` | 秒；`0`（默认）表示无限，适合直播/长测 |
+| `test.audio` | `sine`（默认，1kHz）/ `anullsrc` / `none`；`test.frequency` 默认 `1000` |
+| `test.timecode` | `true`（默认）叠加 `drawtext` 时间码（`%{pts\hms}`） |
+| `test.fontFile` | 时间码字体路径；未配置时探测 DejaVu Sans，缺失则预检 fatal |
+| `test.color` | `test.pattern=color` 时的颜色，默认 `black` |
+| `protocol` | auto/rtsp/rtmp/srt/http-ts/http-flv/hls/udp/file |
+| `format` | 可选，ffmpeg `-f` 解复用器；未填由 ffmpeg 自动探测 |
+| 高级参数 | 逐键写成 `#inputs.N.<键>`；当前实现接受 `rtspTransport`、`format`、`bufferSize`、`timeout`、`loop`、`role`、`priority`；`options[]` 容器写法已废弃，未知键返回 422 并列出可用键 |
+| `probesize` / `analyzeduration` | 探测参数 |
+| `readrate` / `streamLoop` | `-re` / `-stream_loop` |
+| `startOffset` / `duration` | `-ss` / `-t`（输入侧） |
+| `hwaccel` | 解码加速：none/cuda/qsv/vaapi/videotoolbox + device |
+| `failoverUrls[]` | 该输入的主备地址（源池） |
+
+测试信号由 ffmpeg lavfi 生成，等价 argv：
+
+```text
+-re -f lavfi -i "smptebars=size=1280x720:rate=25,drawtext=text='%{pts\\:hms}':x=20:y=20:fontsize=32:fontcolor=white:box=1:boxcolor=black@0.6"
+-f lavfi -i "sine=frequency=1000:sample_rate=48000"      # test.audio=sine 时
+```
+
+- `kind=test` 不需要网络与真实源，适合冷启动、联调、验收演练；`-re` 保证按实时速度出流。
+- 本地文件既可用裸路径也可用 `file://`；作为测试信号时建议 `loop=true`，避免文件播完任务退出。
+- 预览、缩略图等下游任务照常读取转码产物，不感知输入是否为测试信号。
+
+**协议识别与选择（2026-12-07 调整）**
+
+- 直接填 URL 时按 scheme 自动识别协议（`rtsp/rtmp/srt/http/https/udp/rtp/file/lavfi` 等）；以 ffmpeg 能力清单 `-protocols` 为准，未知协议在 plan 阶段报错并给候选。
+- 也可用下拉框选协议；切换时**只改写 URL 的 scheme 部分**，保留主机、端口、路径与查询参数（如 `http://10.0.0.1/live` 选 RTSP → `rtsp://10.0.0.1/live`），并同步该协议的默认参数。
+- 协议相关参数放「高级模式」，按协议给默认与校验（下行为参数语义示意；写进 tvlist 时使用上文列出的当前支持键，未支持键返回 422）：
+  | 协议 | 常用参数 |
+  |---|---|
+  | 通用 | `readMode`（`-re` 实时）、`probesize`/`analyzeduration`、`-ss/-t`、`reconnect`、`timeout`、`hwaccel` |
+  | RTSP | `rtsp_transport`（tcp/udp）、`stimeout`、`buffer_size` |
+  | UDP/RTP | `buffer_size`、`fifo_size`、`overrun_nonfatal`、`pkt_size` |
+  | HTTP(S)/HLS | `reconnect`、`reconnect_streamed`、`timeout`、`user_agent`、`headers` |
+  | 文件 | `-re`、`stream_loop`、`-ss/-t` |
+
+**多输入与关系**
+
+- `inputs[].role`：`video` / `audio` / `data`（默认 `video`）；输出 `map` 用 `0:v:0`、`1:a:0` 等引用，支持“视频取输入 0、音频取输入 1”。
+- 主备切换：`failover.mode=failover`，按 `priority DESC, ordinal ASC`（见 3.13）。
+- **无主备的顺序重试**：`failover.mode=sequential`，每次启动或断线重连按 `ordinal` 顺序逐个尝试输入，直到某一路出数据；不做回切抑制与防抖，只保证“按顺序试到可用为止”。`off` 表示只用第一路。
+- 输入角色、顺序与重试策略都属于计划的一部分，写入 dry-run 与快照。
+
+#### 2.7.3 输出模型
+
+`outputs[]` 每个元素表示一个 ffmpeg 输出（对应一组输出参数）：
+
+| 字段 | 说明 |
+|---|---|
+| `id` / `enabled` | 输出标识与开关 |
+| `name` | 显示名；自动生成 `main`、`second`…，可改（如 `hls`/`dash`）；只用于显示与标签，不进 URL（URL 用 `channel_id`） |
+| `kind` | hls/dash/flv/rtmp/srt/udp-ts/file/image2 |
+| `master` / `rendition` | HLS ABR：`master=true` 的输出生成 master playlist；子档输出用 `rendition=<ladder名>` 挂到主输出 |
+| `target` | 按 kind 决定：HLS/DASH 目录（默认取服务访问路径）、推流 URL、文件路径、image2 目录/模板 |
+| `container` | ffmpeg `-f` 复用器；可填任意可用值（hls/dash/flv/mpegts/mp4/matroska/image2…） |
+| `profile` | 引用命名编码参数；为空则使用频道默认参数 |
+| `rendition` | ABR 档位选择：`all` 或某个 `abr.ladder[].name`；非 ABR 输出留空 |
+| `groupId` | 多输出进程分组键（同组进同一 ffmpeg 进程） |
+| `map[]` | 流选择（`0:v:0`、`0:a:0`、`1:a:0`、`0:s?`、`-0:d`…） |
+| `video` | 编码器、码控、preset、profile/level、分辨率、帧率、像素格式、GOP、私有参数 |
+| `audio` | 编码器、码率、采样率、声道、布局、私有参数 |
+| `filters` | 视频/音频滤镜链；可选 `filterComplex` |
+| `muxerOptions[]` | 复用器选项（`movflags=+faststart`、`hls_time=2`…） |
+| `hls` | 切片时长、列表长度、flags、segment 类型/命名、开始序号、master 名 |
+| `extraArgs[]` | 受控的 ffmpeg 原生参数透传（白名单 + 校验） |
+
+- **目标与协议的关系**：HLS/DASH 是目录型输出，默认取「服务访问」里配置的服务路径（如 `/live/<id>`、独立端口根目录），也可自定义其他目录，但 UI 明确提示“可能无法通过服务访问入口访问”。
+- **任意输出形式**：容器/复用器以 ffmpeg 能力清单为准；能力清单里有的（image2、segment、matroska 等）都可配，未知值 plan 报错。
+- **图片序列输出**：`kind=image2` 输出图片帧/图片序列，配合图片编码参数，用于预览图、缩略图；与视频转码单元解耦（见 2.7.10）。
+
+#### 2.7.4 多输出执行模式
+
+`execution.mode` 控制如何把 `outputs[]` 映射为进程：
+
+| 模式 | 行为 | 适用 |
+|---|---|---|
+| `encode-unit`（默认） | 按编码参数分组，一个转码单元一个 ffmpeg 进程，多输出/tee 分发 | 避免重复转码，CPU/GPU 最省 |
+| `per-output` | 每个输出/档位一个 ffmpeg 进程，强制不合并 | 故障隔离、独立重启、参数差异大 |
+| `single-process` | 兼容输出合入一个 ffmpeg 进程，按转码单元复用编码结果 | 降低进程数，输出兼容 |
+| `auto` | 插件按输入、编码参数与兼容性自动分组 | 默认推荐 |
+
+约束：
+
+- 同组输出必须共享输入与全局参数；不兼容时插件必须拆组或在 `plan()` 中报错。
+- 每个进程写入独立的 `ProcessSpec`（`role`、argv、产物、健康、重启策略），因此运行时无需感知“多输出”概念。
+- ABR 可有两种实现：每档一个转码单元（默认）或单进程 `var_stream_map`；两者都生成同一个 master playlist。
+- 多输出必须可 dry-run：`tvatask plan <channel>` 输出每个转码单元、进程的 argv 与产物。
+
+**ABR 与 outputs 的关系**：
+
+- `abr.ladder[]` 只定义档位（分辨率/码率/编码/滤镜），本身不产生进程。
+- `outputs[]` 中 `kind=hls` 的输出通过 `rendition=all|<name>` 选择要物化的档位；插件将其展开为对应的输出/进程。
+- 若配置了 `abr.ladder[]` 但没有显式 `outputs[]`，默认生成一个 HLS 输出目录，物化全部档位并生成 master playlist。
+- **主输出与子输出（2026-12-07 补充）**：多输出 ABR 时用 `master=true` 标记主输出（生成 `master.m3u8`），子档输出用 `rendition=<name>` 挂到该主输出，形成“主输出 + N 个子输出”的关系；UI 在主输出上配置子档位，不要求用户手工维护一堆独立输出。
+- 两种实现等价：每档一个转码单元（默认）或单进程 `var_stream_map`；无论哪种，产物与 master 结构一致，dry-run 必须显示主/子关系与合并结果。
+- **实现说明（2026-12-09，`53ed74b`）**：当前落地走单进程 `-var_stream_map` 形式，配置键为 `abr.enabled` + `abr.renditions.M.profile`，生成 `master.m3u8` 与 `rendition_%v.m3u8`；上面 `outputs[].master/rendition` 的写法**尚未实现**，设计上仍作为等价表达保留。发布 URL 侧对 ABR 频道仍生成 `playlist.m3u8`，待改为 `master.m3u8`。
+
+#### 2.7.5 流映射、滤镜与透传
+
+- `map` 支持输入/流类型/流索引选择与排除，支持多音轨、多字幕、数据流透传。
+- 每输出可配置独立滤镜链；复杂场景允许 `filterComplex`，但需校验括号/标签/输入引用，并提示不可与简单 `-vf/-af` 混用的限制。
+- `extraArgs` 只允许白名单前缀（如 `-movflags`、`-hls_*`、`-preset`、`-tune`、`-x264-params`），禁止 shell 元字符与重定向。
+- 所有自由字符串（format/container/encoder/filter）在 `plan()` 时与能力清单比对，未知值报错并给出候选。
+
+#### 2.7.6 示例：一个频道多路输出
+
+```text
+#type transcode
+#inputs.0.url rtsp://cam/live
+#inputs.0.protocol rtsp
+#inputs.0.rtspTransport tcp
+#inputs.1.url /data/audio/backup.aac
+#inputs.1.format aac
+
+#outputs.0.id hls_abr
+#outputs.0.kind hls
+#outputs.0.container hls
+#outputs.0.target /data/streaming/live/ch1/hls
+#outputs.0.map.0 0:v:0
+#outputs.0.map.1 1:a:0
+
+#outputs.1.id rtmp_push
+#outputs.1.kind rtmp
+#outputs.1.container flv
+#outputs.1.target rtmp://127.0.0.1/live/ch1
+#outputs.1.map.0 0:v:0
+#outputs.1.map.1 1:a:0
+#outputs.1.video.encoder libx264
+#outputs.1.audio.encoder aac
+
+#outputs.2.id udp_multicast
+#outputs.2.kind udp-ts
+#outputs.2.container mpegts
+#outputs.2.target udp://239.1.1.1:9000?pkt_size=1316
+#outputs.2.map.0 0:v:0
+#outputs.2.map.1 1:a:0
+#outputs.2.video.encoder copy
+#outputs.2.audio.encoder copy
+
+#outputs.3.id archive
+#outputs.3.kind file
+#outputs.3.container matroska
+#outputs.3.target /data/streaming/live/ch1/archive.mkv
+#outputs.3.map.0 0
+#outputs.3.video.encoder copy
+#outputs.3.audio.encoder copy
+
+#execution.mode per-output
+```
+
+> 该示例刻意使用 `per-output` 展示多进程；改为 `encode-unit` 后，相同编码参数的输出会自动合并为一个编码单元。
+>
+> 输入协议参数一律写成 `#inputs.N.<键>`（如 `rtspTransport`、`format`、`bufferSize`、`timeout`、`loop`、`role`、`priority`）。**`options.*` 容器写法已废弃，未知键会被拒绝**（返回 422 并列出可用键），不要再使用 `#inputs.N.options.xxx`。
+
+### 2.7.7 编码参数与合并
+
+#### 编码参数（Profile）
+
+编码参数是“一路编码配置”的命名集合，可被多个输出引用：
+
+| 字段 | 说明 |
+|---|---|
+| `id` / `name` | 唯一标识与显示名 |
+| `video.encoder` | **下拉选择**，选项来自能力清单；`copy` 表示不编码 |
+| `video.rateControl` | `bitrate` / `cbr` / `vbr` / `crf` / `cq`；含 `bitrate`、`maxBitrate`、`bufSize`、`crf`/`cq` |
+| `video.resolution` / `fps` / `pixFmt` | 分辨率、帧率、像素格式 |
+| `video.preset` | 软编 `ultrafast/superfast/veryfast/faster/fast/medium/slow/slower/veryslow`；硬编 `p1–p7` 或厂商档位，选项随编码器变化 |
+| `video.profile` / `level` | H.264 `baseline/main/high/high10/high422/high444`；HEVC `main/main10`；level `3.0–6.0` |
+| `video.gop` / `keyintMin` / `scThreshold` | GOP 帧数或秒；默认跟随切片时长（`segment × fps`） |
+| `video.tune` / `x264Params` / `x265Params` | 高级编码参数，白名单校验 |
+| `audio.encoder` | **下拉选择**，选项来自能力清单 |
+| `audio.bitrate` / `samplerate` / `channels` / `layout` / `loudness` | 音频编码参数 |
+| `filters` | 视频/音频滤镜链 |
+| `hwaccel` | `auto/off/force`、厂商、设备、降级链；厂商显示名见下表 |
+| `watermark` | 水印项列表：图片/文字、位置、周期、透明度、缩放、种子（见 2.7.8） |
+| `description` / `tags` | 用途说明与分类 |
+
+**GPU 厂商与编码器（友好显示名）**：
+
+| 显示名 | 存储值 `hwaccel.vendor` | 典型编码器 |
+|---|---|---|
+| NVIDIA (NVENC) | `nvidia` | `h264_nvenc` / `hevc_nvenc` / `av1_nvenc` |
+| AMD (AMF) | `amf` | `h264_amf` / `hevc_amf` / `av1_amf` |
+| AMD (VAAPI) | `vaapi` | `h264_vaapi` / `hevc_vaapi` |
+| Intel (QSV) | `qsv` | `h264_qsv` / `hevc_qsv` / `av1_qsv` |
+| Intel (VAAPI) | `vaapi` | `h264_vaapi` / `hevc_vaapi` |
+| Apple (VideoToolbox) | `videotoolbox` | `h264_videotoolbox` / `hevc_videotoolbox` |
+| CPU（软件编码） | `none` | `libx264` / `libx265` / `libsvtav1` / `libvpx-vp9` |
+
+- 厂商先选，再按厂商过滤视频编码器；显示“NVIDIA (NVENC)”这类友好名，存储仍用短值，便于能力清单与降级链匹配。
+- 编码器下拉按能力三态标注：`verified` 可选；`detected` 标注“检测到未验证”；`absent` 置灰并说明原因。
+- `force` 但不可用 → 保存/plan 明确报错；`auto` 按降级链落到可用编码器，并在计划中标注实际编码器。
+
+- 全局参数按版本存 `config/encoding-params/<name>/v<N>.json`（文本为权威，版本不可变），频道可用 `profiles[]` 覆盖。
+- 输出通过 `outputs[].profile` 引用；未填写时使用频道默认参数。
+- **编码设置覆盖必须生成新的编码参数**；输出级只允许覆盖容器、目标、`hls`、`muxerOptions` 等封装参数。
+
+#### 转码单元（EncodeUnit）
+
+合并判定键：
+
+```
+mergeKey = 输入映射(map) + 参数摘要(video/audio/filters/hwaccel/watermark 实际参数)
+```
+
+- `mergeKey` 相同 → 同一个转码单元，只编码一次。
+- 不同容器/目标/切片参数**不影响**合并；通过 ffmpeg 多输出或 `tee` 复用同一编码流。
+- 输入映射不同、滤镜不同、编码参数不同、实际硬件编码器不同 → 必须拆成不同转码单元。
+- 规划结果写入任务计划：
+
+```
+encodeUnits = [
+  { profile: "h264-720@3", outputs: ["hls-high","rtmp","udp"], processes: 1 },
+  { profile: "h264-360@4", outputs: ["hls-low"], processes: 1 },
+  { profile: "copy@1",     outputs: ["archive"], processes: 1 }
+]
+summary: outputs=5, encodeUnits=3, merged=2
+```
+
+#### 示例
+
+```text
+#profiles.0.id h264-720
+#profiles.0.video.encoder libx264
+#profiles.0.video.resolution 1280x720
+#profiles.0.video.bitrate 2500
+#profiles.0.audio.encoder aac
+#profiles.0.audio.bitrate 96
+
+#outputs.0.id hls-high
+#outputs.0.kind hls
+#outputs.0.profile h264-720
+#outputs.1.id rtmp
+#outputs.1.kind rtmp
+#outputs.1.profile h264-720
+#outputs.2.id udp
+#outputs.2.kind udp-ts
+#outputs.2.profile h264-720
+#outputs.3.id hls-low
+#outputs.3.kind hls
+#outputs.3.profile h264-360
+
+#execution.mode encode-unit
+```
+
+结果：`hls-high`、`rtmp`、`udp` 合并为 1 个转码单元（1 次编码，3 路封装）；`hls-low` 独立 1 个单元。
+
+#### GPU 参数
+
+- 参数声明 `hwaccel.mode=auto/force` 与厂商；`plan()` 用能力清单校验。
+- `force` 且不可用 → 明确报错；`auto` → 按降级链选择，实际编码器变化会改变 `mergeKey`，自动拆单元。
+- UI 必须显示“该参数在当前机器是否可用”。
+
+### 2.7.8 水印
+
+水印属于编码参数的一部分，在编码前叠加到视频画面。**配置位置只有编码参数**（全局 `encoding-params` profile 或频道 `profiles[]`）；tvlist 的 `outputs.N.watermark.*` 与 `overlay.watermark` 不生效，校验返回 **422 + 字段级错误 + 迁移提示**（如 `outputs.0.watermark: 请迁移到编码参数 watermark.items`），禁止静默忽略。
+
+| 字段 | 说明 |
+|---|---|
+| `items[]` | 水印项列表，支持多条；图片与文字可同时叠加，按顺序应用 |
+| `items[].type` | `image` / `text` |
+| **图片项** `files[]` | 一个或多个图片；格式以 ffmpeg 支持为准 |
+| **图片项** `mode` | `static / rotate / random-position / rotate+random` |
+| **图片项** `position` / `anchor` | 九宫格锚点或自定义 `x,y`；相对锚点 |
+| **图片项** `interval` / `margin` | 轮换/换位周期；随机位置边距 |
+| **图片项** `opacity` / `scale` / `seed` | 透明度、缩放、随机种子 |
+| **文字项** `text` | 文字内容（≤200 字），支持 `%{pts}` 等时间变量（白名单） |
+| **文字项** `fontFile` / `fontSize` / `fontColor` | 字体文件、字号、颜色 |
+| **文字项** `box` / `boxColor` / `opacity` | 背景框与透明度 |
+| **文字项** `position` / `lineSpacing` | 位置、行距 |
+| **文字项** `enable` | 可选时间窗（如 `between(t,0,10)`） |
+
+规则：
+
+- 文字水印用 `drawtext`：字体文件必须存在、`drawtext` 滤镜可用、文字长度受限；缺失则 plan 报错，不静默跳过。
+- 多条水印按 `items[]` 顺序叠加（先图后字或相反由顺序决定）；同一位置允许重叠，由用户负责可读性。
+- `rotate`：按 `interval` 在 `files[]` 中轮换；文件按顺序循环。
+- `random-position`：每个周期在边距内改变位置；由 `seed` 生成确定性位置序列，便于复现。
+- `rotate+random`：同时轮换文件与位置。
+- 多文件轮换通过多个水印输入 + `enable` 时间窗实现；位置变化通过 `overlay` 的 `x/y` 表达式按 `floor(t/interval)` 取值。
+- 水印在**转码单元内只叠加一次**；多路输出复用同一编码结果，不重复叠加。
+- 水印参数是 `mergeKey` 的一部分：水印不同 → 必须拆成不同转码单元。
+- 禁止在输出层单独叠加不同水印（会造成重复编码或结果不一致）；应新建编码参数。
+- 水印文件缺失/滤镜不可用 → `plan()` 报错；`tvatask plan` 输出完整 overlay argv。
+- 预览页可选展示水印位置与当前素材，便于校验。
+
+示例：
+
+```text
+#profiles.0.watermark.items.0.type image
+#profiles.0.watermark.items.0.mode rotate+random
+#profiles.0.watermark.items.0.files.0 /data/watermarks/logo-main.png
+#profiles.0.watermark.items.0.files.1 /data/watermarks/logo-alt.png
+#profiles.0.watermark.items.0.interval 10s
+#profiles.0.watermark.items.0.margin 32
+#profiles.0.watermark.items.0.opacity 0.8
+#profiles.0.watermark.items.0.scale 0.12
+#profiles.0.watermark.items.0.seed 20261204
+
+#profiles.0.watermark.items.1.type text
+#profiles.0.watermark.items.1.text Live %{pts\:hms}
+#profiles.0.watermark.items.1.fontFile /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+#profiles.0.watermark.items.1.fontSize 28
+#profiles.0.watermark.items.1.fontColor white
+#profiles.0.watermark.items.1.position bottom-right
+#profiles.0.watermark.items.1.box 1
+#profiles.0.watermark.items.1.boxColor black@0.5
+```
+
+### 2.7.9 编码参数版本化
+
+- 存储：`config/encoding-params/<name>/v<N>.json`，版本文件不可变；每次编辑生成 `v(N+1)`。
+- 引用：`profile: <name>@<N>` 必须显式钉版本。只写 `<name>` 时加载/保存阶段钉到当前最新版并写回，同时记事件，避免“最新版一变、所有频道漂移”。
+- 编辑：只新增版本，存量频道不动；切换版本只改该频道引用，只触发该频道滚动重启。
+- 批量切换：支持 `全部频道`，语义为“所有引用该参数的频道/输出”；守护进程逐个更新引用并触发各自滚动重启，返回每频道结果；部分失败不回滚已成功项，失败项可重试；操作记审计。
+- 删除：版本被引用则拒绝；模板名任一版本仍被引用则拒绝删除整个名字。
+- 兼容：名或版本不存在直接校验阻断，不降级为默认值；频道内联字段显式出现时覆盖同名字段，UI 标记“继承/覆盖”。
+- UI：编码参数详情列出引用频道与各自版本，落后版本高亮；批量切换必须显式勾选频道并二次确认。
+
+### 2.7.10 预览图输出
+
+预览图是独立输出，不参与转码单元合并，用于看板、巡检和第三方预览。
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `preview.enabled` | `false` | 仅对需要的流开启 |
+| `preview.interval` | `60s` | 生成间隔 |
+| `preview.retention` | `6h` | 保存时长；按年龄/数量/字节清理 |
+| `preview.size` | `320x180` | 输出尺寸 |
+| `preview.format` | `jpg` | jpg/png/webp，需编码器支持 |
+| `preview.quality` | `3` | jpg 质量或 webp 质量 |
+| `preview.path` | `<output.dir>/preview` | 可通过 `outputs[]` 指向 tmpfs |
+
+执行规则：
+
+- 预览图由独立的 `role=preview` 周期任务生成，不改变主转码的 argv 与 `mergeKey`。
+- 优先读取本频道 HLS 切片或本地文件；没有文件输出时才允许回源，且必须限频、限并发。
+- 生成失败只记事件与告警，不重启主转码；连续失败达到阈值再降级。
+- 修改预览参数只重启 preview 角色，不重启编码单元。
+- 清理由 `CleanupManager` 执行；tmpfs 输出必须启用 hot cleanup，避免占满内存盘。
+- **与输出模型统一（2026-12-07 调整）**：图片序列在编码参数里定义（图片编码参数：尺寸/格式/质量/间隔），在输出中作为 `kind=image2` 输出添加；`preview.*` 保留为便捷开关，等价于自动创建该图片输出，二者映射到同一产物与清理规则。
+- 输出步骤可见“图片序列/预览图”类型；目标默认 `<服务路径>/preview`，也可指向 tmpfs（见 2.9）。
+
+### 2.7.11 流健康与质量指标
+
+**质量状态是独立维度**：与进程状态（RUNNING/DEGRADED/FAILED）并列，不互相替代；频道列表直接展示质量徽标与关键数值。质量评估必须支持多种输出类型，而不是只有一种 stall。
+
+#### 评估方法（按输出类型，默认启用）
+
+| 输出类型 | 主指标 `metric` | 计算 | 阈值（默认，可配） |
+|---|---|---|---|
+| HLS | `segment-lag` | `lag = now - max(mtime(playlist), mtime(最新切片))`；`factor = lag / segmentDuration` | good `factor < 1.0`；warn `≥1.0`；bad `≥2.0`；critical `≥3.0` |
+| DASH | `manifest-lag` | 同上，切片时长取 `segmentDuration` | 同 HLS |
+| 文件/录制 | `growth-lag` | `now - 最近一次文件增长时间` | warn ≥10s；bad ≥30s |
+| 推流（RTMP/SRT/UDP/FLV） | `progress-lag` | `now - 最近一次 out_time_ms/bytes 增长`，结合 TCP 状态 | warn ≥5s；bad ≥15s |
+| 预览图 | `artifact-lag` | `now - 最新预览图 mtime` | 宽松（如 3×interval） |
+| 进程层 | `process` | 进程存活 + 身份三元组（pid/start_ticks/boot_id） | 不存活 → failed |
+
+HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / 切片时长`**。用户经验规则「更新时间超过切片时长 1 倍及以上，可能说明信号质量有问题」固化为：`≥1.0×` 至少 warn，`≥2.0×` bad，`≥3.0×` critical。
+恢复采用**逐级滞回**，不允许跳级：critical→bad 需 `factor < 2.25×`、bad→warn 需 `< 1.5×`、warn→ok 需 `< 0.8×`，每级都需连续 2 次采样满足才回落，避免边界抖动（2026-12-09 边界复验：2.24×2→bad、2.26 保持、1.49×2→warn、1.51 保持、0.79×2→ok、0.81 保持、critical+0.9×2→bad 不跳 ok）。
+
+#### 辅助指标（同一评估器可组合，不单列状态）
+
+- HLS：playlist 中切片数量、`MEDIA-SEQUENCE` 是否递增、是否出现 `#EXT-X-ENDLIST`（异常结束）。
+- 推流：TCP 连接是否保持；`-progress` 的 `out_time_ms`、`total_size` 是否增长。
+- 文件：文件是否持续增长；FIFO 场景按可读判定。
+
+#### 状态与聚合
+
+- 每个输出一个 `quality_state`：`good / warn / bad / critical / unknown`；频道质量取最差输出（`critical > bad > warn > unknown > good`）。
+- `unknown`：无产物、尚未采样、或处于冷启动宽限；不参与告警、不当作故障。
+- 冷启动宽限：新实例启动后等待 `max(2×segmentDuration, 5s)` 再判定，避免旧产物误判。
+- 采样：每 1s 计算；每 10s 落 `stream_health_samples`（新增 `metric/value/threshold/factor` 列）；原始保留 72h，1 分钟聚合保留 7d。
+- **长期历史**：新增 `health_aggregates`（1 分钟 / 1 小时桶），字段含 `min/max/avg/ factor、good/warn/bad/critical 计数、sample_count`；保留策略：1 分钟桶 7d、1 小时桶 90d（可配）。图表窗口支持 24h / 7d / 30d / 90d，默认 24h。
+- 图表可发现“什么时候出问题”：在 warn/bad/critical 状态切换、重启、切源处打点；点选标记跳到对应事件与故障日志快照；长时间断档显示为空白并标注 `no data`。
+- 计划 `labels` 必须带 `segmentDuration`（HLS/DASH），评估器据此算 `factor`；缺失时退化为绝对阈值 `health.stallTimeout`。
+- 升级动作：`warn` 只展示/记录；`bad` 触发告警；`critical` 才进入自愈（重启/切源），避免抖动。连续 N 次 bad 才升级（默认 3），恢复需连续 M 次 good（默认 2）。
+- 图表至少包含：指标值、`factor`、质量状态、输出码率、重启次数；与 host 指标分开存储。
+
+**深度质量检查（按频道开启）**：
+
+| 检查 | 数据来源 | 说明 |
+|---|---|---|
+| 视频/音频流存在 | ffprobe 输出/切片 | 缺失直接告警 |
+| 时间戳单调与间隔 | ffprobe packets | 检测回退、跳变、长时间无包 |
+| 连续性/丢包 | MPEG-TS CC 计数、ffmpeg 错误摘要 | 累积趋势用于判断是否重启 |
+| 解码错误 | ffmpeg stderr 摘要或抽样解码 | 只对指定流开启 |
+| 切片完整性 | 切片时长/序号 | 短切片、缺口、ENDLIST 异常 |
+
+- 默认关闭；开启后作为 `kind=periodic` 的低优先级任务，配置 `quality.interval`、`quality.sampleDuration`、CPU/IO 限制。
+- 优先分析本地产物，默认不二次拉源，避免与主转码争抢带宽。
+- 结果写入 `quality_samples`，并可触发告警；连续劣化可联动定期重启。
+
+### 2.8 扩展新流/协议的步骤
+
+1. 在 `config/plugins.php` 注册新 key。
+2. 新建 `src/Plugin/<Name>/Plugin.php`，实现 4 个方法。
+3. 在 `schema()` 中声明字段；在 `plan()` 中组合 `SourceAdapter` / `SinkAdapter` / `TranscodeProfile`。
+4. 跑 `tvatask lint` → `tvatask plan <channel>`（dry-run）→ `tvatask start <channel>`。
+5. 不需要改运行时、不需要写 PID/日志/信号代码。
+
+### 2.9 服务访问与发布（2026-12-08 重构）
+
+**管理面与媒体路径分离**
+
+- 所有管理页面与 API 统一挂 `/admin`：`/admin/signin`、`/admin/channels`、`/admin/legacy`、`/admin/api/v1/...`；根路径不再进入管理台。
+- 根路径与 `/live` 留给媒体发布；保留名 `admin`、`api`、`assets`、`legacy`、`live` 禁止作为频道 ID 或流名，ID 生成器与发布校验双重拒绝。
+
+**发布模式（仅 HLS/DASH 文件型输出）**
+
+| 模式 | URL 形态 | 说明 |
+|---|---|---|
+| `root-compat` | 单码率 `/<id>/playlist.m3u8`；ABR `/<id>/master.m3u8`；DASH `/<id>/manifest.mpd` | 兼容旧平台直接访问根路径，默认推荐 |
+| `live-path` | 单码率 `/live/<id>.m3u8`；ABR `/live/<id>.m3u8` 为 master、子档 `/live/<id>-<rendition>.m3u8`；DASH `/live/<id>.mpd` | 以频道 ID 为文件名，挂载前缀可配（默认 `/live`） |
+| `dedicated-port` | `http://host:<port>/<id>/playlist.m3u8` | 独立静态站点 |
+| `none` | 无 | 仅本地/其他子系统消费 |
+
+- 命名规则：单码率统一 `playlist.m3u8`；只有 HLS ABR 才用 `master.m3u8`；DASH 用 `manifest.mpd`。这是兼容旧平台的关键，不能一律用 master。
+- 发布路径必须用 `channel_id`（见 4.5），不得直接使用含中文/符号的频道名。
+- 推送类输出（FLV/RTMP/SRT/UDP）不走此入口。
+
+**发布根路径与存储**
+
+```text
+#outputs.0.publish.mode root-compat
+#outputs.0.publish.root /              # 或 /live（live-path）
+#outputs.0.publish.storage.type tmpfs
+#outputs.0.publish.storage.root /dev/shm/live   # 可符号链接到内存盘
+#outputs.0.publish.storage.maxBytes 4G
+#outputs.0.publish.access.mode intranet
+```
+
+- 发布入口必须完整配置：模式 + 根路径（`/` 或可配置前缀，如 `/live`）+ 可选端口；路径唯一、规范化，禁止 `..` 与 symlink 逃逸。
+- 发布根目录可位于磁盘或 tmpfs；支持 `/dev/shm/live` 或 `/dev/shm` 下其他子目录（允许用符号链接指向内存盘）。
+- **内存盘容量与频道数**：5s 检查使用率与 inode；80% 预警、90% 热清理、95% 拒绝新发布并暂停低优先级频道。按 `quota / 单频道预留` 估算可用频道数上限，在创建/启动时做准入，不允许写满内存盘。
+- 输出目标默认引用发布根；自定义其他目录需提示“可能无法通过发布入口访问”。
+- 映射由 reconcile 创建/清理；禁止目录列表；修改根/前缀/端口必须提示 URL 变化。
+
+**端口与服务边界（2026-12-08 补充）**
+
+- **管理端口**（默认 18100）：提供 `/admin` 与 `/admin/api`；根路径可同时提供流（root-compat），但 `/admin` 路径不得被流占用。
+- **专用流端口**（默认 18101，可配）：只提供流，不提供任何管理界面/API；访问 `/admin*` 一律 404/403，且不加载管理会话。
+- 根目录尽量留给真实流服务；管理入口统一在 `/admin`。
+
+**两层访问策略（流 / 管理）**
+
+- `access.stream`（流访问策略）：作用于**管理端口上的流路径 + 专用流端口**；取值 `public` / `intranet` / `custom`。
+- `access.admin`（管理访问策略）：只作用于管理端口的 `/admin` 与 API；默认 `intranet`，可设 `public`（依赖用户名密码）或 `custom` allow/deny。
+- 两者独立：管理端口被管理策略拒绝时，流路径仍按流策略提供；专用端口永远不提供管理。
+- `intranet` 内网网段可编辑；`custom` 维护 allow/deny IP/CIDR，deny 优先；策略可新建、编辑、复用、查看引用。
+- 规则应用：优先用 frampp `caddy-access`；若插件缺失，由本子系统在**自有站点片段**生成等价的 Caddy `remote_ip` allow/deny 规则（apply → `caddy validate` → reload → 失败回滚），效果与审计口径一致。两者都不可用才视为发布阻断，且 apply 明确失败，不写“已生效”。
+- 站点片段由控制面生成与管理（管理端口、专用流端口各一段），不手改 frampp 主配置；reload 失败必须回滚旧片段。
+- **测试功能**：先选策略域（流/管理），只输入 IP，按该策略返回 allowed/denied 与命中规则；测试不需要用户填 allow/deny，也不修改规则。
+- 规则变更审计：操作者、时间、路径/端口、策略域与摘要。
+
+**发布生命周期**
+
+1. 输出启用 → 生成产物 → 按模式创建映射/站点。
+2. 探针检查入口（HEAD/GET `playlist.m3u8`/`manifest.mpd`）+ 规则生效。
+3. 配置变更 → 校验新 URL/根路径/策略 → 应用 → 清理旧映射。
+4. 频道删除 → 停止输出 → 删除映射/站点 → 保留审计。
+
+### 2.10 增强能力与边界
+
+以下能力纳入设计，按优先级实施：
+
+| 能力 | 优先级 | 设计要点 |
+|---|---|---|
+| fMP4 / LL-HLS | P2 | `hls.segmentType=fmp4`、`hls.lowLatency=on`、part duration；播放器兼容需实测 |
+| 按需转码 | P2 | 有请求/订阅才启动；空闲超时停止；事件驱动 reconcile |
+| 按客户端能力选档 | P2 | 查询客户端协议/分辨率/带宽，选择单档或 ABR 子集 |
+| multi-pass | P2 | 文件型/高质量任务支持两遍编码；直播默认关闭 |
+| 响度归一化 | P2 | `audio.loudness=off/ebu/dialnorm`，loudnorm 滤镜 |
+| 缩略图/雪碧图 | P2 | 缩略图 BATCH；雪碧图独立 BATCH，产物声明给 UI |
+| 源预检 ffprobe | P1 | 启动前探测分辨率/编码/帧率，参数不匹配直接失败 |
+| 源中继/双实例热备 | P3 | 降低切源空档，但复杂度高，v1 不做 |
+| **加密流（HLS AES-128 / CENC / DRM）** | **P2 · 待讨论** | 先登记需求：密钥管理、密钥轮换、播放器兼容与授权方式后续单独讨论；本版不实现，不阻塞主链路 |
+| SCTE-35 / 多租户 / 分布式 / NLE | 不做 | 超出转码模块边界，由其他子系统或专业组件承担 |
+
+P2 能力必须保持开关化，默认关闭，不阻塞主链路。
+
+### 2.11 频道生成工具（配置期，一次性执行）
+
+用于建频道时减少手填，只在配置阶段执行一次，不进入常驻链路。
+
+**A. 网卡 UDP 捕获**
+
+- 入口：CLI `tvatask capture:udp --iface eth0 --seconds 60`，或新建向导「从网卡捕获」。
+- 流程：`tcpdump -i <iface> -s0 -w <tmp>/capture.pcap udp` 抓固定时长 → 列出 UDP 会话（src/dst/port/包数）→ 选一路 → 重组为 TS → ffprobe 解析节目/流 → 生成 `#inputs.0.url udp://<group>:<port>` 草稿与建议频道名。
+- 频道名：优先取 TS 的 SDT/节目 `service_name`；缺失时用端口/时间生成，交给用户确认。
+- 依赖：`tcpdump` 必需；`tshark`（或等价 pcap 解析）可选。缺 tshark 时降级为“只列会话、URL 手填”，结果中明确标注，不静默假装成功。
+- **执行位置**：由 `transcoderd`（root）执行，Web 只提交命令并取结果；设超时与输出上限，不在 Web 进程里跑 tcpdump。
+
+**B. TS/流解析与 PID 选择**
+
+- 入口：CLI `tvatask probe:stream <url|file>`，或输入设置里的「解析流」按钮。
+- 输出：ffprobe `-show_programs -show_streams` 的节目、PID、类型（video/audio/data）、编码、语言、码率。
+- 用途：建频道时选指定视频/音频 PID；保存为 `inputs[].streams[]`（pid/type/codec/language），计划阶段把 PID 映射为流索引（`-map 0:<index>`），映射不到则 plan 报错，不猜。
+- 解析同样由守护进程执行，带超时与探测预算；结果可缓存短时复用。
+
+**C. 一键草稿**
+
+- 选会话/节目后生成 tvlist 草稿（输入 URL、PID 选择、建议频道名/ID），默认停用；必须通过预检后才能启用。
+- 工具输出与原始抓包放临时目录，用户确认后清理；不自动写入 tvlist。
+
+### 2.12 运行期钩子（每次启动/停止执行的外挂脚本）
+
+用于每次运行都要做的准备（设置路由、mount 文件系统、准备目录/权限等），由 supervisor 调用，**不在 Web 运行空间执行**。
+
+- 配置：频道级 `hooks[]`，每条 `{phase, script, args[], timeout, fatal}`；`phase` = `pre_start` / `post_start` / `pre_stop` / `post_stop`。
+- 执行者：只由 `transcoderd`（`Supervisor`）在启动/停止流程中执行；HTTP/Web 不执行任何脚本。
+- 方式：以 argv 数组直接执行脚本（`[script, ...args]`，脚本自带 shebang 或显式 `/bin/sh`），**不经 shell 拼接**；环境变量最小化；stdout/stderr 写实例日志与事件。
+- 安全：
+  - 脚本必须位于允许目录（`config/hooks/` 或配置的 `hooks.dir`），路径规范化，禁止 `..` 与符号链接逃逸；
+  - root 属主、`0750`；仅 root 可改；
+  - 参数逐个校验，禁止把任意 `/bin/sh -c` 字符串从 tvlist 传入；
+  - 执行前写审计，失败记事件。
+- 失败与超时：`fatal=true` 时阻止启动（任务 FAILED，写事件+日志快照）；非 fatal 记警告继续；默认超时 10s，超时终止脚本进程组。
+- 与 `prepare` 的分工：`prepare` 是内置文件操作（mkdir/软链/权限探测）；`hooks` 是管理员外挂脚本，二者都在启动前执行，顺序 prepare → pre_start hooks。
+- 钩子属于计划的一部分：写入 dry-run 与 `plan_snapshots`，参数或脚本变化触发滚动重启。
+
+---
+
+## 3. 任务运行时
+
+### 3.1 状态机
+
+```
+PENDING → STARTING → RUNNING ⇄ DEGRADED
+   │         │           │
+   │         └→ FAILED ←──┘
+   │              │
+   └→ STOPPING → STOPPED
+                  │
+                  └→ BACKOFF → STARTING
+FAILED → QUARANTINED（熔断）
+任意 → ORPHANED（身份校验失败/无主）
+BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
+```
+
+### 3.2 reconcile 单轮
+
+1. 扫描 `config/tvlist/*`，解析并校验。
+2. 生成/更新 `TaskPlan`，写入 `plan_snapshots`（可 diff）。
+3. 与状态库中的 `desired_state` / `observed_state` 对比。
+4. 需要启动：检查单例、依赖、并发上限、熔断状态 → 拉起。
+5. 需要停止：按 `StopPolicy` 停进程组。
+6. 需要重启：仅重启变化的 `role`，不做全量 stop+clean+start。
+7. 探活、更新状态、写事件。
+
+### 3.3 启动
+
+- `ProcessSpec` → 占位符渲染（`${source.url}`、`${channel}`、`${output.dir}`）→ 最终 argv。
+- `proc_open`（argv 数组）+ `setsid` 建立独立进程组。
+- 记录身份三元组 `(pid, start_ticks, boot_id)` 到 `task_runs`。
+- stdout/stderr 重定向到实例日志。
+- 启动前执行 prepare（建目录、校验可写、清理过期锁），再执行 `pre_start` hooks（见 2.12），任一 fatal 失败则不 spawn。
+
+### 3.4 判活与健康
+
+- 进程层：身份三元组存在且非僵尸。
+- 健康层：`process` + `file-fresh`（playlist mtime）+ `output-progress`（切片增长）；可选 `tcp/http/ffprobe`。
+- 合成状态：全部通过 `RUNNING`；进程在但健康失败 `DEGRADED`；达到阈值升级为重启；进程退出且非 0 `FAILED`。
+
+### 3.5 停止与孤儿回收
+
+- 停止：`pre_stop` hooks → TERM 进程组 → 每 100ms 检查 → 超时 KILL 进程组 → 清空才 `STOPPED` → `post_stop` hooks。
+- 幂等：重复 stop 返回当前状态。
+- 孤儿：定期比对状态库活跃实例与系统进程组；身份不符或无人认领的进程，校验后终止并记录。
+
+### 3.6 退避与熔断
+
+- 指数退避 + 抖动；稳定运行超过阈值后清零。
+- 窗口内失败次数超限 → `QUARANTINED`，期间不再拉起，UI/事件显著提示。
+- 依赖未就绪（如输出目录不可写）不启动下游进程。
+
+### 3.7 日志
+
+- 路径：`var/log/instances/<channel>/<role>.<instanceId>.log`。
+- 捕获：ffmpeg 的 stdout/stderr 全部重定向到实例日志（`ProcessBackend` 已实现），不遗漏错误输出。
+- **ffmpeg 日志级别**：默认 `-loglevel warning`；排障时临时提高，不长期开 `debug`。**实现口径（T4-76，`3dc8296`，已验证）**：运行设置键为 `log_ffmpeg_level`（五档 `error/warning/info/verbose/debug`，默认 `warning`），经 `RuntimeContext::logFfmpegLevel` 注入 argv；**当前只有全局设置，按频道单独设级别未实现**；预览图进程固定 `error`；`info` 及以上保留 `Input #0` 输入流分析与每秒统计，可用于判断节目源状态。
+- 轮转：大小 + 保留数 + 压缩；写入与轮转命名一致；默认保留 7 天、单频道 ≤500MB。
+- 日志元数据（实例、起止、退出码）写入 `task_runs`，UI 可按频道/实例检索。
+
+**故障日志快照（incident）**：每次异常必须留下“最初的记录 + 最后面的记录”，避免日志被轮转/覆盖后失去现场。
+
+- 触发：`task.exited`（非 0 或非计划停止）、`task.spawn_failed`、进入 `QUARANTINED`、质量 `critical`、`source.switch` 失败。
+- 内容：从**当次实例日志**抓取首部 N 行（默认 50，启动参数/版本/输入信息）与尾部 M 行（默认 200，报错上下文），连同 `reason`、`exit_code/signal`、`run_id`、`log_path`、起止时间写入 `incident_logs`。
+- 截断：单条快照 ≤64KB；超长按行截断并在首尾标注 `... (truncated)`；敏感字段脱敏。
+- 保留：每频道最近 50 条或 30 天（先到为准）；完整日志仍按 3.7 的 7 天/500MB 策略。
+- 读取：UI 事件页/日志页展开首尾片段、一键下载完整日志；API `GET /channels/{name}/incidents`、`GET /incidents/{id}`。
+- 性能：快照在守护进程内同步读取文件，限制读取字节数，不阻塞 reconcile。
+
+### 3.8 清理
+
+- 清理由 `CleanupPlan` 或定时任务执行：过期切片、临时文件、旧日志。
+- 支持磁盘配额；超限时按最旧优先清理并告警。
+- 删除频道：置 `REMOVED` → 等实例停止 → 归档 tvlist → 清理产物 → 清源池。
+
+### 3.9 数据库租约与 fencing
+
+`supervisor_lease` 单行表：
+
+| 字段 | 说明 |
+|---|---|
+| `owner` | `hostname:pid:instance` |
+| `pid` | 进程号 |
+| `acquired_at` / `updated_at` | 获取/续租时间 |
+| `expires_at` | 租约到期时间 |
+| `fencing_token` | 每次接管递增 |
+
+规则：
+
+- TTL 默认 5 秒，续租周期不超过 TTL/3。
+- 只有持有未过期租约的实例可以写状态库/拉起进程。
+- 接管时 `fencing_token + 1`；旧 token 的写入必须被拒绝并记事件。
+- 持租约进程 pid 不存在 → 租约视为失效，允许接管。
+- supervisor 重启后先接管租约，再 adopt 存活实例；不允许第二个 supervisor 并发拉起。
+
+### 3.10 并发上限与排队
+
+- 三级上限：全局 `--max-processes`、每驱动 `--max-per-driver`、每频道 `resources.maxProcesses` / `schedule.concurrency` / `--max-per-channel` 取最小正数。
+- 候选任务按 `priority` 降序、`task_id` 稳定排序。
+- 单轮最多拉起 `maxSpawnPerCycle`（默认 3）。
+- 容量不足时任务保持 `PENDING`，写 `queued_at` 与一次 `queue.wait` 事件；下一轮容量释放后补位。
+- 排队不抢占正在运行的低优先级任务；`priority` 只决定排队顺序。
+- 被 kill 的实例先进入 BACKOFF（不占槽），空槽由排队者补上，避免超发。
+
+### 3.11 configDigest 与滚动重启
+
+- 对规范化配置 + 影响进程的参数计算 `config_digest`，写入 `tasks`。
+- 配置变化时只重启 digest 变化的 role，不全量 stop+clean+start。
+- 重启保留输出目录与切片；成功后更新 `config_digest` 与事件。
+- 保存后 UI 显示“已提交，等待下一轮 reconcile”，轮询到 digest 更新且 observed 回到 RUNNING。
+- supervisor 重启：从状态库读取活跃实例，身份三元组校验通过则 adopt（不重复拉起），否则按 ORPHANED 处理。
+
+### 3.12 HLS 播放连续性
+
+- HLS 输出强制加入 `-hls_flags append_list` 与 `omit_endlist`，不允许 tvlist 覆盖关闭。
+- 使用 `-hls_start_number_source epoch`，重启/切源后 `MEDIA-SEQUENCE` 不回退。
+- 默认切片文件名使用 `%06d.ts`，避免 `%H%M%S` 在 1 秒切片下撞名。
+- 重启、切源、adopt 均不得清理输出目录；prepare 只做 `mkdir`/软链/写权限探测。
+- 健康宽限：新实例启动后等待 `max(healthGraceMs, file-mtime maxAge + 500ms)` 再判定，避免旧 playlist 过期误判。
+- 播放入口检查：master playlist 可解析、无 `#EXT-X-ENDLIST`、切片数量与序号连续。
+
+### 3.13 源健康与切换细则
+
+源池表在基础字段上增加：
+
+`priority`、`last_probe_at`、`probe_ms`、`switched_away_at`、`suppress_until`；`tasks` 增加 `active_source_id`、`failover_count`、`source_down_since`。
+
+探测：
+
+| 协议 | 判定 |
+|---|---|
+| RTSP | TCP 建连 + OPTIONS 200 + DESCRIBE 200 + SDP 含 `m=video/audio` |
+| RTMP | TCP 建连 + C0/C1 握手 + S0 首字节 `0x03` |
+| HLS | HTTP 2xx + `#EXTM3U` + `#EXTINF/#EXT-X-TARGETDURATION` |
+| HTTP-TS/FLV | HTTP 2xx + 实际读到 ≥1024 字节 |
+| file | 文件存在且 size>0；FIFO 按可读放行 |
+| UDP/SRT | 无法无损探测，标记 `skipped=true, ok=true` |
+
+- 探测使用非阻塞 socket + 严格 deadline；单轮总预算默认 2000ms，且不超过租约 TTL/2。
+- 运行期健康：HLS `artifact-exists + file-mtime + progress-stall`；录制 `artifact-exists + file-growth`；推流 `process-alive + tcp-connect`。
+- `freeze-detect` 只产生 `degrade`，不触发切源；断流类失败才进入 `switchChecks`。
+- 防抖：连续 `failureThreshold` 次失败才判死；切走后写 `suppress_until`；每源独立指数退避（2s→60s）；全部不可用则 QUARANTINED，到期重置。
+- 切换顺序：标记当前源 DEAD → 估算 `down_since` → 在预算内探测候选 → 停止旧实例（TERM/KILL）→ 替换输入 URL → 启动 → 写 `source.switch` 事件。
+- 事件字段：`from/to/reason/probe_ms/downtime_ms/down_since/switched_at/from_protocol/to_protocol`。
+- 已知空档：单实例切源约 9–13 秒；多档位依次重启时后切档位更长，UI 必须展示实测值。
+
+### 3.14 计划权威与运行期限定重写
+
+计划（argv、产物、健康、策略）由 Planner 独占生成，运行时只负责渲染与受限替换，**不得重新拼装命令或改变转码语义**。
+
+- `argv` 中的动态值使用白名单占位符：`${source.url}`、`${source.id}`、`${encoder}`、`${channel}`、`${output.dir}`。
+- 启动时由运行时一次性渲染为最终 argv（数组，不经过 shell）；记录 `task_runs.argv_digest`，完整计划见 `plan_snapshots`。
+- 切源：只更新 `${source.url}` / `${source.id}`，重新渲染后重启实例，不重新 plan。
+- 编码器降级：仅当同族编码器的参数集兼容时替换 `${encoder}`；参数集不同（如 NVENC → libx264 的 preset/码控差异）必须重新 plan，禁止只换编码器名。
+- 占位符缺失、无法渲染或替换后参数不兼容：停止实例并重新 plan，写 `plan.replanned` 事件说明原因。
+- `labels` 契约：每个 `ProcessSpec` 至少包含 `channel`、`role`、`protocol`、`rendition`、`inputIndex`、`sourceId`、`encoder`、`mergeUnit`；供筛选、指标、排队计数与重写定位使用。
+- 限定重写只影响被替换的占位符；任何需要改滤镜、映射、封装参数的变化都必须走“配置变更 → 新计划 → digest 变化 → 滚动重启”路径。
+
+### 3.15 定期重启策略
+
+用于抑制少量丢包长期累积导致的逐步劣化。
+
+- 配置：
+  - 全局默认 `lifecycle.restartInterval`（`off`/`6h`/`12h`/`24h`）与 `lifecycle.restartJitter`（默认 5m）。
+  - 频道级 `#lifecycle.restartInterval` 覆盖；低质量源可设置更短间隔，高质量源可关闭。
+- 调度：
+  - 启动成功后写 `next_restart_at = started_at + interval ± jitter`。
+  - 到期由 `Scheduler` 触发 `restart.scheduled`，`Supervisor` 按正常停止/启动执行，保留输出目录与切片。
+  - 计划重启不计入失败次数、不触发熔断、不改变 `desired_state`；完成后重置失败窗口。
+  - 启动中、退避中、隔离中不重复触发；多频道使用抖动避免同时重启。
+- 可观测：UI 显示“下次定期重启”、剩余时间与最近一次计划重启；事件记录 `restart.scheduled` 或 `restart.scheduled.skipped`（原因）。
+- 与源质量联动：深度质量检查连续劣化时可临时缩短间隔或建议人工处理，但不得静默修改配置。
+
+### 3.16 周期任务与资源清理调度
+
+- 分工：`Scheduler` 负责周期/一次性作业，`Supervisor` 只负责常驻 service 进程与重启；周期作业不占常驻进程槽。
+- 周期作业：
+
+| 作业 | 默认间隔 | 说明 |
+|---|---|---|
+| `health.stall` | 1s | 计算各输出 stall，更新状态 |
+| `metrics.collect` | 10s | host/network/GPU/task |
+| `storage.hot` | 5s | tmpfs/输出目录配额检查与热清理 |
+| `log.rotate` | 1h 或按大小 | 日志轮转与过期清理 |
+| `cleanup.cold` | 1h | 过期切片、预览图、临时文件 |
+| `preview.export` | 按输出配置 | 生成预览图 |
+| `quality.check` | 按频道配置 | 深度质量检查 |
+| `restart.scheduled` | 1s 检查 | 到期触发计划重启 |
+
+- 作业约束：`singletonKey` 防重复、重叠抑制、严格超时、低优先级与 nice；单轮预算内切片执行。
+- 存储保护：
+  - 识别 `storage.type=disk|tmpfs`；每 5s `statvfs` 检查使用率与 inode。
+  - 阈值：warning 80%、critical 90%、emergency 95%。
+  - 清理顺序：旧预览图 → 过期切片（不删当前 playlist 与最新切片）→ 旧日志/临时文件；绝不删除活动文件。
+  - tmpfs 达到 critical：清理后仍不足则告警，并按策略暂停低优先级频道；不得让内存盘写满。
+- 日志保留：默认 7 天 + 500MB/频道上限；按大小轮转、按年龄清理；UI 提供最近实例日志尾部。
+- 清理与预览/质量任务失败写事件，不阻塞主循环。
+
+---
+
+## 4. 配置模型
+
+### 4.1 tvlist 规则
+
+- 首行：`#type <key>`。
+- 可选 `#id <id>`：频道 ID（小写字母+数字，4–12 位，默认 8）。仅创建时允许显式指定；缺省由系统按频道名生成。**`#id` 只是人工备注、解析器不回读，权威 ID 在状态库**（创建即落库、不可变，见 4.5）。
+- `#key value`：单值；重复 key 按 list 保存。
+- 裸行：一个源 URL（保持旧语义），映射为 `inputs[]` 中的一个输入。
+- 旧 `#input.*` 映射为 `inputs[0].*`；旧 `#video.*` / `#audio.*` / `#hls.*` 映射为默认输出参数。
+- `#profiles.<n>.*` 定义频道级编码参数；`#outputs.<n>.profile` 引用参数（全局参数见 `config/encoding-params/<name>/v<N>.json`）。
+- `#inputs.<n>.streams.<m>.*`：TS PID 选择（pid/type/codec/language），见 2.11。
+- `#hooks.<n>.*`：运行期外挂脚本（phase/script/args/timeout/fatal），见 4.6。
+- 可选 `#schema <n>` 声明版本。
+- 未知字段：报错并列出候选；`deprecated`：告警。
+- 所有错误带 `channel + file + line + field`。
+
+### 4.2 示例（新字段）
+
+```text
+#type transcode
+#inputs.0.url http://127.0.0.1:18091/a.ts
+#inputs.0.protocol http-ts
+#inputs.0.probesize 512K
+#inputs.0.analyzeduration 1
+#inputs.0.failoverUrls.0 http://127.0.0.1:18093/a.ts
+#failover.mode on-failure
+#restart.mode on-failure
+#restart.maxAttempts 5
+#health.stallTimeout 5
+#health.failureThreshold 3
+
+#outputs.0.id hls
+#outputs.0.kind hls
+#outputs.0.container hls
+#outputs.0.target /data/streaming/live-transcoder/channel1
+#outputs.0.map.0 0:v:0
+#outputs.0.map.1 0:a:0
+#outputs.0.video.encoder libx264
+#outputs.0.video.encoderPreset veryfast
+#outputs.0.audio.encoder aac
+#outputs.0.audio.bitrate 96
+#outputs.0.hls.segmentDuration 2
+#outputs.0.hls.playlistSize 6
+
+#execution.mode per-output
+#artifacts.thumbnail true
+```
+
+旧格式（`#input.url`、`#video.*`、`#hls.*`、`#outputs.0.urlOrPath`）由 legacy 别名映射到新模型，保证 v2026 tvlist 可直接解析。
+
+### 4.3 字段分组
+
+| 分组 | 内容 |
+|---|---|
+| capability | ffmpeg 能力探测缓存、编码器/复用器/滤镜候选 |
+| inputs | 多输入：URL、协议、格式、输入选项、探测、硬件解码、主备 |
+| profiles | 命名编码参数：编码器、码控、分辨率、帧率、音频、滤镜、硬件加速 |
+| video | 默认视频参数（无参数时使用）：编码器、码控、preset、GOP、profile/level、分辨率、帧率 |
+| audio | 默认音频参数：编码器、码率、采样率、声道、布局 |
+| outputs | 多输出：类型、容器、目标、map、每路编码/滤镜/复用器选项、HLS 参数 |
+| execution | 多输出执行模式与分组（encode-unit / per-output / single-process / auto） |
+| hwaccel | 模式、厂商、设备、降级链 |
+| resilience | 重试、退避、熔断、健康阈值、切源 |
+| lifecycle | 定期重启间隔、抖动、生效范围 |
+| quality | 深度质量检查开关、间隔、采样时长 |
+| preview | 预览图开关、间隔、保留、尺寸、格式 |
+| storage | 磁盘/tmpfs、配额、热清理间隔 |
+| resources | 优先级、并发上限、nice |
+| artifacts | 缩略图、封面、清理策略 |
+
+### 4.4 字段补充与默认值
+
+**频道**
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `id` | 自动 | 频道 ID，4–12 位 `[a-z0-9]`，目标约 8 位（可读时允许更短）；规则见 4.5；创建后可显式指定，之后不可变 |
+
+**输入**
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `kind` | `url` | `url` / `test`（测试信号） |
+| `loop` | `false` | 本地文件 `-stream_loop -1`；测试信号建议开 |
+| `readMode` | `realtime` | `realtime` 加 `-re`；文件转码可设 `file` |
+| `test.pattern` | `smptebars` | `smptebars/testsrc2/testsrc/color` |
+| `test.size` / `test.rate` | `1280x720` / `25` | 测试画面尺寸/帧率 |
+| `test.duration` | `0` | 0=无限 |
+| `test.audio` / `test.frequency` | `sine` / `1000` | `sine/anullsrc/none`；频率 Hz |
+| `test.timecode` / `test.fontFile` | `true` / 空 | 时间码与字体；字体缺失预检 fatal |
+| `reconnect` | `true` | HTTP/RTMP 断线重连 |
+| `rtspTransport` | `tcp` | `tcp/udp` |
+| `probesize` / `analyzeduration` | `512K` / `1s` | 解析探测 |
+| `genpts` | `false` | `-fflags +genpts` |
+| `ss` / `t` | 空 | 输入定位与时长 |
+| `failoverUrls[]` | `[]` | 源池备源 |
+| `rotate` | `false` | 多源轮换 |
+| `profileHint` | `auto` | 旧 `#srctype/#hdstream` |
+| `interface` | 空 | 网卡绑定；不可用时明确报错 |
+
+**视频**
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `codec` / `encoder` | `copy` / `auto` | 编码器需能力校验 |
+| `encodingProfile` | 空 | 编码参数版本引用 `name@N` |
+| `qualityMode` | `bitrate` | bitrate/cbr/vbr/crf |
+| `bitrate` / `maxBitrate` / `bufSize` | 2000 / 0 / 0 | kbps |
+| `crf` | 空 | 仅 crf 模式 |
+| `encoderPreset` | `veryfast` | x264/x265 档位 |
+| `profile` / `level` | `high` / 空 | H.264/HEVC |
+| `gop` | 60 | 帧 |
+| `resolution` / `fps` | `input` / 0 | 0 跟随源 |
+| `pixelFormat` | `yuv420p` | |
+| `deinterlace` | `bwdif` | off/bwdif/yadif；copy 不加 |
+| `aspect` | `source` | source/16:9/4:3 |
+| `filter` | 空 | 白名单字符 |
+| `extraEncoderArgs[]` | `[]` | 受控追加 |
+
+**音频 / HLS**
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `audio.codec` / `bitrate` | `copy` / 128 | |
+| `audio.sampleRate` / `channels` | 48000 / 2 | |
+| `audio.trackIndexes[]` | `[0]` | 多音轨 `-map 0:a:N` |
+| `audio.loudness` | `off` | off/ebu/dialnorm |
+| `hls.segmentDuration` / `initDuration` | 10 / 1 | 秒 |
+| `hls.playlistSize` | 5 | 0–100 |
+| `hls.segmentType` | `mpegts` | mpegts/fmp4 |
+| `hls.flags[]` | `delete_segments` | append_list/omit_endlist 由 HLS 连续性强制 |
+| `hls.segmentFilename` | `%06d.ts` | 避免同秒撞名 |
+| `hls.startNumberSource` | `epoch` | 重启/切源接续 |
+| `hls.lowLatency` | `off` | LL-HLS 需能力与播放器实测 |
+| `hls.playlistPrefix` / `masterPlaylist` | 空 / `master.m3u8` | |
+
+**生命周期 / 质量 / 预览 / 存储**
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `lifecycle.restartInterval` | `off` | off/6h/12h/24h；频道级覆盖全局 |
+| `lifecycle.restartJitter` | `5m` | 防止同时重启 |
+| `quality.enabled` | `false` | 深度质量检查，仅指定频道 |
+| `quality.interval` / `sampleDuration` | `300s` / `10s` | 频率与单次采样时长 |
+| `quality.checks[]` | `streams,timestamps,continuity,decode` | 检查项 |
+| `preview.enabled` / `interval` | `false` / `60s` | 预览图生成 |
+| `preview.retention` / `size` / `format` | `6h` / `320x180` / `jpg` | 保留与格式 |
+| `storage.type` / `maxBytes` / `maxAge` | `disk` / `0` / `0` | tmpfs 必须设置配额 |
+| `storage.hotInterval` | `5s` | tmpfs/配额热检查 |
+
+**执行 / 资源 / 产物**
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `outputs[].alias` | 空 | HLS 软链别名 |
+| `outputs[].container` | `inherit` | mpegts/fmp4/flv/mp4/mkv |
+| `hwaccel.decode` / `tonemap` | false / off | 硬解、HDR→SDR |
+| `restart.backoff` | `exponential` | fixed/exponential |
+| `restart.initialDelay` / `maxAttempts` | 2s / 5 | |
+| `restart.circuitOpen` | 900s | |
+| `health.stallTimeout` / `failureThreshold` | 30s / 3 | 开 failover 建议 5–10s |
+| `health.quality.warnFactor` / `badFactor` / `criticalFactor` | 1.0 / 2.0 / 3.0 | HLS/DASH 相对切片时长的倍数阈值 |
+| `health.quality.absolute` | 10s / 30s | 文件/推流的绝对阈值（warn/bad） |
+| `health.quality.recoverBelow` | 2.25 / 1.5 / 0.8 | 逐级恢复下界（critical→bad / bad→warn / warn→ok） |
+| `health.quality.upgradeAfter` / `recoverAfter` | 3 / 2 | 连续 N 次升级/恢复 |
+| `health.aggregate.windows` / `retention` | `1m,1h` / `7d,90d` | 长期历史桶与保留 |
+| `log.ffmpegLevel` | `warning` | error/warning/info/verbose/debug |
+| `log.incidentHeadLines` / `incidentTailLines` | 50 / 200 | 故障快照首尾行数；单条 ≤64KB |
+| `log.incidentKeep` | 50 条 / 30d | 每频道快照保留 |
+| `failover.failbackSuppress` / `probeTimeout` / `rwTimeout` | 600s / 1s / 5s | |
+| `resources.cpuWeight` / `memoryLimit` / `maxProcesses` / `nice` | 100 / 0 / 0 / 0 | |
+| `resources.priority` / `schedule.concurrency` / `schedule.onDemand` | 50 / 0 / false | |
+| `artifacts.output.dir` / `temp.dir` | 频道目录 / 空 | |
+| `cleanup.mode` / `retention` | `on_stop` / 7200s | |
+| `artifacts.thumbnail` / `thumbnailAt` / `sprite` | true / 10s / false | BATCH |
+| `watermark.items[]` | `[]` | 图片/文字水印项，见 2.7.8 |
+| `overlay.watermark` | 空 | deprecated；不再支持，校验报错并提示迁移到编码参数 |
+| `tools.ffmpeg` / `tools.ffprobe` | `/usr/bin/...` | 核心工具路径，见 2.6.1 |
+| `tools.tcpdump` / `tools.tshark` / `tools.ip` | 系统默认 / 空 | 抓包、解析、网卡路由工具 |
+| `inputs[].streams[]` | `[]` | PID 选择（见 2.11）；空表示自动选流 |
+| `hooks[]` | `[]` | 运行期外挂脚本（见 4.6）；默认无 |
+
+**校验错误结构**：`{field, message, suggestion?, line?}`；服务端返回字段级错误，UI 定位到输入框/行。
+
+### 4.5 频道 ID（用于 URL，与频道名解耦）
+
+频道名可含中文、空格、符号，不适合直接进 URL；因此每个频道有独立、稳定、短小的 `channel_id`。
+
+**格式**：`^[a-z0-9]{4,12}$`；目标长度约 8 位，**名称本身可读且唯一时允许短到 4 位**（如 `cctv1`、`demo`），最长 12 位；只允许小写字母与数字，禁止 `_`、`-`、点与中文。
+
+**生成算法**（创建时在守护进程内执行，单写者保证唯一；实现见 `src/Kernel/ChannelId.php`）：
+
+1. 取频道名，转小写；保留其中的 ASCII 字母与数字，截断到 12 位（如 `CCTV1 综合` → `cctv1`，`News-HD` → `newshd`）。
+2. 若为空（纯中文/符号）：用 `ch`。
+3. 不足 4 位时补 `sha1(name)` 前几位，补到 4 位。
+4. 冲突检查所有**在用与已归档**频道 ID；冲突时截短基串并追加 2 位 `sha1(name:i)` 摘要，重试直到唯一（最多 1000 次）。
+5. 保留名 `admin/api/assets/legacy/live` 跳过；显式 `#id` 校验格式与保留名。
+
+示例：`cctv1` → `cctv1`；`demo` → `demo`；`新闻综合` → `ch` + 摘要补到 4 位；`admin` → 追加摘要避让保留名。
+
+**语义**：
+
+- **不可变**：ID 生成后不随频道名修改；改名不改 URL。确有需要时只能显式“重新生成”，UI 二次确认并提示 URL 会变化，旧 ID 保留为历史（不复用）。
+- `#id` 显式指定仅用于创建；必须符合格式且全局唯一，否则校验失败。
+- 唯一性作用域：本机所有在用 + 已归档频道；删除频道不释放 ID，避免旧 URL 指向新频道。
+- 保留名：`admin`、`api`、`assets`、`legacy`、`live`（以及配置的 live 前缀）不得作为频道 ID 或流名；生成器跳过并递增，显式 `#id` 校验拒绝。
+- 迁移：历史频道没有 ID 时，首次 reconcile 生成并写回 tvlist，记事件 `channel.id.assigned`；重复执行幂等。
+- 用途：发布 URL（`/live/<id>/`、独立端口 `/<id>/`）、默认输出目录建议 `media/<id>`、预览/巡检链接；管理 API 仍以频道名为准，返回体带 `id` 字段。
+
+**校验与冲突**：`channel_id` 建唯一索引；生成/写入失败进入 `INVALID` 并给字段级错误，不静默回退到频道名。
+
+**实现口径（B 档，2026-12-12，`254017b`，已验证）**：
+
+- **占用集合**：`ChannelIdResolver::occupied()` = 状态库全部 `channel_id` + 仅 tvlist 存在、尚未落库的频道按名派生（按名排序）。这覆盖「tvlist 有、库里还没有」的窗口，避免重复 ID。
+- **创建可指定、创建即落库**：`config.save` 接受 `channel_id`，创建时可显式指定或按名派生；创建成功**立即 `upsertChannel` 落库**，不再依赖 reconcile 回填（与上文「首次 reconcile 生成并写回」的旧口径不同，以创建即落库为准；reconcile 仍会对历史频道补齐）。
+- **不可变**：状态库写入用 `COALESCE(NULLIF(channels.channel_id,''), excluded.channel_id)`，已有非空 ID 永不被覆盖；编辑时提交不同 ID → **422 `channel_id.immutable`**。
+- **`#id` 仅作备注**：写入 tvlist 的 `#id` 供人工阅读，**解析器不回读**；频道 ID 的权威来源始终是状态库。创建时在计算 digest 之前注入 ID，保证响应 digest 与落盘一致。
+- **错误码**（均 422 字段级、不静默回退）：`channel_id.invalid`（格式/为空）、`channel_id.reserved`（保留名）、`channel_id.taken`（重复）、`channel_id.immutable`（编辑改 ID）。
+- **UI**：频道列表在频道名下方显示 `#<id> · 类型`；详情头部显示「频道 ID」与「发布地址 `/live/<id>/`」并各带复制；新建向导提供「频道 ID」输入 + 「重新生成」（`GET /api/v1/channels/id/suggest`，生成规则只在服务端），编辑态只读。
+- **C 档未实现**：改名（`channel.rename`）、旧 ID 保留历史（不复用），留到 0.6.0 之后；在补齐前，「重新生成」入口不提供。
+
+### 4.6 运行期钩子配置（hooks）
+
+```text
+#hooks.0.phase pre_start
+#hooks.0.script /opt/streaming2026/live-transcoder/hooks/set-route.sh
+#hooks.0.args.0 eth0
+#hooks.0.args.1 239.1.1.1
+#hooks.0.timeout 10s
+#hooks.0.fatal true
+```
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `phase` | `pre_start` | `pre_start/post_start/pre_stop/post_stop` |
+| `script` | 必填 | 脚本绝对路径，必须在 `hooks.dir`（默认 `config/hooks/`）内 |
+| `args[]` | `[]` | argv 参数，逐个传递，不经 shell |
+| `timeout` | `10s` | 超时终止脚本进程组 |
+| `fatal` | `false` | true 时失败阻止启动 |
+
+- 校验：脚本存在、可执行、root 属主、路径在允许目录内且无 symlink 逃逸；`args` 禁止换行与 shell 元字符注入用途（按 argv 传，不拼 shell）。
+- 执行顺序：`prepare` → `pre_start` hooks → spawn ffmpeg；停止时 `pre_stop` hooks → 停止进程 → `post_stop` hooks。
+- 钩子输出写实例日志；失败/超时写 `task_events`，fatal 失败同时触发日志快照（见 3.7）。
+- 钩子随计划快照保存，变更触发该频道滚动重启。
+
+---
+
+## 5. 状态模型（SQLite）
+
+```sql
+PRAGMA journal_mode = WAL;
+
+CREATE TABLE channels (
+    name            TEXT PRIMARY KEY,
+    channel_id      TEXT NOT NULL UNIQUE,   -- 小写字母+数字，4–12 位
+    plugin_key      TEXT NOT NULL,
+    config_digest   TEXT NOT NULL,
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    last_parsed_at  INTEGER,
+    last_error      TEXT
+);
+
+CREATE TABLE tasks (
+    task_id         TEXT PRIMARY KEY,
+    channel         TEXT NOT NULL,
+    role            TEXT NOT NULL,
+    desired_state   TEXT NOT NULL,   -- running|stopped|removed
+    observed_state  TEXT NOT NULL,   -- pending|starting|running|degraded|failed|backoff|quarantined|stopped
+    plan_digest     TEXT,
+    singleton_key   TEXT,
+    active_source_id TEXT,
+    failover_count  INTEGER NOT NULL DEFAULT 0,
+    source_down_since INTEGER,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER,
+    queued_at       INTEGER,
+    last_progress_at INTEGER,
+    stall_since     INTEGER,
+    next_restart_at INTEGER,
+    quality_state   TEXT,           -- good|warn|bad|critical|unknown
+    quality_metric  TEXT,           -- segment-lag/manifest-lag/growth-lag/progress-lag/artifact-lag/process
+    quality_value   REAL,           -- 指标值（秒）
+    quality_factor  REAL,           -- lag / segmentDuration
+    quality_at      INTEGER,
+    updated_at      INTEGER NOT NULL
+);
+
+CREATE TABLE task_runs (
+    run_id          TEXT PRIMARY KEY,
+    task_id         TEXT NOT NULL,
+    attempt         INTEGER NOT NULL,
+    pid             INTEGER,
+    pgid            INTEGER,
+    start_ticks     INTEGER,
+    boot_id         TEXT,
+    state           TEXT NOT NULL,
+    started_at      INTEGER NOT NULL,
+    ended_at        INTEGER,
+    exit_code       INTEGER,
+    exit_signal     INTEGER,
+    argv_digest     TEXT,
+    log_path        TEXT
+);
+
+CREATE TABLE task_events (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id         TEXT,
+    channel         TEXT NOT NULL,
+    kind            TEXT NOT NULL,
+    from_state      TEXT,
+    to_state        TEXT,
+    reason          TEXT,
+    detail          TEXT,
+    at              INTEGER NOT NULL
+);
+
+CREATE TABLE control_audit (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id      TEXT NOT NULL,
+    actor           TEXT NOT NULL,
+    action          TEXT NOT NULL,
+    channel         TEXT,
+    result          TEXT NOT NULL,   -- ok|error
+    code            TEXT,
+    detail          TEXT,
+    at              INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX idx_control_request ON control_audit(request_id);
+CREATE INDEX idx_control_at ON control_audit(at);
+
+CREATE TABLE source_pool (
+    channel         TEXT NOT NULL,
+    source_id       TEXT NOT NULL,
+    ordinal         INTEGER NOT NULL,
+    protocol        TEXT NOT NULL,
+    url             TEXT NOT NULL,
+    priority        INTEGER NOT NULL DEFAULT 100,
+    state           TEXT NOT NULL DEFAULT 'UNKNOWN',
+    failures        INTEGER NOT NULL DEFAULT 0,
+    last_probe_at   INTEGER,
+    last_ok_at      INTEGER,
+    last_error      TEXT,
+    probe_ms        INTEGER,
+    next_probe_at   INTEGER,
+    suppress_until  INTEGER,
+    switched_away_at INTEGER,
+    updated_at      INTEGER NOT NULL,
+    PRIMARY KEY (channel, source_id)
+);
+
+CREATE TABLE supervisor_lease (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    owner           TEXT NOT NULL,
+    pid             INTEGER NOT NULL,
+    acquired_at     INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    expires_at      INTEGER NOT NULL,
+    fencing_token   INTEGER NOT NULL
+);
+
+CREATE TABLE plan_snapshots (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel         TEXT NOT NULL,
+    digest          TEXT NOT NULL,
+    plan_json       TEXT NOT NULL,
+    created_at      INTEGER NOT NULL
+);
+
+CREATE TABLE stream_health_samples (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel         TEXT NOT NULL,
+    output          TEXT,
+    at              INTEGER NOT NULL,
+    stall_ms        INTEGER NOT NULL,
+    state           TEXT,
+    bitrate_kbps    INTEGER,
+    progress_bytes  INTEGER,
+    metric          TEXT,           -- segment-lag/manifest-lag/growth-lag/progress-lag/artifact-lag
+    value           REAL,           -- 指标值（如 lag 秒）
+    threshold       REAL,           -- 触发阈值
+    factor          REAL            -- 相对倍数（lag / segmentDuration）
+);
+CREATE INDEX idx_health_channel_at ON stream_health_samples(channel, at);
+
+CREATE TABLE quality_samples (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel         TEXT NOT NULL,
+    output          TEXT,
+    at              INTEGER NOT NULL,
+    ok              INTEGER NOT NULL,
+    checks_json     TEXT NOT NULL,
+    detail          TEXT
+);
+CREATE INDEX idx_quality_channel_at ON quality_samples(channel, at);
+
+CREATE TABLE health_aggregates (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel       TEXT NOT NULL,
+    output        TEXT,
+    metric        TEXT NOT NULL,
+    bucket        TEXT NOT NULL,   -- 1m|1h
+    bucket_at     INTEGER NOT NULL,
+    vmin          REAL,
+    vmax          REAL,
+    vavg          REAL,
+    factor_max    REAL,
+    good_count    INTEGER NOT NULL DEFAULT 0,
+    warn_count    INTEGER NOT NULL DEFAULT 0,
+    bad_count     INTEGER NOT NULL DEFAULT 0,
+    critical_count INTEGER NOT NULL DEFAULT 0,
+    sample_count  INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX idx_health_agg ON health_aggregates(channel, output, metric, bucket, bucket_at);
+
+CREATE TABLE incident_logs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel       TEXT NOT NULL,
+    task_id       TEXT,
+    run_id        TEXT,
+    role          TEXT,
+    reason        TEXT NOT NULL,   -- task.exited/spawn_failed/quarantined/quality.critical/source.switch_failed
+    exit_code     INTEGER,
+    exit_signal   INTEGER,
+    log_path      TEXT,
+    head          TEXT,            -- 首部 N 行
+    tail          TEXT,            -- 尾部 M 行
+    truncated     INTEGER NOT NULL DEFAULT 0,
+    at            INTEGER NOT NULL
+);
+CREATE INDEX idx_incident_channel_at ON incident_logs(channel, at);
+```
+
+原则：状态库是权威；日志、进程、状态三者可对账。
+
+---
+
+## 6. 接口
+
+### 6.1 CLI
+
+```bash
+tvatask plugin:list
+tvatask lint
+tvatask capabilities [--json] [--refresh]
+tvatask plan <channel> [--json]
+tvatask metrics [--json]
+tvatask alerts [--json]
+tvatask alert:test <rule> [--target=…]
+tvatask start <channel>
+tvatask stop <channel>
+tvatask restart <channel>
+tvatask status [channel] [--json]
+tvatask channel:create|update|delete|duplicate
+tvatask source:switch|disable|recover <channel> <source_id>
+tvatask profile:list|show|create|switch
+tvatask watermark:list|upload|delete
+tvatask publish:list|apply|remove
+tvatask logs <channel> [--tail=100]
+tvatask health <channel> [--window=24h]
+tvatask preview:list <channel>
+tvatask quality:check <channel>
+tvatask reconcile [--once]
+tvatask doctor
+transcoderd run [--interval=1000]
+```
+
+### 6.2 HTTP API（最小集）
+
+> 2026-12-08：管理 API 统一前缀 `/admin/api/v1`；下文路径省略 `/admin` 前缀，仅示意资源。根路径与 `/live` 只放媒体，不放管理 API。
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| GET | `/api/v1/health` | supervisor/租约/schema 版本/任务计数 |
+| GET | `/api/v1/overview` | 总览聚合：状态分布、进程数、异常频道、最近事件、GPU 摘要 |
+| GET | `/api/v1/schema/{driver}` | Schema 元数据（分组/类型/枚举/默认/advanced） |
+| GET | `/api/v1/drivers` | 可用驱动列表 |
+| GET | `/api/v1/channels` | 频道与任务状态 |
+| GET | `/api/v1/channels/{name}` | 详情、源池、最近事件、runs |
+| GET | `/api/v1/channels/{name}/config` | tvlist 规范化值 + digest + mtime |
+| GET | `/api/v1/channels/{name}/plan` | 任务计划（argv/产物/策略） |
+| GET | `/api/v1/channels/{name}/playlist` | master 地址与摘要 |
+| GET | `/api/v1/channels/{name}/health` | stall/码率/状态 24 小时曲线（`window=24h`） |
+| GET | `/api/v1/channels/{name}/quality` | 深度质量检查结果与最近样本 |
+| GET | `/api/v1/channels/{name}/previews` | 预览图列表（时间、尺寸、URL） |
+| POST | `/api/v1/channels/{name}/actions/quality-check` | 手动触发一次质量检查 |
+| GET | `/api/v1/channels/{name}/runs` | 实例列表 |
+| POST | `/api/v1/channels` | 新建（默认停用） |
+| PUT | `/api/v1/channels/{name}` | 编辑；必须带 `if_digest`，冲突返回 409 |
+| DELETE | `/api/v1/channels/{name}` | REMOVED → 等待停止 → 归档 → 清源池 |
+| POST | `/api/v1/channels/{name}/actions/enable\|disable\|restart\|duplicate` | 控制动作 |
+| GET | `/api/v1/channels/{name}/logs` | 日志尾部 |
+| GET | `/api/v1/events` | 全局事件（支持 type/channel/since） |
+| GET/POST | `/api/v1/profiles` | 编码参数列表/新建 |
+| GET/POST | `/api/v1/profiles/{name}/versions` | 版本列表/新增版本 |
+| DELETE | `/api/v1/profiles/{name}/versions/{n}` | 被引用则 409 |
+| GET/POST | `/api/v1/publish` | 服务访问入口 |
+| GET | `/api/v1/system/capabilities` | 编码器/GPU 三态与探测时间 |
+
+**API 实现状态（以 `src/Http/HttpKernel.php::handleApi()` 为准，2026-12-07 复核）**：
+
+- **已实现（代码存在，运行态未验证）**：`/api/v1/health`、`/metrics`、`/alerts`、`/alert/check`、`/overview`、`/drivers`、`/schema/{driver}`、`/system`、`/channels`、`/events`；`/channels/{name}` 与子资源 `plan|health|quality|events|runs|logs|previews|playlist|sources|outputs`、`config`(GET/PUT/DELETE)、`validate`、`actions/start|stop|restart`、`quality-check`；`/profiles`(GET/POST)、`/profiles/{name}`、`/profiles/{name}/versions`、`/profiles/{name}/assign`；`/services`、`/publish`(GET/POST)、`/publish/test`、`/publish/{id}/apply`、`/publish/{id}`(DELETE)。
+- **〔未落地〕**：`/api/v1/system/capabilities` 独立端点（能力信息合并在 `/system` 返回）。
+- 控制面 `ControlServer` 实际 action（22 个）：`ping`、`channels`、`status`、`plan`、`health`、`start`、`stop`、`restart`、`config.save`、`config.delete`、`profile.create|version|delete|assign`、`settings.save`、`publish.save|delete|test|apply`、`quality.check`、`reconcile`、`doctor`。本文 6.3 表中 `channel.*`、`source.*`、`query.*` 仍为**设计目标、未落地**；`profile`/`publish` 相关已按不同 action 名落地。
+- 新增 `user.passwd`（新界面改密页用：校验旧密码、写凭据、递增 `auth_version`、记审计），已落地（提交 `41b9b1a`，控制面 action 共 **23 个**）；**需重启守护进程**才生效。见 03 第 5.10 节与 02 T4-23。
+
+错误语义：
+
+| 状态 | 场景 |
+|---|---|
+| 400 | 参数非法、频道名非法 |
+| 401 | 未认证（登录会话缺失或 Bearer Token 缺失/错误） |
+| 404 | 频道/动作不存在 |
+| 409 | `config.conflict`、重名、删除等待超时 |
+| 422 | Schema 校验失败，返回 `errors[{field,message,suggestion,line}]` |
+| 503 | `control.unavailable`（transcoderd 未运行）或状态库不可用 |
+
+写操作需要认证（管理台用户名密码会话 + CSRF，或 API Bearer Token）；默认仅本机访问，外部访问由 frampp 站点 + IP 过滤控制。
+**鉴权（2026-12-07 复核：已落地，代码存在）**：管理台为**用户名 + 密码**登录，凭据存 `var/state/admin-user.json`（`AdminUserStore`），密码以 `password_hash(..., PASSWORD_BCRYPT)` 哈希落盘、`password_verify` 校验；改密递增 `auth_version`，旧会话立即失效。CLI `bin/tvatask user:init` / `user:passwd` 负责初始化与重置（支持 `--stdin` 避免口令进 argv）。暂单用户，未来少量系统管理员。API Bearer Token 与登录口令分离，由 `TVA_API_TOKEN` 轮换，二者不共用明文。运行态未验证。
+HTTP/CLI 不直接 kill/spawn/写状态库/改 tvlist，统一通过 `ControlClient` 调用 `var/run/transcoder.sock`；守护进程串行执行并返回统一错误码。
+
+### 6.3 控制命令（内部）
+
+请求：
+
+```json
+{
+  "request_id": "uuid",
+  "actor": "ui:admin@10.0.0.8",
+  "action": "config.save",
+  "payload": {},
+  "if_digest": "sha256:..."
+}
+```
+
+响应：
+
+```json
+{ "ok": true, "request_id": "uuid", "code": "ok", "data": {} }
+```
+
+| action | payload 要点 | 说明 |
+|---|---|---|
+| `config.save` | `channel`、`tvlist` 或表单值、`force` | 校验/预检/写盘/digest/reconcile |
+| `channel.enable` / `channel.disable` / `channel.restart` / `channel.duplicate` / `channel.delete` | `channel` | 删除需等待实例停止 |
+| `source.switch` / `source.disable` / `source.recover` | `channel`、`source_id` | 写事件并触发重启 |
+| `profile.switch_version` | `channel`、`output`、`profile`、`version` | 只影响该频道 |
+| `publish.apply` / `publish.remove` | `id` 或 `channel/output/mode` | 应用/回滚 Caddy 规则 |
+| `query.status` / `query.plan` / `query.logs` | 过滤条件 | 只读查询，避免 Web 直连写连接 |
+| `reconcile.once` | — | 运维触发一轮对账 |
+
+- 相同 `request_id` 重复提交返回首次结果，不再执行副作用。
+- 所有命令记录 `actor/action/request_id/result` 审计；失败也记录。
+- 未知 action、payload 超限、socket 权限不符直接拒绝。
+
+### 6.4 兼容模式路由（旧版绿色界面，迁移用）
+
+- 目的：便于 old 用户迁移，提供熟悉界面与最小功能集；不是主界面。设计见 [03-ui-design.md 5.9](03-ui-design.md#59-兼容模式旧版绿色界面迁移用)。
+- 路由（2026-12-08 起统一挂 `/admin`）：`GET /admin/legacy`（列表）、`GET|POST /admin/legacy/add`、`GET|POST /admin/legacy/edit/{name}`、`POST /admin/legacy/del/{name}`、`POST /admin/legacy/start|stop/{name}`、`POST /admin/legacy/startall|stopall`、`GET /admin/legacy/logs/{name}`。
+- 静态资产：`public/legacy/assets/`（从 old 复制 `style.css` 与图片，**只复制不修改 old**）。
+- 数据与写入：只读走 SQLite/tvlist；写操作复用既有控制面 action（`config.save`/`config.delete`/`start`/`stop`），禁止直写库或改 tvlist。
+- 鉴权：复用新会话 + CSRF；不引入 old 的 `inc/auth.php`。
+- 范围：仅转码频道的列表/增改删/启停/日志；不含旧 `/streams/op/api/*`、分组、快照、P2P/STUN/CDN。
+- **落地状态（2026-12-07）**：已实现，提交 `41b9b1a`（`handleLegacy()` + `LegacyView` + `public/legacy/assets`）；实现方 Linux 端到端通过。**2026-12-08 起路由统一迁 `/admin/legacy`**（T4-44），旧 `/legacy` 302 跳转。
+
+---
+
+## 7. 监控与告警
+
+> **落地状态（2026-12-06）**：本章为设计目标。当前实现为 `AlertEvaluator` **实时计算**（daemon 离线、频道失败/降级、stall 超阈、质量失败）＋三个只读接口（`/metrics`、`/alerts`、`/alert/check`）＋`/monitor` 最小页。
+> **〔未落地〕**：`metrics_samples`/`alerts` 采样存储与清理、`shared/monitor` 采集器/规则引擎、host/网络/CPU/GPU 实际采集、阈值持续时间判定与去重、监控自检、历史曲线。第 7.3 表结构、第 7.4 规则表、第 7.5 JSON 示例均为目标，不代表已落库或已采集。
+
+### 7.1 目标与边界
+
+- 转码对 CPU/GPU/内存/磁盘/网络敏感，需要持续观测；默认使用内置轻量采集，不强制部署 netdata / Prometheus / Grafana / node_exporter。
+- 规模较大或需要专业分析时，可选用外部监控；优先选择单二进制、低开销、易部署的方案，且必须可关闭。
+- 采集、存储、规则判定、接口默认内置于子系统；采集器、规则引擎、接口处理器复用 `shared/monitor/` 的共享实现。
+- 通知交给 spug。
+- 采集开销目标：单机空闲时 < 1% CPU；默认 10–30 秒一次。
+
+### 7.2 采集内容
+
+| 范围 | 指标 | 来源 |
+|---|---|---|
+| host | CPU 使用率、load1/5/15、内存、磁盘容量、inode | `/proc/stat`、`/proc/loadavg`、`/proc/meminfo`、`statvfs` |
+| network | 接口 rx/tx 速率与累计字节、错误/丢包、接口状态 | `/proc/net/dev`、`/sys/class/net/*/statistics` |
+| GPU | 利用率、显存、温度（可选） | `nvidia-smi`；AMD 可选 `rocm-smi`；不可用则标记 `unavailable` |
+| task | 进程组 CPU、内存、IO、重启次数、状态、输出新鲜度 | `/proc/<pid>/{stat,status,io}`、状态库 |
+| 输出 | HLS playlist mtime、切片增长率 | 文件 stat |
+| stream | stall 秒数、码率、状态、重启次数、质量检查结果 | `stream_health_samples`、`quality_samples` |
+
+采样由 `transcoderd` 内置的 `MetricsCollector` 执行，不启动额外进程（GPU 查询除外）。
+
+### 7.3 存储
+
+```sql
+CREATE TABLE metrics_samples (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope    TEXT NOT NULL,      -- host|network|gpu|task
+    target   TEXT,               -- host|eth0|gpu0|taskId
+    metric   TEXT NOT NULL,      -- cpu.percent / mem.used / disk.free.percent …
+    value    REAL NOT NULL,
+    at       INTEGER NOT NULL
+);
+CREATE INDEX idx_metrics_scope_at ON metrics_samples(scope, target, at);
+
+CREATE TABLE alerts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule        TEXT NOT NULL,
+    target      TEXT,
+    level       TEXT NOT NULL,   -- warning|critical
+    status      TEXT NOT NULL,   -- firing|resolved
+    message     TEXT NOT NULL,
+    since       INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    detail      TEXT
+);
+```
+
+- 默认保留 72 小时；每小时清理一次过期样本。
+- 频道健康另存 `stream_health_samples`：10s 原始样本保留 72h，1 分钟聚合保留 7 天；`quality_samples` 保留 7 天。
+- 告警状态持久化，服务重启后不重复通知（状态从 `alerts` 恢复）。
+
+### 7.4 默认规则
+
+| 规则 | 条件 | 级别 |
+|---|---|---|
+| `cpu.high` | CPU > 85% 持续 60s | warning |
+| `load.high` | load1 > 核数 × 1.5 持续 120s | warning |
+| `mem.high` | 内存使用 > 90% 持续 60s | critical |
+| `disk.low` | 可用空间 < 10% 或 < 5GB | warning / critical |
+| `stream.stall` | stall > 10s 持续 15s | critical |
+| `stream.degraded` | stall > 3s 持续 30s | warning |
+| `storage.high` | tmpfs/输出目录 > 90% | critical |
+| `quality.failed` | 连续 2 次质量检查失败 | warning |
+| `inode.low` | inode 使用 > 90% | warning |
+| `net.rx.high` / `net.tx.high` | 单接口 rx/tx 速率持续超过配置阈值 | warning |
+| `net.errors` | 错误/丢包增长率超过阈值 | warning |
+| `net.interface.down` | 配置关注的接口状态为 down | critical |
+| `gpu.util.high` | GPU 利用率 > 95% 持续 120s | warning |
+| `gpu.mem.high` | 显存使用 > 90% | warning |
+| `task.failed` | 任务进入 FAILED | critical |
+| `task.degraded` | DEGRADED 持续 60s | warning |
+| `task.restart_storm` | 10 分钟内重启 ≥ 3 次 | critical |
+| `output.stale` | playlist 超过阈值未更新 | critical |
+| `orphan.process` | 发现无主进程 | critical |
+| `monitor.collector_failed` | 连续采集失败 ≥ 3 次 | critical |
+
+规则阈值在 `config/monitor.php` 中配置，状态与历史落 SQLite。
+
+### 7.5 接口
+
+**`GET /api/v1/metrics`**
+
+```json
+{
+  "ok": true,
+  "at": 1767225600000,
+  "host": {
+    "cpuPercent": 42.1,
+    "load1": 2.3,
+    "memUsedPercent": 61.2,
+    "diskFreePercent": 38.5
+  },
+  "network": {
+    "interfaces": [
+      { "name": "eth0", "rxBytesPerSec": 12500000, "txBytesPerSec": 8300000, "rxErrors": 0, "txDropped": 2, "state": "up" }
+    ]
+  },
+  "gpu": [
+    { "index": 0, "utilPercent": 75, "memUsedPercent": 40, "status": "ok" }
+  ],
+  "tasks": [
+    {
+      "taskId": "ch1-hls",
+      "channel": "ch1",
+      "state": "running",
+      "cpuPercent": 120.3,
+      "memBytes": 536870912,
+      "restarts": 0,
+      "outputAgeMs": 1200
+    }
+  ]
+}
+```
+
+**`GET /api/v1/alerts`**
+
+```json
+{
+  "ok": true,
+  "alerts": [
+    {
+      "rule": "cpu.high",
+      "level": "warning",
+      "status": "firing",
+      "target": "host",
+      "message": "CPU 92% > 85%，持续 60s",
+      "since": 1767225540000
+    }
+  ]
+}
+```
+
+**`GET /api/v1/health`**
+
+- 正常：`200 {"ok":true,"status":"ok"}`
+- 异常：`503 {"ok":false,"status":"degraded","critical":2}`
+
+**`GET /api/v1/alert/check`（spug 专用）**
+
+- 无 critical：`200 {"ok":true,"status":"ok","warnings":1}`
+- 有 critical：`503 {"ok":false,"status":"critical","critical":2,"warnings":1}`
+
+鉴权：`X-API-Token`；默认仅本机，外部由 frampp 站点与 IP 控制。
+
+### 7.6 spug 接入
+
+1. 在 spug 新建 HTTP 监控。
+2. URL：`http://<host>:18100/admin/api/v1/alert/check`（管理端口，见部署章节）。
+3. Header：`X-API-Token: <token>`。
+4. 周期：60s；超时：5s。
+5. 判定：HTTP 200 为正常，非 200 触发告警；需要明细时轮询 `/api/v1/alerts`。
+
+### 7.7 自监控
+
+- 采集器连续失败 → `monitor.collector_failed`，并在 `/health` 中降级。
+- GPU 不可用不算故障，只标记 `unavailable`。
+- SQLite 写入失败 → 记内核日志，`/health` 返回 degraded，避免“监控静默失效”。
+
+## 8. 目录布局
+
+```
+live-transcoder/
+├─ htdocs/                  # 管理台、播放页；legacy/ 兼容模式（旧版绿色界面）资产（实现目录为 public/）
+├─ config/
+│  ├─ app.php               # 路径、端口、ffmpeg、日志、配额
+│  ├─ plugins.php           # 插件注册表
+│  ├─ encoding-params/      # 编码参数 name/v<N>.json
+│  └─ tvlist/               # 频道配置
+├─ src/
+│  ├─ Application/          # ChannelService、ProfileService、PublishService、SystemService
+│  ├─ Control/              # ControlServer、CommandBus、ControlClient
+│  ├─ Contract/             # PluginInterface、TaskPlan、ProcessSpec…
+│  ├─ Kernel/               # Reconcile、Planner、Supervisor、Scheduler、Health、Source
+│  ├─ Adapter/              # SourceAdapter、SinkAdapter、ProfileResolver、WatermarkBuilder、PublishDriver
+│  ├─ Infrastructure/       # StateStore、Migrator、ProcessBackend、Fs、Clock、Logger、CaddyAccessClient
+│  └─ Plugin/
+│     ├─ Transcode/         # 统一转码插件
+│     └─ Legacy/            # 旧插件适配器
+├─ bin/
+│  ├─ tvatask               # CLI
+│  └─ transcoderd           # 常驻任务管理器
+├─ var/
+│  ├─ state/transcoder.sqlite
+│  ├─ run/transcoder.sock   # 控制 socket（0600）
+│  ├─ log/{instances,kernel}/
+│  └─ media/                # 默认输出（可配置到数据盘）
+└─ VERSION
+```
+
+---
+
+## 9. 部署
+
+### 9.1 形态
+
+- frampp 应用：`/opt/streaming2026/live-transcoder/{htdocs,config,src,var}`。
+- 运行用户：root；目录默认 `root:root`（`config/`、`var/` 为 `0700`，控制 socket 为 `0600`）。
+- systemd：`streaming2026-live-transcoder.service` 运行 `bin/transcoderd`，默认 `User=root`。
+- Web 站点：frampp Caddy 站点，端口段 18100–18199。
+
+| 进程 | 运行方式 | 职责 |
+|---|---|---|
+| `transcoderd` | systemd，单实例 | 配置/状态唯一写者、 reconcile、进程与探针 |
+| frampp Web/API | frampp 站点 | 管理台、HTTP API、只读查询、控制客户端 |
+| ffmpeg / ffprobe | `transcoderd` 子进程 | 转码、探测 |
+| Caddy | frampp 内嵌 | 静态发布、访问控制 |
+
+启动顺序：目录与迁移 → `transcoderd` → 等待 `var/run/transcoder.sock` 就绪 → frampp 站点健康检查。
+
+| 端口 | 用途 |
+|---|---|
+| 18100 | **管理端口**：`/admin` UI + `/admin/api/v1/*`；根路径可选提供流（root-compat） |
+| 18101 | **专用流端口**：只提供流，不提供管理界面/API；拒绝 `/admin*` |
+| 18102 | 可选：仅管理 API（若与管理端口拆分；默认合入 18100） |
+
+- 共享环境：调用 `shared/install/*` 完成 PHP/ffmpeg/SQLite/目录/服务安装。
+
+### 9.2 安装顺序
+
+1. `shared/install/check-env.sh --subsystem live-transcoder`
+2. `shared/install/install-runtime.sh --subsystem live-transcoder`（PHP/扩展/ffmpeg）
+3. `shared/install/init-dirs.sh --subsystem live-transcoder`
+4. 部署代码到安装目录（`bin/src/public/shared`）
+5. 初始化 SQLite（执行迁移）
+6. `shared/install/install-service.sh --subsystem live-transcoder`
+7. `shared/install/verify.sh --subsystem live-transcoder`
+8. 卸载：`shared/install/uninstall.sh --subsystem live-transcoder`；升级/回滚见 9.3
+
+### 9.3 升级与回滚（已落地）
+
+脚本位于 `shared/install/`（`check-env.sh` `6322a85`、`init-dirs.sh` `8a5d3c5`、`install-runtime.sh` `ff83642`、`install-service.sh` `d849708`、`verify.sh` `5dfc9d5`、`uninstall.sh` `bb2394c`、`upgrade.sh` `59a7b5c`）。
+
+- 升级（`upgrade.sh`）：`VACUUM INTO` 快照状态库 + 备份配置 + 旧代码 + manifest → 只替换 `bin/src/public/shared`（0.4.0 起含 `plugins`；回滚时备份/旧目录无 `plugins` 则移除升级装入的插件，`a212fdb`；`config`/`var` 原地，包内 config 只补新增不覆盖）→ 迁移 → 冒烟 → 起服务；任一步失败自动回滚。
+- 回滚：`--rollback` 还原上一版本；`--restore-channel` 单频道恢复；`--check` 只检查；`--list-backups` 列出备份。
+- SQLite 迁移向前兼容一个版本；大版本升级前强制备份。
+- 验收：沙箱前缀 33 项自测全过（含“冒烟失败→自动回滚后版本/状态库/配置均恢复”）；真实环境 `--check` 10 PASS / 1 WARN / 0 FAIL；本机 WSL 的 systemd 实测运行。
+
+### 9.4 版本号规则
+
+- 版本文件：`live-transcoder/VERSION`，当前 `0.5.2`；采用 **SemVer `MAJOR.MINOR.PATCH`**。
+- 阶段：`0.x` 为开发期（允许接口调整）；`1.0.0` 为第一个稳定版；`1.x` 内保持向后兼容。
+- 递增：修 bug / 兼容补丁 → PATCH；新增功能且兼容 → MINOR；破坏性变更或需人工迁移 → MAJOR，并在升级说明中写迁移步骤。
+- **版本历史**：
+  - `0.1.0`（2026-12-09）：首版发布包。
+  - `0.2.0`（2026-12-09）：发布映射修复（T4-45 输出目录内 `master.m3u8` 别名不再判越权）、GPU 设备探测（T4-49）、`/health` 200/503 契约（T4-68），并含 0.1.0 全部内容。
+  - `0.3.0`（2026-12-09）：离线授权（授权属商用插件范围，细节见私有仓）；包 `live-transcoder-0.3.0-linux-x86_64.tar.gz`（sha256 `3f8eee4b…ca106a98`，tag `v0.3.0` → `d764945`）；**安装手册缺站点步骤，不用于真机部署，由 0.3.1 取代**。
+  - `0.3.1`（2026-12-10）：真机安装缺口修复（显式 PHP、`install-site.sh`、脚本发现 `/opt/frampp/bin/php`、`verify --strict-health`、INSTALL 步骤完善），包 `live-transcoder-0.3.1-linux-x86_64.tar.gz`（224,629 字节 / 108 条目，sha256 `cf42bb32…120ccce`，tag `v0.3.1` → `8964c7d`）；含 0.3.0 全部内容。
+  - `0.4.0`（2026-12-10）：社区/商用双版本（插件骨架与授权搬家 `cbb3385`、双构建 `951f991`、能力目录与置灰 `db35d5f`、未注册路径 404 `dda4fd7`、包固化 edition `7d86899`、JS 置灰与标准版 7 天事件保留 `d28feb9`、商用插件测试拆分 `81a11df`、升级覆盖 plugins `a212fdb`）；已发布，tag `v0.4.0` → `a212fdb`——标准版 `live-transcoder-0.4.0-linux-x86_64-community.tar.gz`（217,253 字节 / 115 条目，sha256 `fdb725dd…0101c8`）；商用版由私有仓另行分发；真跑：标准版无授权代码装完即用、商用版激活后可用、0.3.1→0.4.0 升级/回滚 13/13；测试 core 520（商用插件测试不在公开仓）。
+  - `0.5.0`（2026-12-10）：标准版 + 商用插件包（插件签名安装器与 CLI `1c7a52c`、插件管理页 `998e8e5`、插件包构建与标准版发行 `420a8c0`）；已发布，tag `v0.5.0` → `2785d62`——标准版 `live-transcoder-0.5.0-linux-x86_64.tar.gz`（223,340 字节 / 118 条目，sha256 `10111f11…36cfa`，`MANIFEST edition: standard`）；商用插件包由私有仓另行分发；真跑：标准版装完即用、上传插件→重启→激活、卸载回标准版、负例 `hash_mismatch`；测试 core 530（商用插件测试不在公开仓）。0.4.0 及更早包/tag 冻结。
+  - `0.5.1`（2026-12-10）：`HttpKernel` knownPath 补 `/` 与 `/channels/<name>`（修 `/admin`、频道详情 404）、`install-service.sh` enable 后 `systemctl start`；已发布，tag `v0.5.1` → `0cb5cca`；社区服务器复验六项全过、升级 PASS=17 WARN=3 FAIL=0；公开树 core 535/0。
+  - `0.5.2`（2026-12-10）：FIX-3 `install-site.sh` 可选 `--manage-allow`/`--access-rules-file` 注入 `/admin*` 访问控制（非白名单 403）、FIX-4 `verify.sh` 非 root 降级 WARN、FIX-5 注释统一 `/api/v1/health`、FIX-6 favicon data URI、`upgrade.sh` 升级/回滚同步替换 `install/`（**已装机器升级后 install/ 同步刷新**）；已发布，tag `v0.5.2` → `71a4323`——标准版 `live-transcoder-0.5.2-linux-x86_64.tar.gz`（224,230 字节 / 118 条目，sha256 `d4397eb7…59e136`）；测试 core 538（商用插件测试不在公开仓）。0.5.1 及更早包/tag 冻结。
+- 升级与回滚以 `VERSION` + manifest 为准：正常升级只允许版本递增；回滚恢复备份时的版本号与代码/状态库，不“就地降级”。与人沟通回滚目标时用完整版本号（如 `0.5.2`）。
+- 发布流程：改代码 → 递增 `VERSION` → 更新 manifest/迁移说明 → `upgrade.sh --check` → 冒烟 → 发布。
+- **版本形态（标准版/商用插件）**：许可、功能矩阵、分发与额度口径见 [11-editions.md](11-editions.md)（唯一准据）；`0.5.2` 已发布（tag `v0.5.2` → `71a4323`）：**公开仓只发标准版**；商用能力与授权由私有仓的商用插件另行分发（版本、校验值与安装细节不在公开文档）；标准版装完即用、无授权门禁。0.5.2 起同源升级/回滚会同步刷新 `install/` 脚本。剩余 T6-08 公开仓库推送、T6-14/15 后续。
+
+新增安装步骤（`shared/install/`）：`install-runtime.sh` 安装 PHP/扩展/ffmpeg 等运行时；`uninstall.sh` 卸载服务与目录；`upgrade.sh` 见 9.3。
+
+---
+
+## 10. 架构参考与取舍
+
+本设计参考了既有流媒体管理器（old/v2026 与 new2026）的架构经验，但**只借鉴设计，不复用其代码实现**。
+
+| 参考点 | 本设计的采纳方式 | 取舍 |
+|---|---|---|
+| 插件只产出计划 | 插件 `plan()` 为纯函数；运行时独占进程与状态 | 采纳 |
+| 单轮 reconcile | 期望/观测对比、最小变更、可重入 | 采纳；同时展示 desired/observed |
+| 数据库租约 + fencing | 单行 `supervisor_lease`、TTL、接管递增 token | 采纳；TTL 默认 5s |
+| 计划预检 | `TaskPlan.preflight`，fatal 阻断启动 | 采纳 |
+| 运行期限定重写 | 白名单占位符 + 重渲染，不重算计划 | 采纳；参数不兼容时 re-plan |
+| 源池与协议探测 | `priority/ordinal`、分协议探测、单轮预算 2000ms | 采纳 |
+| 编码参数版本化 | `name@N` 不可变、裸名钉最新并写回 | 采纳 |
+| HLS 连续性 | `append_list`、`omit_endlist`、epoch 起始 | 采纳 |
+| 每输出独立进程 | 默认按参数合并为转码单元 | 不采纳为默认；`per-output` 作为可选模式 |
+| 单仓多模块共享 supervisor | 每个子系统独立安装、独立状态库 | 不采纳 |
+| 参考实现的管理台 | 按本目录 [03-ui-design.md](03-ui-design.md) 重建 | 不采纳 |
+| 水印/服务访问/访问控制 | 本设计补齐并纳入验收 | 参考实现未完成 |
+
+结论：可借鉴的是“计划与执行分离、状态库权威、单轮对账、受限重写、可观测”这些结构；具体代码、页面与模块耦合不进入本子系统。
+
+## 11. 非目标
+
+- 对外分发、鉴权播放、CDN。
+- mediamtx / go2rtc：不安装、不集成、不调用；分发子系统负责。
+- 录制计划、回看、点播索引。
+- 多节点调度、多租户。
+- 把复杂监控栈作为运行依赖；外部监控只能是可选增强，通知渠道由 spug 负责。
+- 完整的旧管理页面复刻（先 CLI 与最小 API，UI 后续）。
