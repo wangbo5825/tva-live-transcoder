@@ -4002,49 +4002,12 @@ TV;
     // 插件包安装器（签名/清单/路径/兼容性）
     $plugRoot = $tmp . '/plugroot';
     @mkdir($plugRoot . '/plugins', 0700, true);
-    // 固定测试密钥对（仅测试；与生产签名密钥无关）。
-    $testKeyPem = <<<'PEM'
------BEGIN PRIVATE KEY-----
-MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDCi7p/Kl2PhgsQ
-6t9Qs/B+vyYMWG4zOMYxfsKLyfPGfe9+cCBXapx6Hjo/MMiezbRfN6I0lugKYXs+
-0ecjlwcLj7B8QQx0I4QrKKN9VbQUtm0qRHSvY0HRP53DuYVQI8a02Uu6mQJR+cgN
-dAXw+gSXo9tMK1fOoUeV68xLADGCKDtlAdvG2tPEKpld+lXMH5B0KZVarm/hWUqI
-My5VU9f+1pJgGwB7xb/4xodiYnILwecgzqndXIkBwiFwbHY2QvPPozFbCFwUuGgf
-dfVtKZSaIX3/1w/Kvc4VlShIdU6jML4HnYq6rhqCzSFV9a1isHbXohvcwBgQDbpT
-JyhfiOVzAgMBAAECggEAH2rANdwKGuzrKZK8eIRugJFu3AyF01jGTOTrFvcImpPo
-0rLZzjQly+TIxD6lD1wp1jyeQb7i/xYp+IWePZWcqiXMuuwoTjMUG4InEMz/1V52
-d55xd4dgcCHFYP+7Qytb4gW7YIloIgPj5iRH91fw2Oo5tm3DcteBv3jCV5RS6nE7
-ehWvAOzm5fiMlzxQhbYmu1lIKikGzCX46IkwcYUMStOv4Rdf5Eb6h72smu8hvKqB
-+5ggpI80Td0SvOYeq3TI7blcHYZ8evp0OZn40PKHjDXCheRKPmgVoMsC9xz7zqfa
-jHtk9FeUFDe9P9Y6IhfSMSCXYedCmWTF/I3unMf0xQKBgQDzJZXFy318Yy248W1L
-ynMNiTtf9iO/FjGzwEI7Db3ghM1m74kzxQvKFdAhz17COscsbZ6j6mW1M5G2EsGg
-aS94ztw+qEWDpVQpblRWN8B3KqtlaFWVHgEewsCVkRVUf6hrIMnHxbubFfYi8Gzs
-vToGX10tRdSd6mUFxlhGjifYlQKBgQDM1HG7VR5h9uXcFl6HwBURZo7eb6bb90rU
-lSq/3JmQMcXcJIz8jh3srXC1ywqjCZxwROi71KjYvP53rbX468v1JKRQWOLMZvOL
-mSTBnm3bJyFF6uaGFkaq+Pp7hDSGMxHeCddwk6wJzQrRj6vZ1L2I6eNqWcFpwW/H
-wouJednb5wKBgQDp/27fNxHiBpS3GumDeic1jK9uj7QhLxvQEKPsrzHgBA6lFLum
-7eiFqG5wS2C3bdfGwwxcVbViKGn/npdnaDM+gV3mkwyrQA35/Wr+upLoXFEsu7c5
-VfHgB69NgZ3UfzK3PovSTVJaU01YnKdHQmi4P0itzDltbGmioBrOc/qW7QKBgQCs
-qCtSWLaqp18svSJj1ZMsvsGRWJZTdsl6Fl8ZqU88j+gT4C+DuBwbZDvM0eEeezyG
-Gl//7IuDXxQ1N5VbxQ+AjamAHNzYpbOHqcik+PHrOLnAYPh+cIqTFhq2QUOxF51p
-B+y1dZUgEdmbujqG/N/jaBwNiqkRhz+9KA1NDgyJYwKBgB0hqO6uKx3aB+4N+h6j
-P2JNfkeiMoo5b8H2OpVHRC1SIWs06CCaWmnOA8NI543MIvIlb5FxCTOmkXX/7W1m
-slV6yx4EFP8wsbnZnv8ptfI42qdE7HQKgtuXiXN4gnv6j32nzx/sQ9VFUUxC3zqK
-MDl6Vf589Rv+66VYq5mUMhw3
------END PRIVATE KEY-----
-PEM;
-    $testPub = <<<'PEM'
------BEGIN PUBLIC KEY-----
-MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwou6fypdj4YLEOrfULPw
-fr8mDFhuMzjGMX7Ci8nzxn3vfnAgV2qceh46PzDIns20XzeiNJboCmF7PtHnI5cH
-C4+wfEEMdCOEKyijfVW0FLZtKkR0r2NB0T+dw7mFUCPGtNlLupkCUfnIDXQF8PoE
-l6PbTCtXzqFHlevMSwAxgig7ZQHbxtrTxCqZXfpVzB+QdCmVWq5v4VlKiDMuVVPX
-/taSYBsAe8W/+MaHYmJyC8HnIM6p3VyJAcIhcGx2NkLzz6MxWwhcFLhoH3X1bSmU
-miF9/9cPyr3OFZUoSHVOozC+B52Kuq4ags0hVfWtYrB216Ib3MAYEA26UycoX4jl
-cwIDAQAB
------END PUBLIC KEY-----
-PEM;
-    $testKey = openssl_pkey_get_private($testKeyPem);
+    // 测试密钥对运行时生成（RSA-2048）：仓库里不存放任何私钥，避免被误判为泄露密钥；
+    // 与生产插件签名密钥无关（生产公钥内置在 PluginTrust::PUBLIC_KEY_PEM）。
+    $testKey = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+    $testDetails = $testKey !== false ? openssl_pkey_get_details($testKey) : false;
+    $testPub = is_array($testDetails) ? (string)($testDetails['key'] ?? '') : '';
+    check($testKey !== false && $testPub !== '', 'plugin test keypair generated');
     $forceTrust = null;
     $makePkg = static function (array $manifest, $key, string $outFile, ?string $sigOverride = null): void {
         $raw = json_encode($manifest, JSON_UNESCAPED_SLASHES) . "\n";
