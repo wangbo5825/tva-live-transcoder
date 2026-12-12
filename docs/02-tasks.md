@@ -19,13 +19,13 @@
 | M3 自愈与稳定性 | 部分落地 | `HealthEngine` stall 采样与降级、`QualityEvaluator` 多方法质量（`793f952`）、`health_aggregates` 1m/1h、`incident_logs` 首尾快照、`QualityEngine`/`QualityProbe`（Linux 真实验证）、日志/预览/健康清理 | 〔未落地〕T3-02~09 源池切换/防抖/限定重写/孤儿回收；T3-01 探针仅文件 mtime（无 tcp/http/ffprobe 健康探针）；T3-11 tmpfs critical 强制保护 |
 | M4 管理与部署 | 部分落地（2026-12-08 复核） | HTTP API（约 32 端点）、管理台 6 页、频道详情 11 tab、**用户名+密码登录与 CLI 改密**、配置 409 与 dry-run、T4-19/19b 展示层收敛、T4-20~23 兼容模式与改密页、**T4-24/25 测试信号与本地文件源（`c090973`）**、**T4-26~29 质量评估/历史/快照（`793f952`）**、**T4-31 频道 ID（`30b894f`）**、**T4-40/41/42 编码参数编辑器/文字水印/批量切换（`2c32eeb`）**、**T4-08/09 安装/升级/回滚（`shared/install/`）** | 〔未落地〕T4-32 发布 URL 用 ID（并入 T4-45 最小闭环已做，root-compat 未做）；批量操作；legacy 插件适配 |
 | M5 监控与告警 | 最小可用 | `AlertEvaluator` 实时告警、`/metrics`、`/alerts`、`/alert/check`（200/503）、`/monitor` 最小页 | 〔未落地〕T5-00~03/06 `shared/monitor`、采样存储 `metrics_samples`/`alerts`、规则引擎、host/网络/GPU 采集、阈值持续时间、自检、历史曲线 |
-| M6 P2 增强与双版本工程 | **已实现（0.6.0 计划内功能交付，发版验证中）** | 插件骨架 `cbb3385`、双构建 `951f991`、能力目录与置灰 `db35d5f`、未注册管理路径 404 `dda4fd7`、发布包固化 edition `7d86899`、JS 置灰与标准版 7 天事件保留 `d28feb9`、商用插件测试拆分 `81a11df`、插件签名安装器与 CLI `1c7a52c`、插件管理页 `998e8e5`、插件包构建/标准版发行 `420a8c0`、0.5.1 修复 `0cb5cca`、0.5.2 FIX-3/4/5/6 + 升级同步 install/ `71a4323`、一键安装 `7c3593f` + 启停/supervisor `4af6d25` + 安装/租约修复 `d092269`、系统页 `797172e`/`42f82a9`/`e77bb5b`/`b2038a1`、频道 ID B 档 `254017b`、转码日志级别 `3dc8296`、shared 多子系统 `097342a`/`a508882`、源池 `581a08b`、fMP4/多遍/响度 `b443f0e`、T6-04 `3df2cde`、按需转码 `7d45184`；标准版 core **786** 项全绿（WSL，2026-12-13） | 〔未落地〕LL-HLS（T6-01）、multi-pass 稳定验收（T6-03 实验性）、按客户端能力选档（T6-02）；T6-08 公开仓库待推送 GitHub；T6-14/15；0.6.0 未发版 |
+| M6 P2 增强与双版本工程 | **已实现（0.6.0 已发布，2026-12-13）** | 插件骨架 `cbb3385`、双构建 `951f991`、能力目录与置灰 `db35d5f`、未注册管理路径 404 `dda4fd7`、发布包固化 edition `7d86899`、JS 置灰与标准版 7 天事件保留 `d28feb9`、商用插件测试拆分 `81a11df`、插件签名安装器与 CLI `1c7a52c`、插件管理页 `998e8e5`、插件包构建/标准版发行 `420a8c0`、0.5.1 修复 `0cb5cca`、0.5.2 FIX-3/4/5/6 + 升级同步 install/ `71a4323`、一键安装 `7c3593f` + 启停/supervisor `4af6d25` + 安装/租约修复 `d092269`、系统页 `797172e`/`42f82a9`/`e77bb5b`/`b2038a1`、频道 ID B 档 `254017b`、转码日志级别 `3dc8296`、shared 多子系统 `097342a`/`a508882`、源池 `581a08b`、fMP4/多遍/响度 `b443f0e`、T6-04 `3df2cde`、按需转码 `7d45184`、发版修复 `42a8ebe`；标准版 core **794** 项全绿（Chief WSL 实跑并复跑，2026-12-13）；0.6.0 已发布（tag `v0.6.0`，包 `277,071 字节/131 条目`） | 〔未落地〕LL-HLS（T6-01）、multi-pass 稳定验收（T6-03 实验性）、按客户端能力选档（T6-02，依赖多档输出，一期不做）；T6-08 公开仓库待推送 GitHub；T6-14/15 |
 
-**测试计数**：公开树 `tests/run.php`（标准版）**786 项检查全绿（786 passed / 0 failed）**（2026-12-13，0.6.0 计划内功能交付后；**实现方 WSL 实跑，数值由 Chief 通报，非本人复跑**）。商用插件测试在私有仓，不随公开仓、不计入本数。历史：系统页补全时 573、0.6.0 安装收尾 539、0.5.2 时 538、0.5.1 时 535、0.5.0 时 530、0.4.0 时 520、0.3.1 发布时 605。**0.6.0 期间中间态**：频道 ID B 档后 630 → 转码日志级别后 642 → 701 → 707 → 730 → 743 → **786（T6-01~04 全部落地后）**，中间值不作为发布口径。历史基线 308 → 批次 1/2/3/4/5/6 与 T4-50b 分别 +9/+14/+20/+14/+17/+23/+7 → **427（T4-50b 后 / fix 批次前）** → `c6cdf0e`（T4-55/56/61）+6 → 433 → `7db52cd` +1 → 434 → `6c9fe79` +7 → 441 → `0183c74` +9 → 450 → `5f8917a` +3 → 453 → `43ae6a2` +8 → 461 → `5872108` +2 → 463 → `0b841c2` +6 → 469 → `93c46ac`/`a5a6707` +4 → 473 → `3b24b9b` +2 → 475 → `8a66f80` +1 → 476 → `53ed74b` +21 → 497 → `bf457de` +3 → 500 → 授权相关批次 +100 → 600 → 0.3.0（`d490345`/`86157fe`）→ **605（0.3.1 发布）** → Phase 1 +10 → **615** → Phase 1.5 +2 → 617 → 拆分后 520 → 0.5.0 +10 → 530 → 0.5.1 +5 → 535 → 0.5.2 +3 → 538 → 0.6.0 安装 +1 → 539 → 系统页（`797172e`/`42f82a9`/`e77bb5b`/`b2038a1`）→ **573** → 频道 ID（`254017b`）+57 → **630** → 转码日志级别（`3dc8296`）+12 → **642** → 0.6.0 功能补齐（`581a08b`/`b443f0e`/`3df2cde`/`7d45184` 等）→ 701 → 707 → 730 → 743 → **786（0.6.0 全部功能完成后，实现方 WSL 实跑，Chief 通报）**。
+**测试计数**：公开树 `tests/run.php`（标准版）**794 项检查全绿（794 passed / 0 failed）**（2026-12-13，0.6.0 发版验收；**Chief 在 WSL 实跑并复跑确认**）。商用插件测试在私有仓，不随公开仓、不计入本数。历史：系统页补全时 573、0.6.0 安装收尾 539、0.5.2 时 538、0.5.1 时 535、0.5.0 时 530、0.4.0 时 520、0.3.1 发布时 605。**0.6.0 期间中间态**：频道 ID B 档后 630 → 转码日志级别后 642 → 701 → 707 → 730 → 743 → 786 → **794（0.6.0 发版验收）**，中间值不作为发布口径。历史基线 308 → 批次 1/2/3/4/5/6 与 T4-50b 分别 +9/+14/+20/+14/+17/+23/+7 → **427（T4-50b 后 / fix 批次前）** → `c6cdf0e`（T4-55/56/61）+6 → 433 → `7db52cd` +1 → 434 → `6c9fe79` +7 → 441 → `0183c74` +9 → 450 → `5f8917a` +3 → 453 → `43ae6a2` +8 → 461 → `5872108` +2 → 463 → `0b841c2` +6 → 469 → `93c46ac`/`a5a6707` +4 → 473 → `3b24b9b` +2 → 475 → `8a66f80` +1 → 476 → `53ed74b` +21 → 497 → `bf457de` +3 → 500 → 授权相关批次 +100 → 600 → 0.3.0（`d490345`/`86157fe`）→ **605（0.3.1 发布）** → Phase 1 +10 → **615** → Phase 1.5 +2 → 617 → 拆分后 520 → 0.5.0 +10 → 530 → 0.5.1 +5 → 535 → 0.5.2 +3 → 538 → 0.6.0 安装 +1 → 539 → 系统页（`797172e`/`42f82a9`/`e77bb5b`/`b2038a1`）→ **573** → 频道 ID（`254017b`）+57 → **630** → 转码日志级别（`3dc8296`）+12 → **642** → 0.6.0 功能补齐（`581a08b`/`b443f0e`/`3df2cde`/`7d45184` 等）→ 701 → 707 → 730 → 743 → **786（0.6.0 全部功能完成后，实现方 WSL 实跑，Chief 通报）**。
 > **环境限制（非产品缺陷）**：**Windows 不作为验收环境**；本机 Windows PHP 8.3.14 跑到 T4-71 门禁测试段（`tests/run.php` 约 3278–3330 行）会挂起、需手工结束，验收一律以 Linux/WSL 为准。此条不影响任何任务状态。
 
 **2026-12-09 fix 批次（Chief 定，T4-53~57 + T4-61 + T4-62）**：**T4-53 C1 已修复 `a235ade`**（静置 60s `task.stopped` +177 → **0**，单次启停 +47 → **+1**）；**T4-54 C2 已修复 `6c9fe79`**（滞回 2.25/1.5/0.8 经边界复验：2.24×2→bad、2.26 保持、1.49×2→warn、1.51 保持、0.79×2→ok、0.81 保持、critical+0.9×2→bad 不跳 ok）；T4-55 `options.*` 报错、T4-56 image2 参数去重、T4-61 钩子 fatal 退避（C17）已提交 `c6cdf0e`（证据已回填，剩余缺口见各任务行）；T4-57 tvlist 水印报错（C14）已修复 `1db673f`，**双证据已收口**（422 + 真跑抽帧）；T4-58 快照整读/脱敏已修复 `0183c74`（含 T4-59 脱敏）；T4-62 短令牌 500（C18）已修复 `3a45dd0`（Chief 独立复核待定）。顺序：批次 6 → fix 提交（C1/C2/C11/C12/C14/C17/C18）→ T4-35 ABR/playlist 命名。**仍未闭环**：C8/C9/C10 打磨项（编号 T4-65/66/67，题目与验收点待给）、C13 ABR 发布 URL 仍生成 `playlist.m3u8` 应改 `master.m3u8`（下一步提交）+ Linux 真实双档出流未验。C3 保留期（`T4-60`，`43ae6a2`）、C6 0 字节快照（`a547aa1`）、C7 failover 频道级（`0b841c2`）、T4-49/T4-68（`bf457de`）已闭环。
-**测试计数**：批次 6（`d94a5ff`）后 420；T4-50b 后 427；fix 批次后 433 → `bf457de` 后 500 → 授权相关批次后 600 → 0.3.0 发布 **605 项检查全绿（605 passed / 0 failed）**（2026-12-09 WSL PHP 8.5 实测，Chief 复跑）；Phase 1 后 **615**，Phase 1.5 后 **617**，拆分后 520，0.5.0 后 530，0.5.1 后 **535**，0.5.2 后 **538**，0.6.0 安装收尾后 **539**，系统页补全后 **573**，频道 ID B 档后 **630**，转码日志级别后 **642**（本人 Linux/WSL 实跑）；**0.6.0 功能完成后 786**（实现方 WSL 实跑、Chief 通报，非本人复跑；商用插件测试在私有仓，不计入）。
+**测试计数**：批次 6（`d94a5ff`）后 420；T4-50b 后 427；fix 批次后 433 → `bf457de` 后 500 → 授权相关批次后 600 → 0.3.0 发布 **605 项检查全绿（605 passed / 0 failed）**（2026-12-09 WSL PHP 8.5 实测，Chief 复跑）；Phase 1 后 **615**，Phase 1.5 后 **617**，拆分后 520，0.5.0 后 530，0.5.1 后 **535**，0.5.2 后 **538**，0.6.0 安装收尾后 **539**，系统页补全后 **573**，频道 ID B 档后 **630**，转码日志级别后 **642**（本人 Linux/WSL 实跑）；**0.6.0 发版验收 794**（Chief 在 WSL 实跑并复跑确认；商用插件测试在私有仓，不计入）。
 **证据规则**：每条标“真实环境：是”的任务必须有真跑证据（COUNT 快照、ffprobe、出图/抽帧、RSS、掩码结果），不接受“代码里改了”；标“否”的也要走真实接口或临时库。fix 提交信息需带对应 T4 号。
 **2026-12-08 已落地批次（Chief 复核）**：
 - `8e051cf` **T4-30 / T4-50**：界面文案去实现术语；`Server`/`X-Powered-By` 头指纹移除（环境侧站级 header）。动态验收：管理页 + 404 + 响应头均无技术栈字样；当时 317 个用例。**`4da994c` 收口验收基线**：内部键名移入 `ApiKeys`/`RequestPath`、文案清洗移入 `PublicMessageSanitizer`，`tva-accept-cleanup.sh` 输出 PASS。
@@ -262,6 +262,13 @@
 6. 包：`live-transcoder-0.5.2-linux-x86_64.tar.gz`（**224,230 字节 / 118 条目**，sha256 `d4397eb7068d9524300588a48beb8c6a0e5ed1f30547f3667b241c3e6159e136`），`MANIFEST edition: standard`；测试标准版 core **538 / 0**（商用插件测试在私有仓）。
 7. 0.5.0/0.5.1 包与 tag 冻结。
 
+**0.5.3 已发布（tag `v0.5.3` → `62214da`；取代 0.5.2）**：
+
+1. **FIX-4 收口**：`verify.sh` 非 root 执行时目录检查改 **WARN/SKIP**（不再误判 FAIL）。
+2. **站点片段注释**：`install-site.sh` 生成的注释按是否启用访问控制区分，避免注释与实际的 `/admin*` 策略不一致。
+3. 包：`live-transcoder-0.5.3-linux-x86_64.tar.gz`（**224,650 字节 / 118 条目**，sha256 `68bab7f6adc95032c5bee1b3475ccb4db4c2baa8a185f9256b041675a6176769`），`MANIFEST edition: standard`；测试标准版 core **538 / 0**（与 0.5.2 同源，未新增用例）。
+4. 0.5.2 及更早包/tag 冻结；社区服务器运行在 0.5.3。
+
 **双版本与分发（0.5.x 已发布，2026-12-10）**：
 
 - 版本差异以 **`11-editions.md` 为唯一准据**（许可、矩阵、分发、限制口径），本文只登记任务。
@@ -271,20 +278,26 @@
 - **真跑**：0.4.0 双版本新装/激活/升级 13/13；0.5.0 标准版 + 商用插件安装/激活/卸载与负例通过。
 - **公开仓库**：monorepo（全新历史），已本地导出到 `tva-live-transcoder`，首个提交 `ce0992d`、103 个文件，**尚未推送 GitHub**；公开内容清单见 `11-editions.md` 3.3。
 - **未完成**：T6-08 公开仓库待推送 GitHub；0.5.0 及更早的发布遗留见对应小节。
-**0.6.0 内容（已完成，未发版；VERSION 未 bump、未打 tag）**：
 
-- 安装简化：`7c3593f`（零参数 `install.sh`）、`4af6d25`（直接启停与 supervisor）、`d092269`（安装/租约修复）。
+**0.6.0 已发布（2026-12-13，tag `v0.6.0`；VERSION 0.6.0）**：
+
+- 安装简化：`7c3593f`（零参数 `install.sh`）、`4af6d25`（直接启停与 supervisor）、`d092269`（安装/租约修复）、`c529d79`、`42a8ebe`（`--no-site` 安装升级不再被健康检查误判为失败并回滚）。
 - 频道 ID B 档：`254017b`（创建可指定、创建即落库、不可变、错误码字段级、UI 显示与复制）。
 - 转码日志级别：`3dc8296`（`log_ffmpeg_level` 五档、默认 `warning`、经 `RuntimeContext` 进 argv、非法值 422/读盘回落）。
 - 系统页 5.8：`797172e`（工具路径）、`42f82a9`（诊断）、`e77bb5b`（转码能力）、`b2038a1`（GPU 卡）。
-- 不发 0.5.4；上面全部并入 **0.6.0 一次发**。0.5.2 及更早的包/sha/tag 冻结。
+- P2 能力：源池 `581a08b`；fMP4/多遍/响度 `b443f0e`；缩略图/雪碧图与源预检 `3df2cde`；按需转码 `7d45184`；另有 `b32076e`/`a52fd8e`/`989fc8f`/`324b3bc`、测试密钥 `e350d2f`/`99b5754`。
+- shared 多子系统：`097342a`（install 按子系统推断、默认 18300、`bin/recorderd`）、`a508882`（`upgrade.sh` 按子系统解析状态库与配置）。
+- **包**：`live-transcoder-0.6.0-linux-x86_64.tar.gz`——**277,071 字节 / 131 条目**，sha256 `87b0587c2fd72f7a5bf649cb6697491b5b8c269b56222f049f1c09aabac03d3b`；`MANIFEST edition: standard`、`files 109`；包内无 `plugins/`、无 `maintain/`、无 `*.pem`/`*.key`/`*.tpkg`。
+- **测试**：core **794 passed / 0 failed**（WSL 实跑，Chief 复跑确认）。
+- **发版验收（Chief 实跑）**：全新安装（含站点，端口 18743）rc=0、VERSION 0.6.0、服务 active+enabled、`/health` 200、`/admin` 200、`verify --strict-health` 汇总 **PASS=8 WARN=0 FAIL=0**；0.5.3 → 0.6.0 升级汇总 **PASS=21 WARN=3 FAIL=0**（「升级完成，新版本 0.6.0」）、回滚 **PASS=10 FAIL=0**（回到 0.5.3）；`--no-site` 安装升级汇总 **PASS=17 WARN=4 FAIL=0**（健康步骤 SKIP，不自动回滚）。
+- 不发 0.5.4；上述内容一次发为 **0.6.0**。0.5.3 及更早的包/sha/tag 冻结。
 
 - **T6-16 一键安装脚本（已实现，`7c3593f` + `d092269`）**：`shared/install/install.sh` **零参数即可标准安装**（`sudo ./install/install.sh`；subsystem 从包目录推断，prefix/端口/PHP 自动），串起 `check-env → init-dirs → 运行时 → install-service → install-site → 健康检查`；支持 `--prefix/--port/--php/--runtime-package/--skip-runtime/--no-site/--check/--dry-run`；非 root 无参打印 sudo 命令；`--check` 非 root 只读、`--dry-run` 无副作用；INSTALL.md 已改「一条命令 + 手动备选」。
 - **T6-17 可选托管与直接启停（已实现，`4af6d25` + `d092269`）**：`bin/start.sh`/`stop.sh`/`status.sh`（pid 文件、不依赖 systemd、不要求 root，要求前缀与 `var/` 可写）；`install-service.sh --supervisor systemd|systemd-user|none`（默认 systemd），独立 `uninstall-service.sh`；`install.sh --supervisor auto|systemd|systemd-user|none` 与 `--run-as <用户>`。
 - **真跑发现并修复（`d092269`）**：① unit `[Install]` 缺 `WantedBy=` 导致 `enable` 静默失败 → 补后 `is-enabled=enabled`（**unit 开机自启可用**）；② 装完立即 strict-health 早于守护进程写租约 → 改为最多等 60s 健康 200；③ `--no-site`/`supervisor=none` 仍 strict-health 假 FAIL → 改非 strict；④ `--run-as` 只透传、`config/` 0700 root 导致非 root 起不来 → 安装时校验用户并 `chown` 代码/数据目录；⑤ 停止后立即重启被残留租约挡住 → `StateStore` 允许「同主机且原 pid 已退出」立即接管（Linux `/proc` 判断，fencing token 递增，**停机后立即可重启**）。
 - **WSL 验收**（干净前缀，端口 18710；18100 与宿主测试站冲突属环境问题）：零参数安装 rc=0、`PASS=8 FAIL=0`、service active/enabled、`/health` 200；`--no-site` rc=0；`--supervisor none --run-as tvata` 非 root 起停/健康/stop 均通；停后立即重启成功；`uninstall-service` 移除 unit 保留数据。
 - **未覆盖**：`systemd-user` 缺 user systemd/linger 真机环境（代码分支在，待补验）；测试装出的 systemd 服务收 TERM 偶发 SEGV（frankenphp php-cli 信号处理，已有日志，未在本轮改，重启可靠性由租约接管兜底）。
-- **代码落点**：公开仓 `shared/install/` 与 `live-transcoder/bin/`；0.5.2 包/sha/tag 冻结，0.6.0 尚未发版。
+- **代码落点**：公开仓 `shared/install/` 与 `live-transcoder/bin/`；0.5.3 包/sha/tag 冻结，0.6.0 已发布（tag `v0.6.0`）。
 
 **0.6.0 频道 ID B 档（2026-12-12，公开仓 `254017b`）**：
 
@@ -327,7 +340,7 @@
 
 ## M6 P2 增强与双版本工程（0.6.0：T6-01~04 已交付，**T6-01 LL-HLS 未实现、T6-03 multi-pass 实验性**；T6-05/06/07/09/10/11/12/13/16/17 已实现；T6-08 公开仓库已本地导出、待推送；T6-14/15 后续）
 
-> 0.6.0 状态（2026-12-13）：**计划内功能已交付，发版验证中**（VERSION/tag/包待 Chief 发布后回填）。**LL-HLS 与 multi-pass 稳定验收不在本次交付范围**。测试标准版 core **786 passed / 0 failed**。限制必须如实写在对应任务行，**不得对外宣传 LL-HLS 可用或 multi-pass 稳定**。
+> 0.6.0 状态（2026-12-13）：**已发布（tag `v0.6.0`，包 `live-transcoder-0.6.0-linux-x86_64.tar.gz`，277,071 字节 / 131 条目）**。**LL-HLS 与 multi-pass 稳定验收不在本次交付范围**。测试标准版 core **794 passed / 0 failed**（Chief WSL 实跑并复跑）。限制必须如实写在对应任务行，**不得对外宣传 LL-HLS 可用或 multi-pass 稳定**。
 
 | ID | 任务 | 依赖 | 验收 |
 |---|---|---|---|
@@ -346,8 +359,8 @@
 | T6-13 | **插件管理页**（**已实现**，`998e8e5`，0.5.0）：后台「插件」页上传/列表/卸载/重启提示；列表显示插件名、版本、所需 core 版本、签名校验状态；卸载提示保留授权与配置；重启后回到标准版行为 | T6-12、T6-09 | 已完成（0.5.0 真跑）：上传、列表、卸载与重启提示均可用 |
 | T6-14 | **多插件冲突规则与依赖声明（后续，不阻塞 0.5.0）**：路由/控制动作/能力键注册冲突拒绝；插件依赖声明与安装顺序校验；缺依赖/冲突时拒绝安装并给明确错误 | T6-09 | 真实环境：否（单测）。两插件注册同键 → 拒绝；依赖缺失 → 拒绝；错误可定位到插件名 |
 | T6-15 | **共享授权基础插件（后续）**：多个商用插件复用同一授权基础能力（插件间依赖声明） | T6-14、T6-12 | 未实现 |
-| T6-16 | **一键安装脚本（已实现，`7c3593f` + `d092269`，0.6.0 未发版）**：`shared/install/install.sh`，**零参数即可标准安装**（`sudo ./install/install.sh`；subsystem 从包目录推断，prefix/端口/PHP 自动）；支持 `--prefix/--port/--php/--runtime-package/--skip-runtime/--no-site/--check/--dry-run`；完整安装需 root、非 root 打印 sudo 命令；`--check` 非 root 只读、`--dry-run` 无副作用；INSTALL.md 改「一条命令 + 手动备选」 | T4-08、T4-09、T4-73 | **已完成（WSL 干净前缀真跑）**：零参数 `rc=0`、`PASS=8 FAIL=0`、service active/enabled、`/health` 200；`--no-site` 不再假 FAIL；`--supervisor none --run-as tvata` 安装 rc=0 且非 root 启停正常；零参数 dry-run 正确推断 subsystem/prefix/port/php/supervisor；`--check` 非 root 通过；幂等；公开树 core **539/0** |
-| T6-17 | **可选托管与直接启停（已实现，`4af6d25` + `d092269`，0.6.0 未发版）**：`bin/start.sh`/`stop.sh`/`status.sh`（pid 文件、不依赖 systemd、非 root 可运行，要求前缀与 `var/` 可写）；`install-service.sh --supervisor systemd\|systemd-user\|none`（默认 systemd）；独立 `uninstall-service.sh`（移除 unit 不删数据）；`install.sh --supervisor auto\|systemd\|systemd-user\|none` 与 `--run-as <用户>` | T6-16、T4-08 | **已完成（真跑）**：`none`/直接启停在无 systemd 前缀 `start.sh` 起 `transcoderd`、`/health` 200、`stop.sh` 干净退出（非 root tvata 一次）；**unit 开机自启**（补 `WantedBy=` 后 `is-enabled=enabled`）；**停机后立即可重启**（同主机原 pid 已退出时租约立即接管，fencing token 递增）；`uninstall-service.sh` 移除 unit 保留数据。**未覆盖**：`systemd-user` 缺 user systemd/linger 真机；服务收 TERM 偶发 SEGV（frankenphp，未修，重启可靠性由租约接管兜底） |
+| T6-16 | **一键安装脚本（已实现，`7c3593f` + `d092269`)**：`shared/install/install.sh`，**零参数即可标准安装**（`sudo ./install/install.sh`；subsystem 从包目录推断，prefix/端口/PHP 自动）；支持 `--prefix/--port/--php/--runtime-package/--skip-runtime/--no-site/--check/--dry-run`；完整安装需 root、非 root 打印 sudo 命令；`--check` 非 root 只读、`--dry-run` 无副作用；INSTALL.md 改「一条命令 + 手动备选」 | T4-08、T4-09、T4-73 | **已完成（WSL 干净前缀真跑）**：零参数 `rc=0`、`PASS=8 FAIL=0`、service active/enabled、`/health` 200；`--no-site` 不再假 FAIL；`--supervisor none --run-as tvata` 安装 rc=0 且非 root 启停正常；零参数 dry-run 正确推断 subsystem/prefix/port/php/supervisor；`--check` 非 root 通过；幂等；公开树 core **539/0** |
+| T6-17 | **可选托管与直接启停（已实现，`4af6d25` + `d092269`)**：`bin/start.sh`/`stop.sh`/`status.sh`（pid 文件、不依赖 systemd、非 root 可运行，要求前缀与 `var/` 可写）；`install-service.sh --supervisor systemd\|systemd-user\|none`（默认 systemd）；独立 `uninstall-service.sh`（移除 unit 不删数据）；`install.sh --supervisor auto\|systemd\|systemd-user\|none` 与 `--run-as <用户>` | T6-16、T4-08 | **已完成（真跑）**：`none`/直接启停在无 systemd 前缀 `start.sh` 起 `transcoderd`、`/health` 200、`stop.sh` 干净退出（非 root tvata 一次）；**unit 开机自启**（补 `WantedBy=` 后 `is-enabled=enabled`）；**停机后立即可重启**（同主机原 pid 已退出时租约立即接管，fencing token 递增）；`uninstall-service.sh` 移除 unit 保留数据。**未覆盖**：`systemd-user` 缺 user systemd/linger 真机；服务收 TERM 偶发 SEGV（frankenphp，未修，重启可靠性由租约接管兜底） |
 
 ## M7 明确不做
 

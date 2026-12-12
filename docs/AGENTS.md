@@ -1,7 +1,7 @@
 # AGENTS.md — live-transcoder 开发说明与进度
 
 > 面向在本仓库工作的 AI / 人类开发者。需求与设计文档见 [../README.md](../README.md)、[01-design.md](01-design.md)、[02-tasks.md](02-tasks.md)、[03-ui-design.md](03-ui-design.md)、[04-functional-design.md](04-functional-design.md)、[11-editions.md](11-editions.md)；运维接入（spug HTTP 监控）见 [../09-operations.md](../09-operations.md)。
-> 最近更新：2026-12-13（**0.6.0 计划内功能已交付、发版验证中**：fMP4 `b443f0e`、按需转码 `7d45184`、响度归一化 `b443f0e`、缩略图/雪碧图与源预检 `3df2cde`、源池 `581a08b`、安装收尾 `c529d79`、shared 多子系统 `097342a`/`a508882`；此前 0.6.0 已含安装简化 `7c3593f`/`4af6d25`/`d092269`、系统页 `797172e`/`42f82a9`/`e77bb5b`/`b2038a1`、频道 ID B 档 `254017b`、转码日志级别 `3dc8296`。**VERSION 未 bump、未打 tag，包与 sha 待发布后回填**。当前发布仍为 **0.5.2**（tag `v0.5.2` → `71a4323`，标准版 `224,230 字节/118 条目/sha256 d4397eb7…59e136`）；测试标准版 core **786**（实现方 WSL 实跑、Chief 通报，非本人复跑）。**未实现/实验性**：LL-HLS、multi-pass（实验性，默认关闭）、按客户端能力选档。`0.5.1` 及更早包/tag 冻结；`0.3.0` 不可用于真机；`0.2.0` 为无授权版；公开仓库已本地导出 `tva-live-transcoder`（首个提交 `ce0992d`、103 文件，待推送 GitHub））。
+> 最近更新：2026-12-13（**0.6.0 已发布（tag `v0.6.0`）**：标准版 `live-transcoder-0.6.0-linux-x86_64.tar.gz`，**277,071 字节 / 131 条目**，sha256 `87b0587c2fd72f7a5bf649cb6697491b5b8c269b56222f049f1c09aabac03d3b`；测试标准版 core **794**（Chief WSL 实跑并复跑）。0.6.0 内容：fMP4 `b443f0e`、按需转码 `7d45184`、响度归一化 `b443f0e`、缩略图/雪碧图与源预检 `3df2cde`、源池 `581a08b`、安装简化与收尾 `7c3593f`/`4af6d25`/`d092269`/`c529d79`/`42a8ebe`、shared 多子系统 `097342a`/`a508882`、系统页 `797172e`/`42f82a9`/`e77bb5b`/`b2038a1`、频道 ID B 档 `254017b`、转码日志级别 `3dc8296`。上一版 0.5.3（`v0.5.3` → `62214da`，224,650/118/sha `68bab7f6…a6176769`）已被取代。**未实现/实验性**：LL-HLS、multi-pass（实验性，默认关闭）、按客户端能力选档。`0.5.3` 及更早包/tag 冻结；`0.3.0` 不可用于真机；`0.2.0` 为无授权版；公开仓库已本地导出 `tva-live-transcoder`（首个提交 `ce0992d`、103 文件，待推送 GitHub））。
 
 ## 1. 项目定位
 
@@ -69,7 +69,7 @@ $php = /path/to/php    # 用本机 PHP；Linux/WSL 验收以系统或 FRAMPP 的
 
 ```powershell
 & $php -l src/Http/HttpKernel.php     # 单文件语法检查
-& $php tests/run.php                  # 标准版 786 项全绿（0.6.0 功能完成后；实现方 WSL 实跑、Chief 通报）；Windows 不作为验收环境
+& $php tests/run.php                  # 标准版 794 项全绿（0.6.0 发版验收，Chief WSL 实跑并复跑）；Windows 不作为验收环境
 curl.exe http://127.0.0.1:18100/api/v1/health
 ```
 
@@ -112,7 +112,7 @@ Linux 验证环境用 `本地 WSL + frampp 运行时`（WSL + frampp，PHP 8.5.9
   - **启动依赖门控**：`Supervisor::startReady()` 使用此前空置的 `dependsOn`，并可声明 `awaitPlaylist`；预览任务等 playlist 有切片后才启动，不再冷启动 exit 254。
   - **质量检查就绪判定**：`QualityEngine::targetReady()`，playlist 无切片时跳过，冷启动不再误报 `quality.failed`。
   - **控制面 socket 残留**：`ControlServer::open()` 改用 `file_exists()` 清理，修复守护进程重启后因残留 unix socket 启动失败。
-- 测试：公开树 `tests/run.php`（标准版）**786 项检查全绿（786 passed / 0 failed）**（2026-12-13，0.6.0 计划内功能交付后；**实现方 WSL 实跑、Chief 通报，非本人复跑**）。商用插件测试在私有仓，不计入本数。历史：642（0.6.0 中间态）、系统页 573、0.6.0 安装 539、0.5.2 538、0.5.1 535、0.5.0 530、0.4.0 520、0.3.1 发布 605。
+- 测试：公开树 `tests/run.php`（标准版）**794 项检查全绿（794 passed / 0 failed）**（2026-12-13，0.6.0 发版验收；**Chief 在 WSL 实跑并复跑确认**）。商用插件测试在私有仓，不计入本数。历史：786（0.6.0 中间态）、642、系统页 573、0.6.0 安装 539、0.5.3/0.5.2 538、0.5.1 535、0.5.0 530、0.4.0 520、0.3.1 发布 605。
 - **0.6.0 P2 能力（已验证部分）**：fMP4 输出（`b443f0e`，`hls.segmentType=fmp4`，实测出流 + `ffprobe` 解析）；按需转码（`7d45184`，无请求不占编码、空闲超时停止）；响度归一化（`b443f0e`，`off/ebu/dialnorm` + loudnorm）；缩略图/雪碧图与源预检（`3df2cde`）。**限制逐条写在 02 T6-01~04 与 11 §2.1，改文档时不得省略**。
 > **环境限制（非产品缺陷）**：**Windows 不作为验收环境**；本机 Windows PHP 8.3.14 跑到 T4-71 门禁测试段（`tests/run.php` 约 3278–3330 行）会挂起、需手工结束，验收以 Linux/WSL 为准，不影响任务状态。
 - **编码参数编辑器已补全（`2c32eeb，T4-40）**：`EncoderCatalog` 提供厂商友好名（NVIDIA/AMD AMF/AMD VAAPI/Intel QSV/Intel VAAPI/Apple/CPU）与编码器三态（verified/detected/absent）；视频/音频编码器改下拉并按能力过滤，absent 置灰、detected 标注未验证；video 支持码控 bitrate/cbr/vbr/crf/cq、maxBitrate/bufSize、preset/profile/level/GOP/tune/x264-x265 参数，音频支持采样率/声道/布局/响度；保存前校验非法 preset/profile/level/CRF。Linux 实测 argv 与输出 1920x1080/aac 48000。
@@ -164,11 +164,12 @@ Linux 验证环境用 `本地 WSL + frampp 运行时`（WSL + frampp，PHP 8.5.9
 - **0.5.0 已发布（2026-12-10，tag `v0.5.0` → `2785d62`）**：公开仓只发**标准版** `live-transcoder-0.5.0-linux-x86_64.tar.gz`（223,340 字节/118 条目/sha256 `10111f11…36cfa`，`MANIFEST edition: standard`）；商用插件包由私有仓按客户分发（公开文档不记录包名/大小/校验值）。标准版：装完即用、无授权门禁；安装商用插件后需激活才能使用商用能力。**插件框架结构支持多插件**（`plugins/*/plugin.php` 扫描、同名升级保留上一版、异名共存、各自签名与版本）；冲突规则/依赖声明/共享授权基础插件为 T6-14/T6-15（后续）。详见 `11-editions.md` 第 3 节。
 - **0.5.1 已发布（2026-12-10，tag `v0.5.1` → `0cb5cca`）**：`HttpKernel` knownPath 补 `/` 与 `/channels/<name>`（修复 `/admin`、频道详情 404）；`install-service.sh` enable 后执行 `systemctl start`，安装后 daemon 立即运行；社区服务器复验六项全过、升级 PASS=17 WARN=3 FAIL=0；公开树 core 535/0。
 - **0.5.2 已发布（2026-12-10，tag `v0.5.2` → `71a4323`）**：FIX-3 `install-site.sh` 可选 `--manage-allow`/`--access-rules-file` 注入 `/admin*` 访问控制（非白名单 403，不传参数行为不变）；FIX-4 `verify.sh` 非 root 降级 WARN；FIX-5 注释统一 `/api/v1/health`；FIX-6 favicon data URI；`upgrade.sh` 升级/回滚同步替换 `install/`（**已装机器升级后 install/ 脚本会同步刷新**，回滚恢复旧脚本）。标准版 `224,230 字节/118 条目/sha256 d4397eb7…59e136`；测试标准版 core 538。
-- **0.6.0 安装简化（公开仓 `7c3593f`/`4af6d25`/`d092269`，未发版）**：`install.sh` 零参数标准安装；`bin/start.sh|stop.sh|status.sh` 无 systemd 直接启停（非 root，前缀/var 可写）；`install-service.sh --supervisor systemd|systemd-user|none` + `uninstall-service.sh`；真跑修复 5 个缺陷：unit 缺 `WantedBy=` 致 enable 静默失败（补后 `is-enabled=enabled`）、装完 strict-health 早于租约落库（改等 60s 健康 200）、`--no-site` 假 FAIL（改非 strict）、`--run-as` 需 chown config/var、停机后残留租约挡住重启（同主机原 pid 退出即接管，fencing token 递增）。WSL 真跑 rc=0、`PASS=8 FAIL=0`、service active/enabled、`/health` 200；`systemd-user` 缺真机、服务收 TERM 偶发 SEGV（frankenphp，未修，重启由租约接管兜底）。
+- **0.5.3 已发布（tag `v0.5.3` → `62214da`，取代 0.5.2）**：FIX-4 收口（`verify.sh` 非 root 时目录检查改 WARN/SKIP，不再误判 FAIL）、站点片段注释按是否启用访问控制区分；标准版 `224,650 字节/118 条目/sha256 68bab7f6…a6176769`；测试 core 538；社区服务器运行在 0.5.3。
+- **0.6.0 安装简化（公开仓 `7c3593f`/`4af6d25`/`d092269`/`42a8ebe`，已发布）**：`install.sh` 零参数标准安装；`bin/start.sh|stop.sh|status.sh` 无 systemd 直接启停（非 root，前缀/var 可写）；`install-service.sh --supervisor systemd|systemd-user|none` + `uninstall-service.sh`；真跑修复 5 个缺陷：unit 缺 `WantedBy=` 致 enable 静默失败（补后 `is-enabled=enabled`）、装完 strict-health 早于租约落库（改等 60s 健康 200）、`--no-site` 假 FAIL（改非 strict）、`--run-as` 需 chown config/var、停机后残留租约挡住重启（同主机原 pid 退出即接管，fencing token 递增）。WSL 真跑 rc=0、`PASS=8 FAIL=0`、service active/enabled、`/health` 200；`systemd-user` 缺真机、服务收 TERM 偶发 SEGV（frankenphp，未修，重启由租约接管兜底）。
 - **系统页 5.8 补全（2026-12-11，公开仓）**：`797172e` T4-48 工具路径与检测（五项、`TVA_*` 优先、`config/tools.json`、非法键 422、`doctor` tool.*）；`42f82a9` 诊断补全（doctor 结果、孤儿进程、诊断包下载、日志脱敏 `rtsp://user:pass@`→`***`、`token=***`）；`e77bb5b` 转码能力（解复用器计数=363 + 重新检测）；`b2038a1` GPU 检测卡（厂商/设备/编码器/三态）。真跑 `/admin/system`、诊断 zip、capabilities refresh 均通过。剩余运行设置（路径/端口 T4-75、配额 T4-46、Token 轮换 T4-50b）单独立项。
 - **0.6.0 频道 ID B 档（2026-12-12，公开仓 `254017b`，已验证）**：新增 `ChannelIdResolver`（占用集 = 状态库 `channel_id` + 仅 tvlist 存在者的派生值，按名排序）；`config.save` 支持 `channel_id`，创建可指定或派生并**立即 `upsertChannel` 落库**；`COALESCE(NULLIF(...))` 保证已存 ID 不被覆盖；编辑改 ID 返回 422 `channel_id.immutable`；`channel_id.invalid/.reserved/.taken` 均 422 字段级；`#id` 仅人工备注、解析器不回读（权威为状态库），digest 在注入后计算。UI 列表 `#<id> · 类型`、详情「频道 ID」「发布地址 /live/<id>/」可复制、新建可填 ID +「重新生成」。**C 档未实现**：改名、旧 ID 保留历史。
 - **0.6.0 转码日志级别（2026-12-12，公开仓 `3dc8296`，T4-76，已验证）**：运行设置 `log_ffmpeg_level` 五档、默认 `warning`；经 `RuntimeContext::logFfmpegLevel` 进 argv，预览图固定 `error`；非法保存 422 `settings.invalid`、读盘回落 `warning`；写盘前合并 `runtime.json` 防数值设置被冲回默认。实测 10s 出流：`warning` 111 字节、`info` 4,214 字节（含 `Input #0` 与每秒统计，用于判断源状态）。页面标签「转码日志级别」以过 T4-50 技术栈断言。
-- **0.6.0 发版口径**：**不出 0.5.4**；上述安装简化 + 系统页 + 频道 ID B 档 + 转码日志级别合并为 **0.6.0 一次发**；当前 VERSION 未 bump、未打 tag，正式发布仍是 0.5.2。
+- **0.6.0 发版（2026-12-13，缺失版本 0.5.4 不存在）**：上述安装简化 + 系统页 + 频道 ID B 档 + 转码日志级别 + P2 能力（fMP4/按需转码/响度/缩略图雪碧图/源预检/源池）合并为 **0.6.0 一次发**；VERSION 0.6.0、tag `v0.6.0`，标准版包 **277,071 字节 / 131 条目**、sha256 `87b0587c…ac03d3b`；发版验收：新装 PASS=8 WARN=0、0.5.3→0.6.0 升级 PASS=21 WARN=3、回滚 PASS=10、`--no-site` PASS=17 WARN=4；core **794 passed / 0 failed**。
 - **私有目录重排 + 公开仓库本地导出（2026-12-10）**：公开仓库导出到 `tva-live-transcoder`（全新历史，首个提交 `ce0992d`、103 文件；公开树 core 573 passed / 0 failed，可构建标准包，包内无插件/密钥），**待推送 GitHub**；商用插件仓库与其工具、密钥、测试不进公开仓。0.5.x 产物 sha/tag 与许可口径不变。
 - **仍未闭环**：C8/C9/C10 打磨项（编号 T4-65/66/67，题目与验收点待给）、C13 ABR 发布 URL 改 `master.m3u8`（下一步提交）+ Linux 真实双档出流未验。C3 保留期（`T4-60`，`43ae6a2`）、C6 0 字节快照（`a547aa1`）、C7 failover 频道级（`0b841c2`）、T4-49 GPU 设备探测与 T4-68 `/health` 200/503（`bf457de`）已闭环；T4-35 其余部分（命名/默认路径/image2/profile 下拉/单码率 `playlist.m3u8`/ABR 主从）已由 `0d533bb` + `3b24b9b` + `8a66f80` + `53ed74b` 落地。
 - legacy 插件适配、cgroups 资源限制未实现。

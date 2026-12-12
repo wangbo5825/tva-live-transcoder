@@ -2041,7 +2041,7 @@ live-transcoder/
 
 ### 9.4 版本号规则
 
-- 版本文件：`live-transcoder/VERSION`，当前 `0.5.2`；采用 **SemVer `MAJOR.MINOR.PATCH`**。
+- 版本文件：`live-transcoder/VERSION`，当前 `0.6.0`；采用 **SemVer `MAJOR.MINOR.PATCH`**。
 - 阶段：`0.x` 为开发期（允许接口调整）；`1.0.0` 为第一个稳定版；`1.x` 内保持向后兼容。
 - 递增：修 bug / 兼容补丁 → PATCH；新增功能且兼容 → MINOR；破坏性变更或需人工迁移 → MAJOR，并在升级说明中写迁移步骤。
 - **版本历史**：
@@ -2053,9 +2053,11 @@ live-transcoder/
   - `0.5.0`（2026-12-10）：标准版 + 商用插件包（插件签名安装器与 CLI `1c7a52c`、插件管理页 `998e8e5`、插件包构建与标准版发行 `420a8c0`）；已发布，tag `v0.5.0` → `2785d62`——标准版 `live-transcoder-0.5.0-linux-x86_64.tar.gz`（223,340 字节 / 118 条目，sha256 `10111f11…36cfa`，`MANIFEST edition: standard`）；商用插件包由私有仓另行分发；真跑：标准版装完即用、上传插件→重启→激活、卸载回标准版、负例 `hash_mismatch`；测试 core 530（商用插件测试不在公开仓）。0.4.0 及更早包/tag 冻结。
   - `0.5.1`（2026-12-10）：`HttpKernel` knownPath 补 `/` 与 `/channels/<name>`（修 `/admin`、频道详情 404）、`install-service.sh` enable 后 `systemctl start`；已发布，tag `v0.5.1` → `0cb5cca`；社区服务器复验六项全过、升级 PASS=17 WARN=3 FAIL=0；公开树 core 535/0。
   - `0.5.2`（2026-12-10）：FIX-3 `install-site.sh` 可选 `--manage-allow`/`--access-rules-file` 注入 `/admin*` 访问控制（非白名单 403）、FIX-4 `verify.sh` 非 root 降级 WARN、FIX-5 注释统一 `/api/v1/health`、FIX-6 favicon data URI、`upgrade.sh` 升级/回滚同步替换 `install/`（**已装机器升级后 install/ 同步刷新**）；已发布，tag `v0.5.2` → `71a4323`——标准版 `live-transcoder-0.5.2-linux-x86_64.tar.gz`（224,230 字节 / 118 条目，sha256 `d4397eb7…59e136`）；测试 core 538（商用插件测试不在公开仓）。0.5.1 及更早包/tag 冻结。
-- 升级与回滚以 `VERSION` + manifest 为准：正常升级只允许版本递增；回滚恢复备份时的版本号与代码/状态库，不“就地降级”。与人沟通回滚目标时用完整版本号（如 `0.5.2`）。
+  - `0.5.3`（早于 0.6.0）：FIX-4 收口（`verify.sh` 非 root 目录检查改 WARN/SKIP）、站点片段注释按是否启用访问控制区分；已发布，tag `v0.5.3` → `62214da`——标准版 `live-transcoder-0.5.3-linux-x86_64.tar.gz`（224,650 字节 / 118 条目，sha256 `68bab7f6…a6176769`）；测试 core 538。取代 0.5.2，社区服务器运行在 0.5.3。
+  - `0.6.0`（2026-12-13）：安装简化（零参数 `install.sh`、可选托管与直接启停、`--no-site` 不误判回滚）、系统页 5.8、频道 ID B 档、转码日志级别、P2 能力（fMP4、按需转码、响度归一化、缩略图/雪碧图与源预检、源池）、shared 多子系统支持；已发布，tag `v0.6.0`——标准版 `live-transcoder-0.6.0-linux-x86_64.tar.gz`（**277,071 字节 / 131 条目**，sha256 `87b0587c2fd72f7a5bf649cb6697491b5b8c269b56222f049f1c09aabac03d3b`，`MANIFEST edition: standard`）；测试 core **794**；发版验收：新装 PASS=8、0.5.3→0.6.0 升级 PASS=21 WARN=3、回滚 PASS=10、`--no-site` PASS=17 WARN=4。**未实现/实验性**：LL-HLS（ffmpeg 无低延迟参数）、multi-pass（实验性、默认关闭）、按客户端能力选档。0.5.3 及更早包/tag 冻结。
+- 升级与回滚以 `VERSION` + manifest 为准：正常升级只允许版本递增；回滚恢复备份时的版本号与代码/状态库，不“就地降级”。与人沟通回滚目标时用完整版本号（如 `0.5.3`）。
 - 发布流程：改代码 → 递增 `VERSION` → 更新 manifest/迁移说明 → `upgrade.sh --check` → 冒烟 → 发布。
-- **版本形态（标准版/商用插件）**：许可、功能矩阵、分发与额度口径见 [11-editions.md](11-editions.md)（唯一准据）；`0.5.2` 已发布（tag `v0.5.2` → `71a4323`）：**公开仓只发标准版**；商用能力与授权由私有仓的商用插件另行分发（版本、校验值与安装细节不在公开文档）；标准版装完即用、无授权门禁。0.5.2 起同源升级/回滚会同步刷新 `install/` 脚本。剩余 T6-08 公开仓库推送、T6-14/15 后续。
+- **版本形态（标准版/商用插件）**：许可、功能矩阵、分发与额度口径见 [11-editions.md](11-editions.md)（唯一准据）；`0.6.0` 已发布（tag `v0.6.0`，2026-12-13）：**公开仓只发标准版**；商用能力与授权由私有仓的商用插件另行分发（版本、校验值与安装细节不在公开文档）；标准版装完即用、无授权门禁。同源升级/回滚会同步刷新 `install/` 脚本。剩余 T6-08 公开仓库推送、T6-14/15 后续。
 
 新增安装步骤（`shared/install/`）：`install-runtime.sh` 安装 PHP/扩展/ffmpeg 等运行时；`uninstall.sh` 卸载服务与目录；`upgrade.sh` 见 9.3。
 

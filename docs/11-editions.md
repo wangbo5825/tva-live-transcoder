@@ -1,6 +1,6 @@
 # 11 版本与许可：标准版 + 商用插件
 
-> 状态：**0.5.2 已发布（2026-12-10，tag `v0.5.2` → `71a4323`）**——标准版 `224,230 字节 / 118 条目 / sha256 d4397eb7…59e136`；测试 core 538。**0.6.0 计划内功能已交付、发版验证中**（2026-12-13；VERSION 未 bump、未打 tag、包与 sha 待发布后回填）：fMP4、按需转码、响度归一化、缩略图/雪碧图与源预检、安装简化、系统页 5.8、频道 ID B 档、转码日志级别；测试 core **786**。**未实现/实验性**：LL-HLS（ffmpeg 8.0.1 无低延迟参数）、multi-pass（实验性、默认关闭、不计入发布点）、按客户端能力选档。`0.5.1` 及更早的包/tag 冻结。
+> 状态：**0.6.0 已发布（2026-12-13，tag `v0.6.0`）**——标准版 `live-transcoder-0.6.0-linux-x86_64.tar.gz`，`277,071 字节 / 131 条目 / sha256 87b0587c2fd72f7a5bf649cb6697491b5b8c269b56222f049f1c09aabac03d3b`；测试 core **794**。上一版 0.5.3 已由 0.6.0 取代（tag `v0.5.3` → `62214da`）。**0.6.0 未实现/实验性**：LL-HLS（ffmpeg 8.0.1 无低延迟参数）、multi-pass（实验性、默认关闭、不计入发布点）、按客户端能力选档（依赖多档输出，ABR 属商用插件，一期不做）。`0.5.3` 及更早的包/tag 冻结。
 > **分发形态**：公开仓只发**标准版**；商用能力与授权由私有仓的**商用插件**另行分发（安装包、版本与校验值不在公开文档）。标准版不含授权门禁，装完即用。
 > 许可模式：负责人拍板的 **A 案**——非商用源码许可（标准版）+ 商业许可（商用插件）。
 > 本文件是**版本差异的唯一准据**；其它文档只引用，不重复细节。
@@ -118,10 +118,11 @@
 - **标准版**：`live-transcoder-<ver>-linux-x86_64.tar.gz`（0.5.0 起不再以 `-community` 作为对外名；0.4.0 已发布的 `-community` 包保留名称）。
 - **商用插件包与商用整包**：由私有仓构建与分发，公开文档不记录包名、大小与校验值。
 
-**当前 0.5.2 产物（已发布，tag `v0.5.2` → `71a4323`）**：
+**当前 0.6.0 产物（已发布，tag `v0.6.0`，2026-12-13）**：
 
-- 标准版：`live-transcoder-0.5.2-linux-x86_64.tar.gz`，**224,230 字节 / 118 条目**，sha256 `d4397eb7068d9524300588a48beb8c6a0e5ed1f30547f3667b241c3e6159e136`，`MANIFEST edition: standard`，包内无 `plugins/`、无授权代码、无密钥文件；`install-site.sh` 支持可选 `--manage-allow`/`--access-rules-file` 注入 `/admin*` 访问控制。
-- 历史：0.5.1（`0cb5cca`，`/admin` 与频道详情 404、安装后启动 daemon 修复）、0.5.0（`v0.5.0` → `2785d62`，223,340/118/sha `10111f11…36cfa`）、0.4.0（`v0.4.0` → `a212fdb`，217,253/115/sha `fdb725dd…0101c8`）。
+- 标准版：`live-transcoder-0.6.0-linux-x86_64.tar.gz`，**277,071 字节 / 131 条目**，sha256 `87b0587c2fd72f7a5bf649cb6697491b5b8c269b56222f049f1c09aabac03d3b`，`MANIFEST edition: standard`（`files 109`），包内无 `plugins/`、无 `maintain/`、无 `*.pem`/`*.key`/`*.tpkg`、无授权代码。
+- 发布验收（Chief 实跑）：全新安装（含站点，端口 18743）rc=0、`VERSION 0.6.0`、服务 active+enabled、`/health` 200、`/admin` 200、`verify --strict-health` 汇总 **PASS=8 WARN=0 FAIL=0**；0.5.3 → 0.6.0 升级汇总 **PASS=21 WARN=3 FAIL=0**（「升级完成，新版本 0.6.0」）、回滚 **PASS=10 FAIL=0**（回到 0.5.3）；`--no-site` 安装升级汇总 **PASS=17 WARN=4 FAIL=0**（健康步骤 SKIP，不自动回滚）。
+- 历史：0.5.3（`v0.5.3` → `62214da`，224,650/118/sha `68bab7f6…a6176769`：FIX-4 非 root 跑 `verify.sh` 的目录检查改 WARN/SKIP、站点片段注释按是否启用访问控制区分）、0.5.2（`v0.5.2` → `71a4323`，224,230/118/sha `d4397eb7…59e136`）、0.5.1（`0cb5cca`，`/admin` 与频道详情 404、安装后启动 daemon 修复）、0.5.0（`v0.5.0` → `2785d62`，223,340/118/sha `10111f11…36cfa`）、0.4.0（`v0.4.0` → `a212fdb`，217,253/115/sha `fdb725dd…0101c8`）。0.5.3 及更早包/tag 冻结。
 
 ### 3.2 安装行为
 
@@ -130,7 +131,9 @@
 - **卸载插件**：保留插件配置与授权状态；重启后回到标准版行为。
 - **升级**：标准版与商用插件独立升级；插件声明所需标准版最低版本，不匹配拒绝安装；升级插件不改变标准版 `VERSION`；`upgrade.sh` 的代码目录含 `plugins`，回滚时备份/旧目录无 `plugins` 则移除升级装入的插件（`a212fdb`）。
 - **兼容**：`config/`、`var/`、发布目录与状态库在标准版↔商用插件之间保持兼容。
-- **0.6.0 安装简化（已实现，未发版；`7c3593f`/`4af6d25`/`d092269`）**：`shared/install/install.sh` **零参数即可标准安装**（`sudo ./install/install.sh`；subsystem 从包目录推断，prefix/端口/PHP 自动），串起环境检查→初始化→运行时→服务→站点→健康检查；完整安装默认仍用 root（系统目录、systemd、站点重载），非 root 只允许 `--check`，`--dry-run` 无副作用。**不强制 systemd**：`--supervisor auto|systemd|systemd-user|none`；`bin/start.sh`/`stop.sh`/`status.sh` 直接启停（不要求 root，要求前缀与 `var/` 可写），`install-service.sh`/`uninstall-service.sh` 作为可选服务安装/删除；**unit 开机自启**（`WantedBy=` 修复）与**停机后立即可重启**（同主机原 pid 已退出时租约立即接管）已真跑验证。`systemd-user` 缺真机环境、服务收 TERM 偶发 SEGV（无碍重启，租约接管兜底）列待验证。
+- **0.6.0 安装简化（已发布；`7c3593f`/`4af6d25`/`d092269`/`42a8ebe`）**：`shared/install/install.sh` **零参数即可标准安装**（`sudo ./install/install.sh`；subsystem 从包目录推断，prefix/端口/PHP 自动），串起环境检查→初始化→运行时→服务→站点→健康检查；完整安装默认仍用 root（系统目录、systemd、站点重载），非 root 只允许 `--check`，`--dry-run` 无副作用。**不强制 systemd**：`--supervisor auto|systemd|systemd-user|none`；`bin/start.sh`/`stop.sh`/`status.sh` 直接启停（不要求 root，要求前缀与 `var/` 可写），`install-service.sh`/`uninstall-service.sh` 作为可选服务安装/删除；**unit 开机自启**（`WantedBy=` 修复）与**停机后立即可重启**（同主机原 pid 已退出时租约立即接管）已真跑验证。**`--no-site` 安装/升级不再被健康检查误判为失败并自动回滚**（`42a8ebe`：健康步骤 SKIP，不自动回滚）。`systemd-user` 缺真机环境、服务收 TERM 偶发 SEGV（无碍重启，租约接管兜底）列待验证。
+- **0.6.0 验证状态（Chief 实跑）**：全新安装（含站点）`PASS=8 WARN=0 FAIL=0`；0.5.3 → 0.6.0 升级 `PASS=21 WARN=3 FAIL=0`，回滚 `PASS=10 FAIL=0`；`--no-site` 安装升级 `PASS=17 WARN=4 FAIL=0`；公开树 core **794 passed / 0 failed**（WSL）。
+- **0.5.3 验证状态**：`verify.sh` 非 root 执行时目录检查改 WARN/SKIP（不再误判 FAIL）、站点片段注释按是否启用访问控制区分；`v0.5.3` → `62214da`，标准版 224,650/118/sha `68bab7f6…a6176769`；公开树 core 538（合并 0.5.2 后未变）。
 - **0.5.2 验证状态（服务器复验 + 公开树测试）**：0.5.1 在社区服务器复验六项全过、升级 PASS=17 WARN=3 FAIL=0；0.5.2 修 `/admin` 与频道详情 404、`install-service.sh` enable 后 `systemctl start`、`install-site.sh --manage-allow/--access-rules-file`（非白名单 `/admin*` 403）、`verify.sh` 非 root 降级 WARN、favicon data URI；`upgrade.sh` 升级/回滚同步替换 `install/`；公开树 core **538 passed / 0 failed**。
 - **0.5.0 验证状态（历史）**：标准版新装无授权门禁；安装商用插件后需激活才能使用商用能力；卸载插件回标准版。
 
@@ -160,7 +163,7 @@ tva-live-transcoder/
 - 授权专有文档（10-license）与商用插件自身文档；
 - 本地运行数据、验证产物、打包产物。
 
-**边界规则**：公开树 core 测试 **786 passed / 0 failed**（2026-12-13，0.6.0 功能完成后；实现方 WSL 实跑、Chief 通报）；从公开树可构建标准包，包内无插件/密钥；许可文本已经法务审核（2026-12-10），版权方为**北京雅视互动科技有限公司**，公开 README、`LICENSE`、`CLA.md` 均为已审核版本。
+**边界规则**：公开树 core 测试 **794 passed / 0 failed**（2026-12-13，0.6.0 发版验收；Chief WSL 实跑确认）；从公开树可构建标准包，包内无插件/密钥；许可文本已经法务审核（2026-12-10），版权方为**北京雅视互动科技有限公司**，公开 README、`LICENSE`、`CLA.md` 均为已审核版本。
 
 ## 4. 标准版限制的声明口径
 
@@ -223,12 +226,12 @@ tva-live-transcoder/
 | T6-13 | **插件管理页**（**已实现**，`998e8e5`，0.5.0）：后台「插件」页完成上传/列表/卸载/重启提示；列表显示插件名、版本、所需 core 版本、签名校验状态；卸载提示保留授权与配置；重启后回到标准版行为 | T6-12、T6-09 | 已完成（0.5.0 真跑） |
 | T6-14 | **多插件冲突规则与依赖声明（后续）**：路由/控制动作/能力键注册冲突拒绝；插件依赖声明与安装顺序校验；缺依赖/冲突时拒绝安装并给明确错误 | T6-09 | 未实现 |
 | T6-15 | **共享授权基础插件（后续）**：多个商用插件复用同一授权基础能力 | T6-14、T6-12 | 未实现 |
-| T6-16 | **一键安装脚本**（**已实现**，`7c3593f` + `d092269`，0.6.0 未发版）：`install.sh` 零参数标准安装、`--check/--dry-run`、非 root 打印 sudo、INSTALL.md 一条命令 + 手动备选 | T4-08、T4-09、T4-73 | 已完成（WSL 干净前缀）：零参数 rc=0、`PASS=8 FAIL=0`、service active/enabled、`/health` 200；`--no-site` 不假 FAIL；`--supervisor none --run-as` 非 root 启停正常 |
-| T6-17 | **可选托管与直接启停**（**已实现**，`4af6d25` + `d092269`，0.6.0 未发版）：`bin/start.sh|stop.sh|status.sh`、`install-service.sh --supervisor systemd\|systemd-user\|none`、独立 `uninstall-service.sh`、`install.sh --supervisor auto` 与 `--run-as` | T6-16、T4-08 | 已完成（真跑）：`none` 直接启停、unit 开机自启、停机后立即可重启（租约接管）；`systemd-user` 缺真机环境 |
+| T6-16 | **一键安装脚本**（**已实现**，`7c3593f` + `d092269`)：`install.sh` 零参数标准安装、`--check/--dry-run`、非 root 打印 sudo、INSTALL.md 一条命令 + 手动备选 | T4-08、T4-09、T4-73 | 已完成（WSL 干净前缀）：零参数 rc=0、`PASS=8 FAIL=0`、service active/enabled、`/health` 200；`--no-site` 不假 FAIL；`--supervisor none --run-as` 非 root 启停正常 |
+| T6-17 | **可选托管与直接启停**（**已实现**，`4af6d25` + `d092269`)：`bin/start.sh|stop.sh|status.sh`、`install-service.sh --supervisor systemd\|systemd-user\|none`、独立 `uninstall-service.sh`、`install.sh --supervisor auto` 与 `--run-as` | T6-16、T4-08 | 已完成（真跑）：`none` 直接启停、unit 开机自启、停机后立即可重启（租约接管）；`systemd-user` 缺真机环境 |
 | T6-10 | **Phase 1.5 前端置灰细化**（**已实现**，`d28feb9`）：`app.js` 读取 `data-caps`，GPU 厂商/编码器按 locked 输出 `disabled +（商用版）`，图片水印按钮禁用，频道编辑页追加 ABR/多输入禁用卡片；点击提示一次，`title` 一行说明 | T6-05、T6-06 | 已完成（代码核对）：置灰控件与卡片带「商用版」标签与 `disabled`；点击只出一次 2.6s 轻提示；未在浏览器逐项走查 |
 | T6-11 | **商用插件测试套件独立**（**已实现**，`81a11df`）：商用断言拆到私有仓插件测试；标准版 `tests/run.php` 在无插件时独立全绿 | T6-05 | 已完成：标准版测试可独立运行，不依赖商用插件 |
 
-> T6-05/T6-06 于 Phase 1 完成；T6-07/T6-10 于 Phase 1.5（`d28feb9`）完成；T6-11 于 `81a11df` 完成；T6-01~04 于 0.6.0 落地（`b443f0e`/`3df2cde`/`7d45184`），其中 **LL-HLS 未实现、multi-pass 实验性**。**0.5.2 已于 2026-12-10 发布（tag `v0.5.2` → `71a4323`）**；`0.5.1` 及更早包/tag 冻结。**0.6.0 功能完成、发版验证中（2026-12-13）**。标准版测试数：0.5.2 时 538 → 0.6.0 中间态 642 → **786（功能完成后）**。
+> T6-05/T6-06 于 Phase 1 完成；T6-07/T6-10 于 Phase 1.5（`d28feb9`）完成；T6-11 于 `81a11df` 完成；T6-01~04 于 0.6.0 落地（`b443f0e`/`3df2cde`/`7d45184`），其中 **LL-HLS 未实现、multi-pass 实验性**。**0.6.0 已于 2026-12-13 发布（tag `v0.6.0`）**，取代 0.5.3（`v0.5.3` → `62214da`）；`0.5.3` 及更早包/tag 冻结。标准版测试数：0.5.2 538 → 0.6.0 中间态 642/701/707/730/743/786 → **794（发版验收）**。
 
 ## 7. 决策记录
 
@@ -246,4 +249,5 @@ tva-live-transcoder/
 - 2026-12-10：**0.5.2 发布**（tag `v0.5.2` → `71a4323`）：FIX-3 站点片段可选注入 `/admin*` 访问控制、FIX-4 verify 非 root 降级 WARN、FIX-5 注释统一 `/api/v1/health`、FIX-6 favicon data URI、`upgrade.sh` 升级/回滚同步替换 `install/`；标准版 `224,230/118/sha d4397eb7…59e136`，测试 core 538；0.5.1 及更早包/tag 冻结。
 - 2026-12-11：**0.6.0 安装简化完成（未发版）**：零参数 `install.sh`、直接启停与 supervisor、安装/租约修复（unit 开机自启、装完等健康 200、`--no-site` 非 strict、`--run-as` chown、停机后同主机 pid 退出即接管租约）；测试 core 539。
 - 2026-12-12：**0.6.0 继续（未发版）**：系统页 5.8（工具路径、诊断、转码能力、GPU 卡）、频道 ID B 档、转码日志级别；测试 core 642。`systemd-user` 缺真机、服务收 TERM 偶发 SEGV 列待验证。
-- 2026-12-13：**0.6.0 计划内功能已交付、发版验证中**（VERSION/tag/包未出）。落地：fMP4（`b443f0e`）、按需转码（`7d45184`）、响度归一化（`b443f0e`）、缩略图/雪碧图与源预检（`3df2cde`）、源池（`581a08b`）、安装收尾与 shared 多子系统（`c529d79`/`097342a`/`a508882`）；标准版 core **786**（实现方 WSL 实跑）。**限制（如实登记）**：LL-HLS 未实现（ffmpeg 8.0.1 无 `-hls_part` 等参数）；multi-pass 实验性（约半数末帧 2pass 收敛失败、退出码 187、产物完整），默认关闭、不计入发布点；按客户端能力选档未实现；雪碧图启动时生成一次、管理台无入口；按需转码冷启动可能先拿旧 playlist、依赖访问日志可读、旧站点片段需重装才有 `log`。
+- （2026-12-10）：**0.5.3 发布**（tag `v0.5.3` → `62214da`）：标准版 `224,650 字节 / 118 条目 / sha256 68bab7f6adc95032c5bee1b3475ccb4db4c2baa8a185f9256b041675a6176769`；FIX-4 非 root 跑 `verify.sh` 时目录检查改 WARN/SKIP、站点片段注释按是否启用访问控制区分；取代 0.5.2，社区服务器运行在 0.5.3。
+- 2026-12-13：**0.6.0 已发布**（tag `v0.6.0`，VERSION 0.6.0）。落地：fMP4（`b443f0e`）、按需转码（`7d45184`）、响度归一化（`b443f0e`）、缩略图/雪碧图与源预检（`3df2cde`）、源池（`581a08b`）、安装收尾与 shared 多子系统（`c529d79`/`097342a`/`a508882`/`42a8ebe`）、插件与时序能力（`b32076e`/`a52fd8e`/`989fc8f`/`324b3bc`）、测试密钥（`e350d2f`/`99b5754`）；标准版 `live-transcoder-0.6.0-linux-x86_64.tar.gz` **277,071 字节 / 131 条目**、sha256 `87b0587c…ac03d3b`、`MANIFEST edition: standard`（files 109）；core **794 passed / 0 failed**（WSL 实跑，Chief 复跑）；新装 PASS=8、0.5.3→0.6.0 升级 PASS=21 WARN=3、回滚 PASS=10、`--no-site` PASS=17 WARN=4。**限制（如实登记）**：LL-HLS 未实现（ffmpeg 8.0.1 无 `-hls_part` 等参数）；multi-pass 实验性（约半数末帧 2pass 收敛失败、退出码 187、产物完整），默认关闭、不计入发布点；按客户端能力选档未实现（依赖多档输出，ABR 属商用插件，一期不做）；雪碧图启动时生成一次、管理台无入口；按需转码冷启动可能先拿旧 playlist、依赖访问日志可读、旧站点片段需重装才有 `log`；`systemd-user` 缺真机、服务收 TERM 偶发 SEGV。
