@@ -94,6 +94,63 @@ $scheduler->every('cleanup.events', 3600, static fn () => $store->pruneEvents(\S
 $scheduler->every('cleanup.aggregates', 3600, static fn () => $store->pruneHealthAggregates(7776000), true);
 $scheduler->every('cleanup.incidents', 3600, static fn () => $store->pruneIncidents(2592000, 50), true);
 $scheduler->every('storage.hot', 5, static fn () => $cleanup->enforceQuota(), true);
+// T3-02/T3-06：源池体检——非当前源在预算内探测，状态变化写事件（不切换，切换由 reconcile 决策）。
+$sourceLoader = new \Streaming\Kernel\ConfigLoader();
+$scheduler->every('source.probe', 30, static function () use ($store, $config, $sourceLoader, $log): void {
+    $budget = (int)($config['runtime']['source_probe_budget_ms'] ?? 2000);
+    $leaseTtlMs = (int)($config['runtime']['lease_ttl'] ?? 5) * 1000;
+    $budget = max(200, min($budget, (int)($leaseTtlMs / 2)));
+    $manager = new \Streaming\Kernel\SourceManager($store);
+    $deadline = microtime(true) + $budget / 1000;
+    foreach (glob(rtrim($config['paths']['tvlist'], '/\\') . '/*.tvlist') ?: [] as $file) {
+        if (microtime(true) >= $deadline) {
+            break;
+        }
+        $name = basename($file, '.tvlist');
+        try {
+            $channelConfig = $sourceLoader->loadFile($file);
+        } catch (\Throwable $e) {
+            continue;
+        }
+        $sources = $manager->sync($name, $channelConfig);
+        if (count($sources) < 2) {
+            continue;
+        }
+        $active = $manager->active($name);
+        $activeId = (int)($active['id'] ?? 0);
+        foreach ($sources as $source) {
+            if (microtime(true) >= $deadline) {
+                break;
+            }
+            if ((int)$source['id'] === $activeId || (int)($source['disabled'] ?? 0) === 1) {
+                continue;
+            }
+            // 退避期内的源不重复探测；抑制窗口到期后才重探（成功即解除抑制，可回切）。
+            if ((int)($source['next_retry_at'] ?? 0) > time()) {
+                continue;
+            }
+            $before = (string)($source['last_state'] ?? 'UNKNOWN');
+            $remaining = (int)round(($deadline - microtime(true)) * 1000);
+            if ($remaining < 50) {
+                break;
+            }
+            $result = $manager->probeSource($source, $remaining);
+            $after = $result['ok'] ? ($result['skipped'] ? 'SKIPPED' : 'HEALTHY') : 'DEAD';
+            if ($before !== $after) {
+                $store->addEvent(
+                    null,
+                    $name,
+                    $result['ok'] ? 'source.recovered' : 'source.dead',
+                    $before,
+                    $after,
+                    $result['protocol'],
+                    'ms=' . $result['ms'] . ($result['reason'] !== '' ? ' reason=' . $result['reason'] : '')
+                );
+                $log('info', 'source.' . ($result['ok'] ? 'recovered' : 'dead') . ' ' . $name . ' ' . $result['protocol'] . ' ms=' . $result['ms']);
+            }
+        }
+    }
+}, true);
 // T3-04：孤儿进程回收——本安装目录下未被任务表跟踪的转码进程，身份复核后终止。
 $scheduler->every('cleanup.orphans', 60, static function () use ($store, $config, $log): void {
     $tracked = [];

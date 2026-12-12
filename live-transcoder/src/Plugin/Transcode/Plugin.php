@@ -379,6 +379,8 @@ final class Plugin implements PluginInterface
             $this->rejectUnknownKeys($item, [
                 'kind', 'url', 'path', 'priority', 'role', 'format', 'loop',
                 'rtspTransport', 'bufferSize', 'timeout', 'failover', 'failoverMode', 'test', 'streams',
+                // 运行时注入（源池接管），tvlist 手写值会被覆盖，仅用于计划标签。
+                'sourceId', 'sourceState',
             ], "inputs.{$index}", $errors);
             $kind = strtolower(trim((string)($item['kind'] ?? 'url')));
             if (!in_array($kind, ['url', 'test'], true)) {
@@ -477,6 +479,9 @@ final class Plugin implements PluginInterface
                 'timeout' => $readTimeout,
                 'failover' => $failover,
                 'streams' => $streams,
+                // 运行时源池注入（tvlist 手写无效）：用于计划标签与任务 active_source_id。
+                'sourceId' => (int)($item['sourceId'] ?? 0),
+                'sourceState' => (string)($item['sourceState'] ?? ''),
             ];
         }
         return $inputs;
@@ -1010,7 +1015,7 @@ final class Plugin implements PluginInterface
                 'failoverMode' => (string)($input['failover'] ?? 'none'),
                 'output' => implode(',', $names),
                 'profile' => (string)$profile['reference'],
-                'sourceId' => '0',
+                'sourceId' => (string)($input['sourceId'] ?? '0'),
                 'mergeUnit' => $mergeKey,
                 'gpuMode' => $gpuMode,
                 'gpuVendor' => $gpuVendor,

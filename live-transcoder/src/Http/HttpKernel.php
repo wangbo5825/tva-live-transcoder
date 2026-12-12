@@ -1128,6 +1128,7 @@ final class HttpKernel
 
         if ($resource === 'sources') {
             $info = $this->configInfo($name);
+            $info['name'] = $name;
             $this->json(['ok' => true, 'data' => ['channel' => $name, 'sources' => $this->sourcesPayload($info)]]);
             return;
         }
@@ -1198,7 +1199,7 @@ final class HttpKernel
             ],
             'events' => $this->store->listEvents($name, 50),
             'runs' => $this->store->listRuns($name, 50),
-            'sources' => $this->sourcesPayload($info),
+            'sources' => $this->sourcesPayload(['name' => $name] + $info),
             'outputs' => $this->outputsPayload($name, $info),
             'logs' => $this->logsPayload($name),
             'previews' => $this->previewsPayload($name),
@@ -2262,6 +2263,51 @@ final class HttpKernel
      */
     private function sourcesPayload(array $info): array
     {
+        $name = (string)($info['name'] ?? '');
+        $pool = $name === '' ? [] : $this->store->listSources($name);
+        if ($pool === []) {
+            return $this->sourcesFromConfig($info);
+        }
+        $sources = [];
+        $active = $name === '' ? null : $this->store->activeSource($name);
+        $activeId = (int)($active['id'] ?? 0);
+        foreach ($pool as $row) {
+            $id = (int)($row['id'] ?? 0);
+            $state = (string)($row['last_state'] ?? 'UNKNOWN');
+            if ($id === $activeId) {
+                $state = $state === 'DEAD' ? 'DEAD' : 'ACTIVE';
+            }
+            $sources[] = [
+                'id' => 's' . $id,
+                'source_id' => $id,
+                'url' => (string)($row['url'] ?? ''),
+                'role' => $id === $activeId ? '当前源' : '备源',
+                'proto' => (string)($row['last_protocol'] ?? 'auto'),
+                'priority' => (int)($row['priority'] ?? 0),
+                'ordinal' => (int)($row['ordinal'] ?? 0),
+                'state' => $state,
+                'probe' => (int)($row['last_probe_at'] ?? 0) > 0
+                    ? (($row['last_state'] ?? '') === 'HEALTHY' ? '通过' : '失败')
+                    : '—',
+                'probe_ms' => isset($row['probe_ms']) ? (int)$row['probe_ms'] : null,
+                'failures' => (int)($row['fail_count'] ?? 0),
+                'suppress_until' => isset($row['suppress_until']) ? (int)$row['suppress_until'] : null,
+                'next_retry_at' => isset($row['next_retry_at']) ? (int)$row['next_retry_at'] : null,
+                'reason' => (string)($row['last_reason'] ?? ''),
+                'disabled' => (int)($row['disabled'] ?? 0) === 1,
+            ];
+        }
+        return $sources;
+    }
+
+    /**
+     * 源池尚未同步（频道从未 reconcile）时的兜底：按配置顺序展示。
+     *
+     * @param array<string,mixed> $info
+     * @return list<array<string,mixed>>
+     */
+    private function sourcesFromConfig(array $info): array
+    {
         $sources = [];
         $inputs = is_array($info['inputs'] ?? null) ? $info['inputs'] : [];
         foreach ($inputs as $index => $input) {
@@ -2270,14 +2316,20 @@ final class HttpKernel
             }
             $sources[] = [
                 'id' => 's' . ($index + 1),
+                'source_id' => $index + 1,
                 'url' => (string)($input['url'] ?? ''),
                 'role' => $index === 0 ? '主源' : '备源',
                 'proto' => (string)($input['protocol'] ?? $input['format'] ?? 'auto'),
-                'priority' => 100 - $index * 10,
-                'state' => $index === 0 ? 'HEALTHY' : 'UNKNOWN',
+                'priority' => (int)($input['priority'] ?? (100 - $index * 10)),
+                'ordinal' => (int)($input['ordinal'] ?? $index),
+                'state' => $index === 0 ? 'UNKNOWN' : 'UNKNOWN',
                 'probe' => '—',
                 'probe_ms' => null,
                 'failures' => 0,
+                'suppress_until' => null,
+                'next_retry_at' => null,
+                'reason' => '',
+                'disabled' => false,
             ];
         }
         return $sources;

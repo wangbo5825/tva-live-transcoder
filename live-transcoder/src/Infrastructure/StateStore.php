@@ -266,6 +266,7 @@ final class StateStore
             'storage_type', 'storage_max_bytes', 'segment_duration', 'preview_interval',
             'quality_state', 'quality_metric', 'quality_value', 'quality_threshold',
             'quality_factor', 'quality_updated_at', 'quality_high', 'quality_low',
+            'active_source_id', 'failover_count', 'source_down_since',
         ];
         $sets = [];
         $params = [':id' => $id, ':now' => $this->now()];
@@ -771,6 +772,129 @@ final class StateStore
             ':detail' => $detail,
             ':now' => $this->now(),
         ]);
+    }
+
+    /**
+     * 源池同步（T3-02）：按 (channel,url) 幂等写入配置里的源；配置中已移除的源一并删除。
+     *
+     * @param list<array{url:string,priority?:int,ordinal?:int,disabled?:bool}> $sources
+     */
+    public function syncSources(string $channel, array $sources): void
+    {
+        $keep = [];
+        $upsert = $this->pdo->prepare(
+            'INSERT INTO source_pool (channel, url, priority, ordinal, disabled, last_state, last_reason)
+             VALUES (:channel, :url, :priority, :ordinal, :disabled, :state, :reason)
+             ON CONFLICT(channel, url) DO UPDATE SET
+                priority = excluded.priority,
+                ordinal = excluded.ordinal,
+                disabled = excluded.disabled'
+        );
+        foreach ($sources as $source) {
+            $url = trim((string)($source['url'] ?? ''));
+            if ($url === '') {
+                continue;
+            }
+            $keep[$url] = true;
+            $upsert->execute([
+                ':channel' => $channel,
+                ':url' => $url,
+                ':priority' => (int)($source['priority'] ?? 0),
+                ':ordinal' => (int)($source['ordinal'] ?? 0),
+                ':disabled' => !empty($source['disabled']) ? 1 : 0,
+                ':state' => 'UNKNOWN',
+                ':reason' => null,
+            ]);
+        }
+        $rows = $this->pdo->prepare('SELECT id, url FROM source_pool WHERE channel = :channel');
+        $rows->execute([':channel' => $channel]);
+        $delete = $this->pdo->prepare('DELETE FROM source_pool WHERE id = :id');
+        foreach ($rows->fetchAll() as $row) {
+            if (!isset($keep[(string)$row['url']])) {
+                $delete->execute([':id' => (int)$row['id']]);
+            }
+        }
+    }
+
+    /** @return list<array<string,mixed>> */
+    public function listSources(string $channel): array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT * FROM source_pool WHERE channel = :channel ORDER BY priority DESC, ordinal ASC, id ASC'
+        );
+        $stmt->execute([':channel' => $channel]);
+        return $stmt->fetchAll();
+    }
+
+    public function getSource(int $id): ?array
+    {
+        $stmt = $this->pdo->prepare('SELECT * FROM source_pool WHERE id = :id');
+        $stmt->execute([':id' => $id]);
+        $row = $stmt->fetch();
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * 更新源状态（探测结果/抑制/退避）。
+     *
+     * @param array<string,mixed> $fields
+     */
+    public function updateSource(int $id, array $fields): void
+    {
+        $allowed = [
+            'url', 'priority', 'ordinal', 'disabled', 'last_probe_at', 'probe_ms',
+            'switched_away_at', 'fail_count', 'suppress_until', 'next_retry_at',
+            'last_state', 'last_reason', 'last_protocol', 'skipped',
+        ];
+        $sets = [];
+        $params = [':id' => $id];
+        foreach ($fields as $key => $value) {
+            if (!in_array($key, $allowed, true)) {
+                continue;
+            }
+            $sets[] = $key . ' = :' . $key;
+            $params[':' . $key] = $value;
+        }
+        if ($sets === []) {
+            return;
+        }
+        $stmt = $this->pdo->prepare('UPDATE source_pool SET ' . implode(', ', $sets) . ' WHERE id = :id');
+        $stmt->execute($params);
+    }
+
+    /**
+     * 当前可用源：priority 高者优先，同级按 ordinal；跳过禁用、抑制期与退避期内的源。
+     *
+     * @return array<string,mixed>|null
+     */
+    public function activeSource(string $channel, ?int $now = null): ?array
+    {
+        $now ??= $this->now();
+        $stmt = $this->pdo->prepare(
+            'SELECT * FROM source_pool
+             WHERE channel = :channel AND disabled = 0
+               AND (suppress_until IS NULL OR suppress_until <= :now)
+               AND (next_retry_at IS NULL OR next_retry_at <= :now)
+             ORDER BY priority DESC, ordinal ASC, id ASC
+             LIMIT 1'
+        );
+        $stmt->execute([':channel' => $channel, ':now' => $now]);
+        $row = $stmt->fetch();
+        return $row === false ? null : $row;
+    }
+
+    /** 记录切源：任务级 active_source_id/failover_count/source_down_since。 */
+    public function setTaskSource(string $taskId, ?int $sourceId, bool $incrementFailover = false, ?int $downSince = null): void
+    {
+        $task = $this->getTask($taskId);
+        $fields = [
+            'active_source_id' => $sourceId,
+            'source_down_since' => $downSince,
+        ];
+        if ($incrementFailover) {
+            $fields['failover_count'] = (int)($task['failover_count'] ?? 0) + 1;
+        }
+        $this->updateTask($taskId, $fields);
     }
 
     public function healthCheck(): array

@@ -360,6 +360,10 @@ final class Supervisor
                 'preview_retention' => (int)($spec->labels['previewRetention'] ?? 0),
                 'storage_type' => (string)($spec->labels['storageType'] ?? 'disk'),
                 'storage_max_bytes' => (int)($spec->labels['storageMaxBytes'] ?? 0),
+                // T3-02：记录本次实际使用的源，供源池/切源统计。
+                'active_source_id' => ((int)($spec->labels['sourceId'] ?? 0)) > 0
+                    ? (int)$spec->labels['sourceId'] : null,
+                'source_down_since' => null,
             ]);
             $this->store->addEvent($taskId, $config->name, 'task.started', (string)$task['state'], 'RUNNING', null, $spec->role);
             return true;

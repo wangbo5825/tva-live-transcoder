@@ -250,6 +250,33 @@ function startHttpServer(string $root, string $router, string $log, array $extra
 }
 
 /**
+ * 启动协议探测测试桩（RTSP/RTMP/HTTP 同端口），返回进程句柄。
+ *
+ * @return resource
+ */
+function startProbeServer(int $port, string $log)
+{
+    $env = getenv();
+    $env['TVA_TEST_PROBE_PORT'] = (string)$port;
+    $binary = phpCliBinary();
+    $command = preg_match('/^(?:php\d*(?:\.\d+)*)(?:\.exe)?$/', strtolower(basename($binary))) === 1
+        ? [$binary, dirname(__FILE__) . '/probe_server.php']
+        : [$binary, 'php-cli', dirname(__FILE__) . '/probe_server.php'];
+    $null = DIRECTORY_SEPARATOR === '\\' ? 'NUL' : '/dev/null';
+    $proc = @proc_open(
+        $command,
+        [0 => ['file', $null, 'r'], 1 => ['file', $log, 'a'], 2 => ['file', $log, 'a']],
+        $pipes,
+        null,
+        $env
+    );
+    if (!is_resource($proc)) {
+        throw new \RuntimeException('无法启动协议探测测试桩');
+    }
+    return $proc;
+}
+
+/**
  * 停止测试 HTTP 服务，避免残留进程。
  *
  * @param resource|null $proc
@@ -1532,6 +1559,8 @@ TV;
             @proc_close($orphanProc);
         }
     }
+
+
 
     // T4-53（C1）：已停止的任务再次 reconcile 不得重复写 task.stopped（否则事件表无限膨胀）。
     // 用独立库与独立频道，避免影响后续依赖 test:main 的用例。
@@ -3154,6 +3183,141 @@ TV;
     $unpublished = (new \Streaming\Kernel\PublishProbe('http://127.0.0.1:18100', null, static function (int $us): void {}))
         ->probe(['kind' => 'HLS', 'mode' => 'none', 'url' => '']);
     check($unpublished['state'] === 'unpublished', 't443 probe unpublished');
+
+    // T3-06：分协议源探测（真实 TCP 握手，桩服务模拟 RTSP/RTMP/HTTP）。
+    $probePort = freePort();
+    $probeProc = startProbeServer($probePort, $tmp . '/probe-server.log');
+    $probeReady = false;
+    for ($i = 0; $i < 60; $i++) {
+        $sock = @stream_socket_client('tcp://127.0.0.1:' . $probePort, $errno, $errstr, 0.2);
+        if (is_resource($sock)) {
+            fclose($sock);
+            $probeReady = true;
+            break;
+        }
+        usleep(100000);
+    }
+    check($probeReady, 't306 probe stub ready', (string)@file_get_contents($tmp . '/probe-server.log'));
+    $prober = new \Streaming\Kernel\SourceProbe();
+    $httpProbe = $prober->probe('http://127.0.0.1:' . $probePort . '/live.ts', 'http', 2000);
+    check($httpProbe['ok'] === true && $httpProbe['protocol'] === 'http', 't306 http-ts probe ok', $httpProbe['reason']);
+    $hlsProbe = $prober->probe('http://127.0.0.1:' . $probePort . '/index.m3u8', null, 2000);
+    check($hlsProbe['ok'] === true && $hlsProbe['protocol'] === 'hls', 't306 hls probe ok', $hlsProbe['reason']);
+    $rtspProbe = $prober->probe('rtsp://127.0.0.1:' . $probePort . '/live/test', 'rtsp', 2000);
+    check($rtspProbe['ok'] === true && $rtspProbe['protocol'] === 'rtsp', 't306 rtsp probe ok', $rtspProbe['reason']);
+    $rtmpProbe = $prober->probe('rtmp://127.0.0.1:' . $probePort . '/live/test', 'rtmp', 2000);
+    check($rtmpProbe['ok'] === true && $rtmpProbe['protocol'] === 'rtmp', 't306 rtmp probe ok', $rtmpProbe['reason']);
+    $udpProbe = $prober->probe('udp://@239.1.1.1:5000', 'udp', 500);
+    check($udpProbe['ok'] === true && $udpProbe['skipped'] === true, 't306 udp probe skipped');
+    $srtProbe = $prober->probe('srt://127.0.0.1:9000', 'srt', 500);
+    check($srtProbe['skipped'] === true, 't306 srt probe skipped');
+    $localFile = $tmp . '/probe-sample.ts';
+    file_put_contents($localFile, str_repeat("\x47", 188));
+    check($prober->probe($localFile, 'file', 500)['ok'] === true, 't306 file probe ok');
+    $emptyFile = $tmp . '/probe-empty.ts';
+    file_put_contents($emptyFile, '');
+    check($prober->probe($emptyFile, 'file', 500)['ok'] === false, 't306 empty file rejected');
+    $deadPort = freePort();
+    $deadProbe = $prober->probe('http://127.0.0.1:' . $deadPort . '/live.ts', 'http', 800);
+    check($deadProbe['ok'] === false && $deadProbe['ms'] < 2000, 't306 closed port fails fast', 'ms=' . $deadProbe['ms']);
+    // T3-02/T3-07：源池选择、失败退避、判死抑制与切源决策。
+    $poolStore = StateStore::open($tmp . '/source-pool.sqlite');
+    $poolDir = $tmp . '/source-tvlist';
+    @mkdir($poolDir, 0700, true);
+    $poolRaw = "#type transcode\n#enabled true\n#failover.mode failover\n"
+        . "#inputs.0.url http://127.0.0.1:" . $probePort . "/primary.ts\n#inputs.0.priority 100\n"
+        . "#inputs.1.url http://127.0.0.1:" . $probePort . "/backup.ts\n#inputs.1.priority 50\n"
+        . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n"
+        . "#outputs.0.path {$tmp}/pool-media\n#outputs.0.segment 2\n";
+    file_put_contents($poolDir . '/pool.tvlist', $poolRaw);
+    $poolConfig = (new \Streaming\Kernel\ConfigLoader())->loadString($poolRaw, 'pool', $poolDir . '/pool.tvlist');
+    $poolManager = new \Streaming\Kernel\SourceManager($poolStore);
+    $poolSources = $poolManager->sync('pool', $poolConfig);
+    check(count($poolSources) === 2, 't302 source pool sync', 'count=' . count($poolSources));
+    check((int)$poolSources[0]['priority'] === 100, 't302 pool ordered by priority');
+    $poolActive = $poolManager->active('pool');
+    check($poolActive !== null && str_contains((string)$poolActive['url'], 'primary.ts'), 't302 active is highest priority');
+
+    // 探测成功：HEALTHY，失败计数清零。
+    $probeOk = $poolManager->probeSource($poolSources[0], 1500);
+    check($probeOk['ok'] === true, 't302 probe healthy source', $probeOk['reason']);
+    $afterOk = $poolStore->getSource((int)$poolSources[0]['id']);
+    check(($afterOk['last_state'] ?? '') === 'HEALTHY' && (int)($afterOk['fail_count'] ?? -1) === 0, 't302 healthy state stored');
+
+    // 探测失败两次（指向关闭端口）：第二次判死并进入抑制窗口。
+    $deadUrl = 'http://127.0.0.1:' . freePort() . '/gone.ts';
+    $poolStore->updateSource((int)$poolSources[1]['id'], ['url' => $deadUrl, 'fail_count' => 0]);
+    $deadRow = $poolStore->getSource((int)$poolSources[1]['id']);
+    $firstFail = $poolManager->probeSource($deadRow, 600);
+    $secondFail = $poolManager->probeSource($poolStore->getSource((int)$poolSources[1]['id']), 600);
+    check($firstFail['ok'] === false && $secondFail['ok'] === false, 't302 dead source probe fails');
+    $deadAfter = $poolStore->getSource((int)$poolSources[1]['id']);
+    check(($deadAfter['last_state'] ?? '') === 'DEAD', 't302 two failures mark dead');
+    check((int)($deadAfter['suppress_until'] ?? 0) > time(), 't302 dead source suppressed');
+    check((int)($deadAfter['next_retry_at'] ?? 0) > time(), 't302 dead source backs off');
+
+    // 抑制期内不会被选为当前源；解除抑制后恢复。
+    $poolStore->updateSource((int)$poolSources[1]['id'], ['suppress_until' => null, 'next_retry_at' => null]);
+    $poolStore->updateSource((int)$poolSources[0]['id'], ['suppress_until' => time() + 60]);
+    $suppressedActive = $poolManager->active('pool');
+    check(
+        $suppressedActive !== null && !str_contains((string)$suppressedActive['url'], 'primary.ts'),
+        't302 suppressed source skipped'
+    );
+    $poolStore->updateSource((int)$poolSources[0]['id'], ['suppress_until' => null]);
+    $restoredActive = $poolManager->active('pool');
+    check(str_contains((string)($restoredActive['url'] ?? ''), 'primary.ts'), 't302 suppression expiry restores source');
+
+    // 切源决策：标记当前源 DEAD 并挑下一个；预算与候选探测有记录。
+    // 先把备源恢复到可用地址并清空抑制/退避，确保切换目标确实可用。
+    $backupUrl = 'http://127.0.0.1:' . $probePort . '/backup.ts';
+    $poolStore->updateSource((int)$poolSources[1]['id'], [
+        'url' => $backupUrl,
+        'suppress_until' => null,
+        'next_retry_at' => null,
+        'fail_count' => 0,
+        'last_state' => 'HEALTHY',
+    ]);
+    $poolStore->updateSource((int)$poolSources[0]['id'], [
+        'suppress_until' => null,
+        'next_retry_at' => null,
+        'fail_count' => 0,
+        'last_state' => 'HEALTHY',
+    ]);
+    check(
+        str_contains((string)($poolManager->active('pool')['url'] ?? ''), 'primary.ts'),
+        't302 primary active before switch'
+    );
+    $decision = $poolManager->decideSwitch('pool', 1500);
+    check($decision['switch'] === true, 't302 decide switch to backup', (string)json_encode($decision['to']['url'] ?? ''));
+    check(
+        str_contains((string)($decision['from']['url'] ?? ''), 'primary.ts')
+            && str_contains((string)($decision['to']['url'] ?? ''), 'backup.ts'),
+        't302 switch from/to recorded'
+    );
+    check((int)($decision['probe']['elapsed_ms'] ?? -1) <= 2000, 't302 probe within budget');
+
+    // 计划层接管：planChannel 使用池里的当前源，而不是 tvlist 的第一条。
+    $poolEngine = new \Streaming\Kernel\ReconcileEngine(
+        store: $poolStore,
+        loader: new \Streaming\Kernel\ConfigLoader(),
+        planner: new Planner(PluginRegistry::fromFile($root . '/config/plugins.php'), new \Streaming\Kernel\ConfigValidator()),
+        preflight: new PreflightRunner(),
+        supervisor: new Supervisor($poolStore, new ProcessBackend($tmp . '/pool-logs', $tmp . '/pool-media')),
+        context: $context,
+        tvlistDir: $poolDir,
+        skipPreflight: true,
+    );
+    $poolPlan = $poolEngine->planChannel('pool');
+    $poolArgv = $poolPlan['plan']->processes[0]->argv;
+    $poolArgvText = implode(' ', array_map(static fn ($v): string => (string)$v, $poolArgv));
+    check(str_contains($poolArgvText, 'backup.ts'), 't302 plan uses active pool source', substr($poolArgvText, 0, 200));
+    check(!str_contains($poolArgvText, 'primary.ts'), 't302 plan drops dead source url');
+    stopHttpServer($probeProc);
+
+
+
+
 
     // T4-43 HTTP 层集成测试：真实请求接口/页面，断言响应可解析且不含 PHP 警告。
     // 之前只测内部方法，漏掉了「servicesData 缺 status 字段 → 警告写进响应体」这类运行时错误。

@@ -183,6 +183,7 @@ CREATE TABLE IF NOT EXISTS incident_logs (
 CREATE INDEX IF NOT EXISTS idx_incident_channel ON incident_logs(channel, created_at);
 SQL);
         $this->ensureTaskColumns($pdo);
+        $this->ensureSourcePoolColumns($pdo);
         $this->ensureHealthColumns($pdo);
         $this->ensureChannelId($pdo);
         $this->ensureIncidentColumns($pdo);
@@ -277,8 +278,31 @@ SQL);
         $pdo->exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_channel_id ON channels(channel_id)');
     }
 
-    private function ensureTaskColumns(PDO $pdo): void
+    /**
+     * 源池扩展列（T3-07）：抑制截止、每源退避、最近失败原因、探测状态。
+     */
+    private function ensureSourcePoolColumns(PDO $pdo): void
     {
+        $existing = [];
+        foreach ($pdo->query('PRAGMA table_info(source_pool)')->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $existing[(string)$row['name']] = true;
+        }
+        $columns = [
+            'suppress_until' => 'INTEGER',
+            'next_retry_at' => 'INTEGER',
+            'last_state' => 'TEXT',
+            'last_reason' => 'TEXT',
+            'last_protocol' => 'TEXT',
+            'skipped' => 'INTEGER NOT NULL DEFAULT 0',
+        ];
+        foreach ($columns as $name => $definition) {
+            if (!isset($existing[$name])) {
+                $pdo->exec("ALTER TABLE source_pool ADD COLUMN {$name} {$definition}");
+            }
+        }
+    }
+
+    private function ensureTaskColumns(PDO $pdo): void    {
         $existing = [];
         foreach ($pdo->query('PRAGMA table_info(tasks)')->fetchAll(PDO::FETCH_ASSOC) as $row) {
             $existing[(string)$row['name']] = true;
@@ -291,6 +315,10 @@ SQL);
             'preview_retention' => 'INTEGER',
             'storage_type' => 'TEXT',
             'storage_max_bytes' => 'INTEGER',
+            // T3-07：源池切源状态。
+            'active_source_id' => 'INTEGER',
+            'failover_count' => 'INTEGER NOT NULL DEFAULT 0',
+            'source_down_since' => 'INTEGER',
         ];
         foreach ($columns as $name => $definition) {
             if (!isset($existing[$name])) {
