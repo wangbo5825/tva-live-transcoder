@@ -4118,6 +4118,37 @@ TV;
         str_contains($verifySh, 'bin/recorderctl') && str_contains($verifySh, 'CLI_REL_SET'),
         'w41 verify detects subsystem CLI'
     );
+
+    // W45：upgrade.sh 支持多子系统（状态库 / 配置目录与扩展名 / 未知子系统不默认 transcoder）。
+    $upgradeSh2 = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/upgrade.sh');
+    check(
+        str_contains($upgradeSh2, 'live-transcoder)')
+            && str_contains($upgradeSh2, 'STATE_DB_NAME="transcoder.sqlite"')
+            && str_contains($upgradeSh2, 'STATE_DB_NAME="recorder.sqlite"'),
+        'w45 upgrade maps state db per subsystem'
+    );
+    check(
+        str_contains($upgradeSh2, '--state-db') && str_contains($upgradeSh2, 'STATE_DB_ARG'),
+        'w45 upgrade supports --state-db override'
+    );
+    check(
+        str_contains($upgradeSh2, '无法确定状态库') && str_contains($upgradeSh2, '多个 *.sqlite'),
+        'w45 unknown subsystem never defaults to transcoder'
+    );
+    check(
+        str_contains($upgradeSh2, 'CFG_DIR="config/tvlist"') && str_contains($upgradeSh2, 'CFG_EXT=".tvlist"')
+            && str_contains($upgradeSh2, 'CFG_DIR="config/rec"') && str_contains($upgradeSh2, 'CFG_EXT=".rclist"'),
+        'w45 upgrade maps config dir and extension'
+    );
+    check(
+        str_contains($upgradeSh2, 'src="$tmp/$CFG_DIR/$RESTORE_CHANNEL$CFG_EXT"')
+            && str_contains($upgradeSh2, 'mkdir -p "$PREFIX/$CFG_DIR"'),
+        'w45 restore-channel uses subsystem config layout'
+    );
+    check(
+        str_contains($upgradeSh2, 'SKIP 迁移') && str_contains($upgradeSh2, 'SKIP doctor'),
+        'w45 smoke/migrate skip explicitly without cli'
+    );
 } catch (\Throwable $e) {
     $fail++;
     echo 'FAIL  exception: ' . $e->getMessage() . "\n";

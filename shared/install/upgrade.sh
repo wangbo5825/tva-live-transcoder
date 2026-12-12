@@ -7,7 +7,10 @@
 #   只替换代码目录，config/ 与 var/ 原地不动；dist 里 config/ 只补新增文件，绝不覆盖
 #   幂等：重复执行只多一份备份，不叠加其它副作用；备份按 --keep 保留最近 N 份
 #   只检查：--check 只读，不触碰服务与文件
-#   单频道回滚：--restore-channel <name> [--backup <id>] 从备份恢复单个 tvlist
+#   单频道回滚：--restore-channel <name> [--backup <id>] 从备份恢复单个频道配置
+#     （目录/扩展名按子系统：live-transcoder=config/tvlist/*.tvlist，live-recorder=config/rec/*.rclist）
+#   状态库：默认按子系统（live-transcoder=transcoder.sqlite，live-recorder=recorder.sqlite），
+#     可用 --state-db <文件名> 显式指定；未知子系统必须显式指定或在 var/state 下唯一可推断。
 #
 # 用法：
 #   ./upgrade.sh --subsystem live-transcoder --prefix /opt/streaming2026/live-transcoder --from /tmp/pkg-1.2.0
@@ -51,6 +54,7 @@ BACKUP_ID=""
 LIST_BACKUPS=0
 HEALTH_WAIT=15
 LEASE_WAIT=10
+STATE_DB_ARG=""
 
 usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
@@ -61,6 +65,7 @@ while [ $# -gt 0 ]; do
     --data-dir) DATA_DIR="${2:-}"; shift 2 ;;
     --from) FROM="${2:-}"; shift 2 ;;
     --php) PHP_BIN="${2:-}"; shift 2 ;;
+    --state-db) STATE_DB_ARG="${2:-}"; shift 2 ;;
     --port) PORT="${2:-}"; shift 2 ;;
     --keep) KEEP="${2:-5}"; shift 2 ;;
     --stop-cmd) STOP_CMD="${2:-}"; shift 2 ;;
@@ -91,7 +96,7 @@ DATA_DIR="$(cd "$DATA_DIR" && pwd)"
 
 STATE_DIR="$DATA_DIR/var/state"
 LOG_DIR="$DATA_DIR/var/log"
-DB="$STATE_DIR/transcoder.sqlite"
+DB=""
 BACKUP_ROOT="$DATA_DIR/var/backup"
 SERVICE="streaming2026-${SUBSYSTEM}.service"
 VERSION_FILE="$PREFIX/VERSION"
@@ -106,6 +111,52 @@ add() {
   return 0
 }
 die() { echo "错误: $1" >&2; exit "${2:-1}"; }
+
+# ---------- 子系统布局（W45）：状态库 / 配置目录与扩展名 / 运维 CLI ----------
+STATE_DB_NAME=""
+CFG_DIR=""
+CFG_EXT=""
+CLI_REL=""
+case "$SUBSYSTEM" in
+  live-transcoder)
+    STATE_DB_NAME="transcoder.sqlite"; CFG_DIR="config/tvlist"; CFG_EXT=".tvlist"; CLI_REL="bin/tvatask" ;;
+  live-recorder|recorder)
+    STATE_DB_NAME="recorder.sqlite"; CFG_DIR="config/rec"; CFG_EXT=".rclist"; CLI_REL="bin/recordertask" ;;
+esac
+
+if [ -n "$STATE_DB_ARG" ]; then
+  case "$STATE_DB_ARG" in
+    */*|*\\*|.*) die "--state-db 只接受文件名（不含路径）: $STATE_DB_ARG" 2 ;;
+  esac
+  case "$STATE_DB_ARG" in
+    *.sqlite) ;;
+    *) die "--state-db 需以 .sqlite 结尾: $STATE_DB_ARG" 2 ;;
+  esac
+  STATE_DB_NAME="$STATE_DB_ARG"
+elif [ -z "$STATE_DB_NAME" ]; then
+  # 未知子系统：绝不默认当 transcoder，按 var/state 下唯一 sqlite 推断
+  db_candidates=()
+  while IFS= read -r f; do
+    [ -n "$f" ] && db_candidates[${#db_candidates[@]}]="$f"
+  done < <(ls -1 "$STATE_DIR"/*.sqlite 2>/dev/null)
+  if [ "${#db_candidates[@]}" -eq 1 ]; then
+    STATE_DB_NAME="$(basename "${db_candidates[0]}")"
+    add WARN state-db "未知子系统 $SUBSYSTEM，采用 $STATE_DIR 下唯一状态库 $STATE_DB_NAME"
+  elif [ "${#db_candidates[@]}" -eq 0 ]; then
+    die "未知子系统 $SUBSYSTEM：无法确定状态库（$STATE_DIR 下没有 *.sqlite），请用 --state-db <文件名> 指定" 2
+  else
+    names="$(for f in "${db_candidates[@]}"; do basename "$f"; done | paste -sd, -)"
+    die "未知子系统 $SUBSYSTEM：$STATE_DIR 下有多个 *.sqlite（$names），请用 --state-db <文件名> 指定" 2
+  fi
+fi
+DB="$STATE_DIR/$STATE_DB_NAME"
+
+# 运维 CLI 由子系统决定；找不到就显式 SKIP（不假装通过）。
+if [ -z "$CLI_REL" ]; then
+  for cand in bin/tvatask bin/recordertask bin/recorderctl bin/recorder; do
+    if [ -f "$PREFIX/$cand" ]; then CLI_REL="$cand"; break; fi
+  done
+fi
 
 # 自动发现 PHP：--php > TVA_PHP > FRAMPP_HOME/bin/php > /opt/frampp/bin/php > PATH php
 if [ -z "$PHP_BIN" ]; then
@@ -142,7 +193,7 @@ if [ "$LIST_BACKUPS" -eq 1 ]; then
   for d in $(backup_dirs); do
     v="$(cat "$d/VERSION" 2>/dev/null || echo '-')"
     sz="$(du -sh "$d" 2>/dev/null | awk '{print $1}')"
-    db="有"; [ -s "$d/state/transcoder.sqlite" ] || db="无"
+    db="有"; [ -s "$d/state/$STATE_DB_NAME" ] || db="无"
     printf '  %-28s 版本=%-10s 状态库=%s 大小=%s\n' "$(basename "$d")" "$v" "$db" "${sz:-?}"
   done
   exit 0
@@ -252,17 +303,17 @@ make_backup() { # 成功 stdout 输出备份目录；失败返回 1
         $p->exec("PRAGMA wal_checkpoint(TRUNCATE)");
         @unlink($argv[2]);
         $p->exec("VACUUM INTO " . $p->quote($argv[2]));
-      ' "$DB" "$bk/state/transcoder.sqlite" 2>&1)"
+      ' "$DB" "$bk/state/$STATE_DB_NAME" 2>&1)"
     fi
-    if [ ! -s "$bk/state/transcoder.sqlite" ]; then
+    if [ ! -s "$bk/state/$STATE_DB_NAME" ]; then
       # VACUUM 不可用时退化为文件拷贝（WAL 已在上一步 checkpoint）
-      cp -f "$DB" "$bk/state/transcoder.sqlite" 2>/dev/null || true
-      [ -s "$bk/state/transcoder.sqlite" ] || { echo "状态库备份失败: $err" >&2; return 1; }
+      cp -f "$DB" "$bk/state/$STATE_DB_NAME" 2>/dev/null || true
+      [ -s "$bk/state/$STATE_DB_NAME" ] || { echo "状态库备份失败: $err" >&2; return 1; }
       err="VACUUM 失败，已退化为文件拷贝"
     fi
     if [ -n "$PHP_BIN" ]; then
-      err="$(php_run -r '$p=new PDO("sqlite:".$argv[1]); if($p->query("PRAGMA quick_check")->fetchColumn()!=="ok"){echo "BAD";exit(1);}' "$bk/state/transcoder.sqlite" 2>&1)"
-      [ -s "$bk/state/transcoder.sqlite" ] || return 1
+      err="$(php_run -r '$p=new PDO("sqlite:".$argv[1]); if($p->query("PRAGMA quick_check")->fetchColumn()!=="ok"){echo "BAD";exit(1);}' "$bk/state/$STATE_DB_NAME" 2>&1)"
+      [ -s "$bk/state/$STATE_DB_NAME" ] || return 1
       [ -z "$err" ] || { echo "备份副本校验失败: $err" >&2; return 1; }
     fi
   fi
@@ -279,7 +330,7 @@ make_backup() { # 成功 stdout 输出备份目录；失败返回 1
   { git -C "$PREFIX" rev-parse HEAD 2>/dev/null || true; } > "$bk/GIT_REV"
 
   local dbsha cfgsha codesha
-  dbsha="$(sha256sum "$bk/state/transcoder.sqlite" 2>/dev/null | awk '{print $1}')"
+  dbsha="$(sha256sum "$bk/state/$STATE_DB_NAME" 2>/dev/null | awk '{print $1}')"
   cfgsha="$(sha256sum "$bk/config.tar.gz" 2>/dev/null | awk '{print $1}')"
   codesha="$(sha256sum "$bk/code.tar.gz" 2>/dev/null | awk '{print $1}')"
   cat > "$bk/manifest.json" <<EOF
@@ -288,7 +339,7 @@ make_backup() { # 成功 stdout 输出备份目录；失败返回 1
   "created_at": "$(date -Is)",
   "prefix": "$PREFIX",
   "version": "$(cat "$bk/VERSION" 2>/dev/null)",
-  "db_bytes": $(stat -c %s "$bk/state/transcoder.sqlite" 2>/dev/null || echo 0),
+  "db_bytes": $(stat -c %s "$bk/state/$STATE_DB_NAME" 2>/dev/null || echo 0),
   "db_sha256": "$dbsha",
   "config_sha256": "$cfgsha",
   "code_sha256": "$codesha",
@@ -367,8 +418,11 @@ swap_code() { # $1=dist dir
 # ---------- 迁移 / 冒烟 / 健康 ----------
 run_migrate() {
   if [ -n "$MIGRATE_CMD" ]; then bash -c "$MIGRATE_CMD"; return $?; fi
-  local cli="$PREFIX/bin/tvatask"
-  [ -f "$cli" ] || return 0
+  if [ -z "$CLI_REL" ] || [ ! -f "$PREFIX/$CLI_REL" ]; then
+    add WARN migrate-skip "SKIP 迁移：子系统 $SUBSYSTEM 没有可用的运维 CLI（可用 --migrate-cmd 指定）"
+    return 0
+  fi
+  local cli="$PREFIX/$CLI_REL"
   [ -n "$PHP_BIN" ] || return 1
   php_run "$cli" init-db >/dev/null 2>&1
 }
@@ -380,9 +434,10 @@ run_smoke() {
   if [ -x "$here/verify.sh" ]; then
     "$here/verify.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" ${PORT:+--port "$PORT"} ${PHP_BIN:+--php "$PHP_BIN"} >/dev/null 2>&1 || ok=1
   fi
-  local cli="$PREFIX/bin/tvatask"
-  if [ -f "$cli" ] && [ -n "$PHP_BIN" ]; then
-    php_run "$cli" doctor >/dev/null 2>&1 || ok=1
+  if [ -z "$CLI_REL" ] || [ ! -f "$PREFIX/$CLI_REL" ]; then
+    add WARN smoke-skip "SKIP doctor：子系统 $SUBSYSTEM 没有可用的运维 CLI（可用 --smoke-cmd 指定）"
+  elif [ -n "$PHP_BIN" ]; then
+    php_run "$PREFIX/$CLI_REL" doctor >/dev/null 2>&1 || ok=1
   fi
   return $ok
 }
@@ -472,11 +527,16 @@ do_rollback() { # $1=备份目录
     fi
   fi
 
-  # 2) 状态库
-  if [ -s "$bk/state/transcoder.sqlite" ]; then
+  # 2) 状态库（旧备份可能仍叫 transcoder.sqlite，按 legacy 兼容）
+  local bk_db="$bk/state/$STATE_DB_NAME"
+  if [ ! -s "$bk_db" ] && [ -s "$bk/state/transcoder.sqlite" ]; then
+    bk_db="$bk/state/transcoder.sqlite"
+    add WARN rollback-db-legacy "备份状态库为旧命名 transcoder.sqlite，按兼容方式恢复"
+  fi
+  if [ -s "$bk_db" ]; then
     mkdir -p "$STATE_DIR"
     rm -f "$DB-wal" "$DB-shm"
-    cp -f "$bk/state/transcoder.sqlite" "$DB" && add PASS rollback-db "状态库已恢复（$(stat -c %s "$DB") 字节）" \
+    cp -f "$bk_db" "$DB" && add PASS rollback-db "状态库已恢复（$(stat -c %s "$DB") 字节）" \
       || { add FAIL rollback-db "状态库恢复失败"; ROLLBACK_FAIL=1; }
   else
     add WARN rollback-db "备份里没有状态库（仅恢复代码与配置）"
@@ -524,16 +584,16 @@ if [ -n "$RESTORE_CHANNEL" ]; then
   [ -s "$BK/config.tar.gz" ] || die "备份里没有 config.tar.gz" 2
   tmp="$(mktemp -d /tmp/tva-restore-ch-XXXXXX)"
   tar -xzf "$BK/config.tar.gz" -C "$tmp" || die "解包配置失败" 1
-  src="$tmp/config/tvlist/$RESTORE_CHANNEL.tvlist"
+  src="$tmp/$CFG_DIR/$RESTORE_CHANNEL$CFG_EXT"
   [ -f "$src" ] || { rm -rf "$tmp"; die "备份里没有频道 $RESTORE_CHANNEL" 1; }
   echo "== 单频道回滚：$RESTORE_CHANNEL（备份 $(basename "$BK")）==" >&2
   svc_stop || add WARN stop "停止服务失败（继续）"
-  mkdir -p "$PREFIX/config/tvlist"
-  cp -f "$src" "$PREFIX/config/tvlist/$RESTORE_CHANNEL.tvlist" \
-    && add PASS channel-file "tvlist 已恢复为备份内容" || add FAIL channel-file "写入失败"
+  mkdir -p "$PREFIX/$CFG_DIR"
+  cp -f "$src" "$PREFIX/$CFG_DIR/$RESTORE_CHANNEL$CFG_EXT" \
+    && add PASS channel-file "${CFG_EXT#.} 已恢复为备份内容" || add FAIL channel-file "写入失败"
   rm -rf "$tmp"
-  if [ -f "$PREFIX/bin/tvatask" ] && [ -n "$PHP_BIN" ]; then
-    if php_run "$PREFIX/bin/tvatask" plan "$RESTORE_CHANNEL" --skip-preflight >/dev/null 2>&1; then
+  if [ -n "$CLI_REL" ] && [ -f "$PREFIX/$CLI_REL" ] && [ -n "$PHP_BIN" ]; then
+    if php_run "$PREFIX/$CLI_REL" plan "$RESTORE_CHANNEL" --skip-preflight >/dev/null 2>&1; then
       add PASS channel-plan "恢复后的配置能通过预检"
     else
       add FAIL channel-plan "恢复后的配置预检失败"
@@ -567,7 +627,7 @@ if [ -z "$BK" ] || [ ! -d "$BK" ]; then
   [ "$JSON" -eq 1 ] && emit_json "aborted" || { echo; echo "汇总：PASS=$PASS WARN=$WARN FAIL=$FAIL"; }
   exit 1
 fi
-add PASS backup "备份 $(basename "$BK")（状态库 $([ -s "$BK/state/transcoder.sqlite" ] && echo 有 || echo 无)，代码 $([ -s "$BK/code.tar.gz" ] && echo 有 || echo 无)，配置 $([ -s "$BK/config.tar.gz" ] && echo 有 || echo 无)）"
+add PASS backup "备份 $(basename "$BK")（状态库 $([ -s "$BK/state/$STATE_DB_NAME" ] && echo 有 || echo 无)，代码 $([ -s "$BK/code.tar.gz" ] && echo 有 || echo 无)，配置 $([ -s "$BK/config.tar.gz" ] && echo 有 || echo 无)）"
 
 echo "== 替换代码 ==" >&2
 if ! swap_code "$DIST_DIR"; then
