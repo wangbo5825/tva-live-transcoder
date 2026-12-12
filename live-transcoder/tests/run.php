@@ -4678,6 +4678,46 @@ TV;
         str_contains($upgradeSh2, 'SKIP 迁移') && str_contains($upgradeSh2, 'SKIP doctor'),
         'w45 smoke/migrate skip explicitly without cli'
     );
+
+    // W52：upgrade.sh 不能把“无站点安装”误判成服务不健康（健康检查按站点状态降级为 SKIP）。
+    $upgradeSh3 = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/upgrade.sh');
+    check(
+        str_contains($upgradeSh3, '--skip-health') && str_contains($upgradeSh3, 'SKIP_HEALTH=1'),
+        'w52 upgrade supports --skip-health'
+    );
+    check(
+        str_contains($upgradeSh3, '--health-timeout') && str_contains($upgradeSh3, 'HEALTH_WAIT')
+            && str_contains($upgradeSh3, 'seq 1 "$HEALTH_WAIT"'),
+        'w52 health timeout configurable'
+    );
+    check(
+        str_contains($upgradeSh3, 'site_detect') && str_contains($upgradeSh3, 'port_listening')
+            && str_contains($upgradeSh3, 'SITE_MODE="configured"') && str_contains($upgradeSh3, 'SITE_MODE="none"'),
+        'w52 site detection by fragment and listening port'
+    );
+    check(
+        str_contains($upgradeSh3, 'grep -Fq "$PREFIX"') && str_contains($upgradeSh3, 'caddy.d')
+            && str_contains($upgradeSh3, '--caddy-dir'),
+        'w52 site fragment must reference the prefix'
+    );
+    check(
+        str_contains($upgradeSh3, 'add WARN health "SKIP 健康检查') && str_contains($upgradeSh3, 'health_will_skip'),
+        'w52 no-site health step is SKIP not FAIL'
+    );
+    check(
+        str_contains($upgradeSh3, 'add WARN health-plan "本次升级不会做健康检查'),
+        'w52 --check reports health will be skipped'
+    );
+    check(
+        str_contains($upgradeSh3, 'run_health && add PASS health "健康接口 200"'),
+        'w52 site path still runs health check'
+    );
+    $w52SkipAt = strpos($upgradeSh3, 'SKIP 健康检查');
+    $w52RollbackAt = strpos($upgradeSh3, '== 自动回滚 ==');
+    check(
+        $w52SkipAt !== false && $w52RollbackAt !== false && $w52SkipAt < $w52RollbackAt,
+        'w52 health skip happens before the rollback decision'
+    );
 } catch (\Throwable $e) {
     $fail++;
     echo 'FAIL  exception: ' . $e->getMessage() . "\n";

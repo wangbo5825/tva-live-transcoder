@@ -18,6 +18,13 @@
 #   ./upgrade.sh --subsystem live-transcoder --prefix ... --rollback upgrade-20261208-231500
 #   ./upgrade.sh --subsystem live-transcoder --prefix ... --restore-channel demo
 #   ./upgrade.sh --subsystem live-transcoder --prefix ... --list-backups
+#   ./upgrade.sh ... --from ... --port 18100 --health-timeout 20   # 健康检查等待秒数（默认 15）
+#   ./upgrade.sh ... --from ... --skip-health                     # 显式跳过健康检查
+#   ./upgrade.sh ... --from ... --caddy-dir /opt/frampp/etc/caddy.d   # 站点片段目录（可用 TVA_CADDY_DIR）
+#
+# 健康检查：无站点安装（install.sh --no-site）自动降级为 SKIP/WARN，不计 FAIL、不自动回滚
+#   （服务进程状态已由启动步骤单独校验）；站点已配置时必须健康 200，否则判 FAIL 并回滚。
+#   站点判定依据：站点片段内容引用了该前缀，或 --port 指定端口正在监听；两者都不成立才算无站点。
 #
 # 退出码：0 升级成功（或回滚成功）；1 升级失败（已回滚到原状）；2 参数错误；
 #         3 回滚失败（需要人工介入）；4 前置条件不满足（未做任何改动）
@@ -54,9 +61,11 @@ BACKUP_ID=""
 LIST_BACKUPS=0
 HEALTH_WAIT=15
 LEASE_WAIT=10
+SKIP_HEALTH=0
+CADDY_DIR_ARG=""
 STATE_DB_ARG=""
 
-usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -67,6 +76,9 @@ while [ $# -gt 0 ]; do
     --php) PHP_BIN="${2:-}"; shift 2 ;;
     --state-db) STATE_DB_ARG="${2:-}"; shift 2 ;;
     --port) PORT="${2:-}"; shift 2 ;;
+    --health-timeout) HEALTH_WAIT="${2:-}"; shift 2 ;;
+    --skip-health) SKIP_HEALTH=1; shift ;;
+    --caddy-dir) CADDY_DIR_ARG="${2:-}"; shift 2 ;;
     --keep) KEEP="${2:-5}"; shift 2 ;;
     --stop-cmd) STOP_CMD="${2:-}"; shift 2 ;;
     --start-cmd) START_CMD="${2:-}"; shift 2 ;;
@@ -85,6 +97,12 @@ while [ $# -gt 0 ]; do
     *) echo "未知参数: $1" >&2; usage ;;
   esac
 done
+
+case "$HEALTH_WAIT" in
+  ''|*[!0-9]*) echo "ERROR: --health-timeout 必须是正整数（秒）" >&2; exit 2 ;;
+esac
+[ "$HEALTH_WAIT" -ge 1 ] && [ "$HEALTH_WAIT" -le 600 ] \
+  || { echo "ERROR: --health-timeout 超出范围（1-600 秒）" >&2; exit 2; }
 
 [ -n "$SUBSYSTEM" ] || { echo "缺少 --subsystem" >&2; exit 2; }
 [ -n "$PREFIX" ] || { echo "缺少 --prefix" >&2; exit 2; }
@@ -111,6 +129,73 @@ add() {
   return 0
 }
 die() { echo "错误: $1" >&2; exit "${2:-1}"; }
+
+# ---------- 站点检测（W52）：健康检查是否适用 ----------
+SITE_MODE=""       # configured | listening | none
+SITE_REASON=""
+SITE_FRAGMENT=""
+SITE_PORT=""
+
+# 端口是否有进程在监听（ss 优先，退回 /dev/tcp）。
+port_listening() {
+  local p="${1:-}"
+  [ -n "$p" ] || return 1
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltn 2>/dev/null | grep -Eq "[:.]${p}[[:space:]]" && return 0
+  fi
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 1 bash -c "exec 3<>/dev/tcp/127.0.0.1/${p}" >/dev/null 2>&1 && return 0
+  else
+    (exec 3<>/dev/tcp/127.0.0.1/"${p}") >/dev/null 2>&1 && return 0
+  fi
+  return 1
+}
+
+# 只读判断该前缀是否配置了站点。依据（任一成立即算“有站点”，不做猜测）：
+#   1) 站点片段（<caddy-dir>/<subsystem>.caddy）内容引用了该前缀；
+#   2) --port 指定的端口正在监听。
+# 两者都不成立才判定为“无站点”，此时健康检查降级为 SKIP，绝不因此回滚。
+site_detect() {
+  local d frag real_prefix
+  SITE_MODE="none"; SITE_REASON=""; SITE_FRAGMENT=""; SITE_PORT=""
+  real_prefix="$(cd "$PREFIX" 2>/dev/null && pwd -P || printf '%s' "$PREFIX")"
+  local dirs=()
+  if [ -n "$CADDY_DIR_ARG" ]; then
+    dirs+=("$CADDY_DIR_ARG")
+  else
+    [ -n "${TVA_CADDY_DIR:-}" ] && dirs+=("$TVA_CADDY_DIR")
+    [ -n "${TVA_FRAMPP_HOME:-}" ] && dirs+=("$TVA_FRAMPP_HOME/etc/caddy.d")
+    [ -n "${FRAMPP_HOME:-}" ] && dirs+=("$FRAMPP_HOME/etc/caddy.d")
+    dirs+=("/opt/frampp/etc/caddy.d")
+  fi
+  for d in "${dirs[@]}"; do
+    frag="${d%/}/$SUBSYSTEM.caddy"
+    [ -f "$frag" ] || continue
+    if grep -Fq "$PREFIX" "$frag" 2>/dev/null || grep -Fq "$real_prefix" "$frag" 2>/dev/null; then
+      SITE_MODE="configured"
+      SITE_FRAGMENT="$frag"
+      SITE_PORT="$(sed -n 's/^http:\/\/:\([0-9][0-9]*\)[[:space:]]*{.*/\1/p' "$frag" | head -1)"
+      SITE_REASON="站点片段 $frag 引用该前缀${SITE_PORT:+（端口 $SITE_PORT）}"
+      return 0
+    fi
+  done
+  if [ -n "$PORT" ] && port_listening "$PORT"; then
+    SITE_MODE="listening"
+    SITE_PORT="$PORT"
+    SITE_REASON="端口 $PORT 正在监听"
+    return 0
+  fi
+  SITE_REASON="未找到引用该前缀的站点片段（查找目录: ${dirs[*]:-无}），端口 ${PORT:-未指定} 未监听"
+  return 1
+}
+
+# 返回 0 表示本次不做健康检查，并输出原因；--check 与启动后的健康步骤共用同一判定。
+# 只有「完全没有站点」或显式 --skip-health 才跳过：站点已配置却没起来属于升级异常，仍要判 FAIL 并回滚。
+health_will_skip() {
+  if [ "$SKIP_HEALTH" -eq 1 ]; then echo "--skip-health（显式跳过）"; return 0; fi
+  if [ "$SITE_MODE" = "none" ]; then echo "$SITE_REASON"; return 0; fi
+  return 1
+}
 
 # ---------- 子系统布局（W45）：状态库 / 配置目录与扩展名 / 运维 CLI ----------
 STATE_DB_NAME=""
@@ -261,6 +346,14 @@ elif command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files "$SERVICE
   add PASS service "使用 systemd: $SERVICE"
 else
   add FAIL service "未安装 $SERVICE，也未提供 --stop-cmd/--start-cmd（可用 --no-service 手工管理）"
+fi
+
+# W52：升级前只读判断“有没有站点”，决定启动后的健康检查是否适用（无站点不再误判为不健康）。
+site_detect || true
+if [ "$CHECK" -eq 1 ]; then
+  if check_skip_reason="$(health_will_skip)"; then
+    add WARN health-plan "本次升级不会做健康检查：${check_skip_reason}"
+  fi
 fi
 
 if [ "$FAIL" -gt 0 ] && [ "$FORCE" -eq 0 ]; then
@@ -650,7 +743,10 @@ if [ "$NO_SERVICE" -eq 1 ]; then
   add WARN start "未启动服务（--no-service），请手工启动"
 elif [ "$FAIL" -eq 0 ] && svc_start; then
   add PASS start "服务已启动"
-  if [ -n "$PORT" ]; then
+  if health_skip_reason="$(health_will_skip)"; then
+    # 无站点 / 未监听 / 显式跳过：健康检查不适用，记 SKIP 且不计 FAIL（不会触发自动回滚）。
+    add WARN health "SKIP 健康检查：${health_skip_reason}；服务进程状态已单独校验"
+  elif [ -n "$PORT" ]; then
     run_health && add PASS health "健康接口 200" || add FAIL health "健康接口未在时限内返回 200"
   fi
 else
