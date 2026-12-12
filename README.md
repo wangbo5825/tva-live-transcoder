@@ -1,7 +1,7 @@
 # live-transcoder（标准版）
 
 > 单机流媒体转码与 HLS 发布的 Linux 子系统。**源码可见，但不是 OSI 认可的开源许可**（source-available, not OSI open source）；**商业使用需单独商业许可**。
-> 状态：0.5.3 已发布（标准版）；0.6.0 开发中、未发版。版权方：**北京雅视互动科技有限公司**；商用许可联系：**wangbo@tvata.com**。许可文本已经法务审核（2026-12-10）。
+> 状态：**0.5.3 已发布**（标准版）；**0.6.0 功能完成，发版验证中**（包与校验值发布后补）。版权方：**北京雅视互动科技有限公司**；商用许可联系：**wangbo@tvata.com**。许可文本已经法务审核（2026-12-10）。
 
 ## 这是什么
 
@@ -17,17 +17,28 @@
 - 登录/改密/API token；
 - 测试信号与本地文件源、编码参数编辑器、静态文字水印；
 - 标准 HLS 发布映射；
+- fMP4 切片输出（默认仍 MPEG-TS）、按需转码（无请求不占编码）、响度归一化、缩略图/雪碧图、启动前 ffprobe 源预检；
+- 零参数一键安装，可选 systemd 托管或直接启停（`start.sh`/`stop.sh`/`status.sh`，非 root 可运行）；
+- 系统页诊断（工具路径、转码能力、GPU 卡、诊断包）、频道 ID、转码日志级别可配；
 - `/health`、`/metrics`、`/alert/check`、基础质量显示、主机资源采集；
 - 安装/升级/回滚、`doctor`/`verify`；
 - 数据保留：事件/质量 7 天、健康样本 3 天；频道数不限制。
 
+**0.6.0 未包含（如实声明）**：LL-HLS 低延迟输出（当前 ffmpeg 无低延迟参数，选择时明确报不支持）；multi-pass 两遍编码为实验性、默认关闭，不作为可用能力提供。
+
 **商用能力**（GPU 硬编、ABR 多码率、多输入切换、运行期 hooks、图片/多水印、root-compat/专用端口/CIDR、质量历史图表、故障快照、批量操作、兼容模式、RBAC/审计、加密流、集群/HA 等）以**商用插件**提供，不在标准版源码中。
 
-## 标准版安装（三步）
+## 标准版安装（一条命令）
 
-1. **准备运行时**：按包内 `INSTALL.md` 的「FRAMPP 运行时前置」执行环境检查（`check-env`）。
-2. **安装服务**：解包后按 `INSTALL.md` 依次执行 `init-dirs` → `install-runtime` → `install-service`。
-3. **安装站点并重载**：执行包内 `install/install-site.sh` 生成站点片段，按提示重载站点服务；随后打开管理台，标准版无需授权码，装完即用。
+解包后执行（需要 root 安装服务与站点）：
+
+```bash
+sudo ./install/install.sh
+```
+
+零参数会从包目录推断子系统、前缀、端口与 PHP，依次做环境检查、部署、服务托管、站点片段与冒烟验证；非 root 会打印可复制的 `sudo` 命令，`--check`/`--dry-run` 可先预览。托管方式可选 `--supervisor systemd|systemd-user|none`（`none` 时用包内 `bin/start.sh`/`stop.sh` 启停）。
+
+需要手动分步（`init-dirs` → `install-runtime` → `install-service` → `install-site`）时，按包内 `INSTALL.md` 的「手动安装」执行。
 
 升级/回滚使用**新包里的** `upgrade.sh`（`--check`/`--rollback` 等），详见 `INSTALL.md`。
 

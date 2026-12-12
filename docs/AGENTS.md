@@ -1,7 +1,7 @@
 # AGENTS.md — live-transcoder 开发说明与进度
 
 > 面向在本仓库工作的 AI / 人类开发者。需求与设计文档见 [../README.md](../README.md)、[01-design.md](01-design.md)、[02-tasks.md](02-tasks.md)、[03-ui-design.md](03-ui-design.md)、[04-functional-design.md](04-functional-design.md)、[11-editions.md](11-editions.md)；运维接入（spug HTTP 监控）见 [../09-operations.md](../09-operations.md)。
-> 最近更新：2026-12-12（**0.6.0 已完成、未发版**：安装简化 `7c3593f`/`4af6d25`/`d092269`、系统页 `797172e`/`42f82a9`/`e77bb5b`/`b2038a1`、频道 ID B 档 `254017b`、转码日志级别 `3dc8296`；**不出 0.5.4，以上并入 0.6.0 一次发，VERSION 未 bump、未打 tag**。当前发布仍为 **0.5.2**（tag `v0.5.2` → `71a4323`，标准版 `224,230 字节/118 条目/sha256 d4397eb7…59e136`）；测试标准版 core **642**（WSL）。`0.5.1` 及更早包/tag 冻结；`0.3.0` 不可用于真机；`0.2.0` 为无授权版；公开仓库已本地导出 `tva-live-transcoder`（首个提交 `ce0992d`、103 文件，待推送 GitHub））。
+> 最近更新：2026-12-13（**0.6.0 计划内功能已交付、发版验证中**：fMP4 `b443f0e`、按需转码 `7d45184`、响度归一化 `b443f0e`、缩略图/雪碧图与源预检 `3df2cde`、源池 `581a08b`、安装收尾 `c529d79`、shared 多子系统 `097342a`/`a508882`；此前 0.6.0 已含安装简化 `7c3593f`/`4af6d25`/`d092269`、系统页 `797172e`/`42f82a9`/`e77bb5b`/`b2038a1`、频道 ID B 档 `254017b`、转码日志级别 `3dc8296`。**VERSION 未 bump、未打 tag，包与 sha 待发布后回填**。当前发布仍为 **0.5.2**（tag `v0.5.2` → `71a4323`，标准版 `224,230 字节/118 条目/sha256 d4397eb7…59e136`）；测试标准版 core **786**（实现方 WSL 实跑、Chief 通报，非本人复跑）。**未实现/实验性**：LL-HLS、multi-pass（实验性，默认关闭）、按客户端能力选档。`0.5.1` 及更早包/tag 冻结；`0.3.0` 不可用于真机；`0.2.0` 为无授权版；公开仓库已本地导出 `tva-live-transcoder`（首个提交 `ce0992d`、103 文件，待推送 GitHub））。
 
 ## 1. 项目定位
 
@@ -69,7 +69,7 @@ $php = /path/to/php    # 用本机 PHP；Linux/WSL 验收以系统或 FRAMPP 的
 
 ```powershell
 & $php -l src/Http/HttpKernel.php     # 单文件语法检查
-& $php tests/run.php                  # 标准版 642 项全绿（本人 Linux/WSL 实跑）；Windows 不作为验收环境
+& $php tests/run.php                  # 标准版 786 项全绿（0.6.0 功能完成后；实现方 WSL 实跑、Chief 通报）；Windows 不作为验收环境
 curl.exe http://127.0.0.1:18100/api/v1/health
 ```
 
@@ -87,7 +87,7 @@ Linux 验证环境用 `本地 WSL + frampp 运行时`（WSL + frampp，PHP 8.5.9
 - 配置与注释使用简体中文；改动尽量最小、可测试；测试新增用例后必须跑 `tests/run.php`。
 - 不引入新依赖/框架；管理台复用现有 `public/assets/app.css` 与 `app.js`。
 
-## 7. 当前进度（2026-12-08 校准）
+## 7. 当前进度（2026-12-13 校准）
 
 > **校准原则**：以代码为准，逐项标「已验证 / 未验证 / 未落地」，附文件与函数证据；不再用「基本完成/大部分完成」。完整三态证据见 [02-tasks.md 进度快照](02-tasks.md#进度快照2026-12-06-校准)，UI 逐页对照见 [03-ui-design.md 第 9 节](03-ui-design.md#9-原型设计-vs-实现现状2026-12-06-校准)。
 > 下列「已完成」仅指**有代码证据且经真机验证**的能力；运行态结论以 `本地 Linux/WSL 验证记录（不随仓）` 的 WSL 验证为准（Chief 独立复跑）。
@@ -112,7 +112,8 @@ Linux 验证环境用 `本地 WSL + frampp 运行时`（WSL + frampp，PHP 8.5.9
   - **启动依赖门控**：`Supervisor::startReady()` 使用此前空置的 `dependsOn`，并可声明 `awaitPlaylist`；预览任务等 playlist 有切片后才启动，不再冷启动 exit 254。
   - **质量检查就绪判定**：`QualityEngine::targetReady()`，playlist 无切片时跳过，冷启动不再误报 `quality.failed`。
   - **控制面 socket 残留**：`ControlServer::open()` 改用 `file_exists()` 清理，修复守护进程重启后因残留 unix socket 启动失败。
-- 测试：公开树 `tests/run.php`（标准版）**642 项检查全绿（642 passed / 0 failed）**（2026-12-12 频道 ID B 档 + 转码日志级别后，本人在 Linux/WSL 实跑）。商用插件测试在私有仓，不计入本数。历史：系统页 573、0.6.0 安装 539、0.5.2 538、0.5.1 535、0.5.0 530、0.4.0 520、0.3.1 发布 605。
+- 测试：公开树 `tests/run.php`（标准版）**786 项检查全绿（786 passed / 0 failed）**（2026-12-13，0.6.0 计划内功能交付后；**实现方 WSL 实跑、Chief 通报，非本人复跑**）。商用插件测试在私有仓，不计入本数。历史：642（0.6.0 中间态）、系统页 573、0.6.0 安装 539、0.5.2 538、0.5.1 535、0.5.0 530、0.4.0 520、0.3.1 发布 605。
+- **0.6.0 P2 能力（已验证部分）**：fMP4 输出（`b443f0e`，`hls.segmentType=fmp4`，实测出流 + `ffprobe` 解析）；按需转码（`7d45184`，无请求不占编码、空闲超时停止）；响度归一化（`b443f0e`，`off/ebu/dialnorm` + loudnorm）；缩略图/雪碧图与源预检（`3df2cde`）。**限制逐条写在 02 T6-01~04 与 11 §2.1，改文档时不得省略**。
 > **环境限制（非产品缺陷）**：**Windows 不作为验收环境**；本机 Windows PHP 8.3.14 跑到 T4-71 门禁测试段（`tests/run.php` 约 3278–3330 行）会挂起、需手工结束，验收以 Linux/WSL 为准，不影响任务状态。
 - **编码参数编辑器已补全（`2c32eeb，T4-40）**：`EncoderCatalog` 提供厂商友好名（NVIDIA/AMD AMF/AMD VAAPI/Intel QSV/Intel VAAPI/Apple/CPU）与编码器三态（verified/detected/absent）；视频/音频编码器改下拉并按能力过滤，absent 置灰、detected 标注未验证；video 支持码控 bitrate/cbr/vbr/crf/cq、maxBitrate/bufSize、preset/profile/level/GOP/tune/x264-x265 参数，音频支持采样率/声道/布局/响度；保存前校验非法 preset/profile/level/CRF。Linux 实测 argv 与输出 1920x1080/aac 48000。
 - **文字水印与多水印项已落地（`2c32eeb，T4-41）**：`watermark.items[]` 支持 image/text 混排，图片沿用轮换/随机位置，文字用 drawtext（内容/字体/字号/颜色/背景框/透明度/九宫格位置/行距/时间窗），缺字体或 drawtext 不可用时 plan 报错；兼容旧 `watermark.files` 写法。Linux 用真实 ffmpeg 叠加红图+白字并通过帧亮度校验（图区 YAVG 81 对 16、文字区 YMAX 235 对 16）。
@@ -124,6 +125,7 @@ Linux 验证环境用 `本地 WSL + frampp 运行时`（WSL + frampp，PHP 8.5.9
 - **登录改造已落地（代码）**：`AdminUserStore` 以 `password_hash(..., PASSWORD_BCRYPT)` 存哈希、`password_verify` 校验；`bin/tvatask user:init|user:passwd` 初始化/重置；改密递增 `auth_version` 使旧会话失效。Linux 验证由实现方完成（登录链路完整）。
 - **T4-19 展示层收敛已落地（`84cbc0d`，T4-19b 收尾 `ba30608`）**：列表/详情去 digest、配置与转码的 argv 进「诊断信息」折叠、原始 tvlist 进「高级模式」折叠、系统页 listen/paths 进诊断折叠、概览去 plan digest/spec_hash；35 个按钮与 `data-action` 审计无静默项。
 - 水印真实素材运行验证已完成（T4-41，`2c32eeb）：真实 ffmpeg 图片+文字叠加、帧亮度校验通过；deep 质量检查已在 Linux 用真实 ffmpeg/ffprobe 验证通过（已验证）。
+- **0.6.0 P2 未实现 / 实验性（必须如实说明，不许美化）**：LL-HLS **未实现**（本机 ffmpeg 8.0.1 无 `-hls_part` 等低延迟参数，只有「明确报不支持」路径）；multi-pass **实验性**（约半数运行在末帧报 x264 2pass/mbtree 收敛失败、退出码 187，产物完整但不稳定，默认关闭，**不计入 0.6.0 发布点**）；**按客户端能力选档未实现**；雪碧图为启动时生成一次、非周期重生成，管理台无入口；按需转码冷启动首个请求可能先拿旧 playlist、依赖访问日志可读、旧站点片段需重装才有 `log` 指令。
 - 源池/主备切换、运行期受限重写、孤儿回收、tmpfs critical 保护未实现。
 - 服务访问（HLS/DASH 子路径、独立端口、IP/CIDR 访问控制）与 `caddy-access` 未实现。
 - **兼容模式（旧版绿色界面，迁移用）已落地（`41b9b1a`）**：入口、列表、单/全部启停、增改删、日志；英文旧样式，资产复制自 old（哈希一致）。当前路由 `/legacy`，**2026-12-08 起迁 `/admin/legacy`**（T4-44）；见 03 第 5.9 节与 02 T4-20~22。

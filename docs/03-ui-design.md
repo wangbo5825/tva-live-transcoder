@@ -209,7 +209,7 @@
   - **视频/音频编码器用下拉选择**，选项来自能力清单；`verified` 可选、`detected` 标注未验证、`absent` 置灰。
   - 码控：bitrate/CBR/VBR/CRF/CQ + bitrate/maxBitrate/bufSize/crf/cq；分辨率、帧率、像素格式。
   - 详细参数：preset（ultrafast…veryslow；硬编 p1–p7）、profile、level、GOP/关键帧间隔、tune、x264/x265 参数。
-  - 音频：编码器、码率、采样率、声道、布局、响度；滤镜；GPU 策略（auto/off/force、设备、降级链）；P2 开关（fMP4/LL-HLS、multi-pass）。
+  - 音频：编码器、码率、采样率、声道、布局、响度；滤镜；GPU 策略（auto/off/force、设备、降级链）；P2 开关（fMP4；multi-pass 标「实验性」且默认关闭）。**LL-HLS 未实现**：界面不提供该开关，外部传参或旧配置命中时明确提示不支持，不静默降级、不显示假选项。
 - GPU 状态：`verified / detected / absent` 三态；`detected` 只能显示“检测到但未验证”，不可选择保存；`force` 在 absent 时保存前报错。
 - 引用关系：点击“引用”展示使用该参数的输出与频道，便于评估修改影响。
 - 合并提示：默认不显示；仅在无法合并或参数冲突时提示原因。
