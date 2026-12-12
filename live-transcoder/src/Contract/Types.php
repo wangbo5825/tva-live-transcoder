@@ -169,6 +169,8 @@ final class RuntimeContext
         public readonly string $ffprobe,
         public readonly ?\Streaming\Kernel\CapabilityIndex $capabilities = null,
         public readonly string $logFfmpegLevel = self::DEFAULT_FFMPEG_LOG_LEVEL,
+        /** 子系统自身的 PHP 解释器（批处理脚本如 bin/tva-sprite 用；空表示未知）。 */
+        public readonly string $php = '',
     ) {}
 }
 

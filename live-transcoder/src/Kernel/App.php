@@ -112,6 +112,7 @@ final class App
             ffprobe: $config['ffprobe'],
             capabilities: $capabilities,
             logFfmpegLevel: $level,
+            php: (string)($config['php'] ?? ''),
         );
     }
 

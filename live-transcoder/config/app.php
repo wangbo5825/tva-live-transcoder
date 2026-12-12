@@ -25,6 +25,8 @@ return [
     ],
     'ffmpeg' => getenv('TVA_FFMPEG') ?: '/usr/bin/ffmpeg',
     'ffprobe' => getenv('TVA_FFPROBE') ?: '/usr/bin/ffprobe',
+    // 子系统自身的 PHP 解释器：批处理脚本（bin/tva-sprite）用，避免依赖 systemd/PATH。
+    'php' => getenv('TVA_PHP') ?: (PHP_BINARY !== '' ? PHP_BINARY : (is_executable('/opt/frampp/bin/php') ? '/opt/frampp/bin/php' : 'php')),
     // 配置期工具（T4-38/T4-48）：tcpdump 抓包、tshark 解析、ip 网卡信息；缺失只禁用对应功能。
     'tools' => [
         'tcpdump' => getenv('TVA_TCPDUMP') ?: '/usr/bin/tcpdump',

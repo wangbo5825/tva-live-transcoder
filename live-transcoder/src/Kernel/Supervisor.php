@@ -113,12 +113,18 @@ final class Supervisor
             $taskId = $config->name . ':' . $spec->role;
             $specHash = $this->specHash($config, $spec);
             $this->store->upsertTask($taskId, $config->name, $spec->role, $desiredOn ? 'on' : 'off', $specHash);
+            // T6-04：批处理任务（thumbnail/sprite/multi-pass 第一遍）状态不参与频道聚合，也不能把频道拖成 DEGRADED。
+            $isBatch = (string)($spec->labels['batch'] ?? '') === '1';
+            $stateOut = static function (string $state) use (&$states, $isBatch): void {
+                // 批处理任务失败/退避不能把频道拖成 DEGRADED 或 BACKOFF。
+                $states[] = $isBatch ? 'RUNNING' : $state;
+            };
 
             if (!$desiredOn) {
                 if ($this->stopTask($config->name, $spec, $taskId)) {
                     $stopped++;
                 }
-                $states[] = 'STOPPED';
+                $stateOut('STOPPED');
                 continue;
             }
 
@@ -133,7 +139,7 @@ final class Supervisor
                 // 持续失败达到阈值才升级为重启（事件 reason=health，进入退避，避免抖动）。
                 if ($current === 'DEGRADED') {
                     if (!$this->degradedRestartDue($task)) {
-                        $states[] = 'DEGRADED';
+                        $stateOut('DEGRADED');
                         continue;
                     }
                     $this->store->addEvent($taskId, $config->name, 'task.restart', 'DEGRADED', 'STOPPING', 'health');
@@ -147,7 +153,7 @@ final class Supervisor
                         $after = $this->store->getTask($taskId);
                         $states[] = (string)($after['state'] ?? 'BACKOFF');
                     } else {
-                        $states[] = 'DEGRADED';
+                        $stateOut('DEGRADED');
                     }
                     continue;
                 }
@@ -172,7 +178,7 @@ final class Supervisor
                     }
                     $task = $this->store->getTask($taskId);
                 } else {
-                    $states[] = 'RUNNING';
+                    $stateOut('RUNNING');
                     continue;
                 }
             }
@@ -204,43 +210,45 @@ final class Supervisor
                         continue;
                     }
                 } else {
-                    $states[] = 'QUARANTINED';
+                    $stateOut('QUARANTINED');
                     continue;
                 }
             }
 
             // T6-03：批处理任务（multi-pass 第一遍）成功后保持 EXITED_OK，不重复拉起。
             if (($task['state'] ?? '') === 'EXITED_OK') {
-                $states[] = 'EXITED_OK';
+                $stateOut('EXITED_OK');
                 continue;
             }
 
             $nextAttempt = (int)($task['next_attempt_at'] ?? 0);
             if ($nextAttempt > time()) {
                 $this->store->updateTask($taskId, ['state' => 'BACKOFF']);
-                $states[] = 'BACKOFF';
+                $stateOut('BACKOFF');
                 continue;
             }
 
             // 依赖门控：依赖任务未 RUNNING 或输出未就绪时先不启动，也不计失败次数。
             if (!$this->startReady($config->name, $spec)) {
                 $this->store->updateTask($taskId, ['state' => 'PENDING', 'queued_at' => time()]);
-                $states[] = 'PENDING';
+                $stateOut('PENDING');
                 continue;
             }
 
-            if ($spawnBudget <= 0) {
+            if (!$isBatch && $spawnBudget <= 0) {
                 $this->store->updateTask($taskId, ['state' => 'PENDING', 'queued_at' => time()]);
-                $states[] = 'PENDING';
+                $stateOut('PENDING');
                 continue;
             }
 
             if ($this->startTask($config, $spec, $taskId, $task, $specHash)) {
                 $spawned++;
-                $spawnBudget--;
-                $states[] = 'RUNNING';
+                if (!$isBatch) {
+                    $spawnBudget--;
+                }
+                $stateOut('RUNNING');
             } else {
-                $states[] = 'FAILED';
+                $stateOut('FAILED');
             }
         }
 
@@ -376,6 +384,7 @@ final class Supervisor
                     ? (int)$spec->labels['sourceId'] : null,
                 'source_down_since' => null,
                 'passlog' => (string)($spec->labels['passlog'] ?? ''),
+                'batch' => (string)($spec->labels['batch'] ?? '') === '1' ? 1 : 0,
             ]);
             $this->store->addEvent($taskId, $config->name, 'task.started', (string)$task['state'], 'RUNNING', null, $spec->role);
             return true;
@@ -448,8 +457,10 @@ final class Supervisor
             $this->store->finishRun((string)$task['run_id'], 'EXITED', $exit['exit_code'], $exit['exit_signal']);
         }
         $role = (string)($task['role'] ?? '');
-        // T6-03：multi-pass 的第一遍是批处理——成功即 EXITED_OK，供第二遍依赖放行；失败才进退避。
-        if ($role === 'pass1') {
+        // T6-03/T6-04：批处理任务（multi-pass 第一遍、缩略图、雪碧图）成功即 EXITED_OK，
+        // 供依赖它的后续批处理放行；失败才进退避，且不影响常驻任务与频道状态。
+        $isBatchTask = $role === 'pass1' || ((int)($task['batch'] ?? 0)) === 1;
+        if ($isBatchTask) {
             if ((int)($exit['exit_code'] ?? 1) === 0) {
                 $this->store->updateTask($taskId, [
                     'state' => 'EXITED_OK',
@@ -457,7 +468,7 @@ final class Supervisor
                     'pgid' => null,
                     'run_id' => null,
                 ]);
-                $this->store->addEvent($taskId, $channel, 'task.batch.done', 'RUNNING', 'EXITED_OK', 'multi_pass');
+                $this->store->addEvent($taskId, $channel, 'task.batch.done', 'RUNNING', 'EXITED_OK', $role);
                 return;
             }
             $result = $this->recordFailure($channel, $taskId, $task, $spec, 'exit');

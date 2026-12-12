@@ -354,6 +354,20 @@ final class Plugin implements PluginInterface
             }
         }
 
+        // T6-04：缩略图 / 雪碧图（默认关闭；独立 BATCH 进程，失败不影响主任务与频道状态）。
+        if ((bool)$config->get('thumbnail.enabled', false)) {
+            $thumbProcess = $this->buildThumbnailProcess($config, $context, $outputs, $warnings);
+            if ($thumbProcess !== null) {
+                $processes[] = $thumbProcess;
+            }
+        }
+        if ((bool)$config->get('sprite.enabled', false)) {
+            $spriteProcess = $this->buildSpriteProcess($config, $context, $outputs, $warnings);
+            if ($spriteProcess !== null) {
+                $processes[] = $spriteProcess;
+            }
+        }
+
         if ((bool)$config->get('quality.enabled', false)) {
             $todos[] = ['code' => 'todo.quality', 'field' => 'quality.enabled', 'message' => '深度质量检查将在后续里程碑实现'];
         }
@@ -371,6 +385,34 @@ final class Plugin implements PluginInterface
             $font = trim((string)($test['fontFile'] ?? ''));
             if ($font !== '') {
                 $preflight[] = new PreflightCheck('file', $font, true, '字体文件不可读');
+            }
+        }
+
+        // T6-04 源预检：对主输入做一次 ffprobe（默认关闭）；结果进 meta 供事件/界面显示。
+        $inputProbe = null;
+        if ((bool)$config->get('preflight.input', false) && $activeInput !== null && ($activeInput['kind'] ?? 'url') === 'url') {
+            $timeout = max(3, min(5, (int)$config->get('preflight.timeout', 4)));
+            $strictInput = (bool)$config->get('preflight.strictInput', false);
+            try {
+                $runner = new PreflightRunner();
+                $inputProbe = $runner->probeInput($context->ffprobe, (string)$activeInput['url'], $timeout);
+            } catch (\Throwable $e) {
+                $inputProbe = [
+                    'ok' => false, 'protocol' => '', 'video' => '', 'audio' => '',
+                    'width' => 0, 'height' => 0, 'bitrate' => 0,
+                    'error' => $e->getMessage(), 'ms' => 0, 'cached' => false,
+                ];
+            }
+            if (!$inputProbe['ok']) {
+                if ($strictInput) {
+                    $errors[] = 'preflight.strictInput: 主输入探测失败（' . $inputProbe['error'] . '）';
+                } else {
+                    $warnings[] = [
+                        'code' => 'preflight.input_failed',
+                        'field' => 'preflight.input',
+                        'message' => '主输入探测失败（' . $inputProbe['error'] . '），已继续',
+                    ];
+                }
             }
         }
 
@@ -413,6 +455,7 @@ final class Plugin implements PluginInterface
                 'warnings' => $warnings,
                 'todos' => $todos,
                 'hooks' => $hooks,
+                'input_probe' => $inputProbe,
             ],
         );
     }
@@ -2401,6 +2444,157 @@ final class Plugin implements PluginInterface
             $args[] = implode(',', $filters);
         }
         return $args;
+    }
+
+    /**
+     * T6-04 缩略图 BATCH：从 HLS 入口按 preview.interval 抽 count 帧，落在 <hls>/preview/。
+     * 复用 preview.size/format/interval；batch=1 让运行时按批处理处理（EXITED_OK、不进频道状态）。
+     *
+     * @param list<array<string,mixed>> $outputs
+     */
+    private function buildThumbnailProcess(ChannelConfig $config, RuntimeContext $context, array $outputs, array &$warnings): ?ProcessSpec
+    {
+        $hls = null;
+        foreach ($outputs as $output) {
+            if ($output['type'] === 'hls') {
+                $hls = $output;
+                break;
+            }
+        }
+        if ($hls === null) {
+            $warnings[] = ['code' => 'thumbnail.no_hls', 'field' => 'thumbnail.enabled', 'message' => '缩略图需要至少一个 HLS 输出'];
+            return null;
+        }
+        $interval = $this->durationToSeconds((string)$config->get('preview.interval', '60s'));
+        $size = (string)$config->get('preview.size', '320x180');
+        $format = strtolower((string)$config->get('preview.format', 'jpg'));
+        $count = max(1, min(120, (int)$config->get('thumbnail.count', 12)));
+        $dir = rtrim((string)$hls['path'], '/') . '/preview';
+        $playlist = rtrim((string)$hls['path'], '/') . ($this->isAbrEnabled($hls) ? '/master.m3u8' : '/playlist.m3u8');
+        $argv = [
+            $context->ffmpeg, '-hide_banner', '-loglevel', 'error',
+            '-i', $playlist,
+            '-vf', 'fps=1/' . max(1, $interval) . ',scale=' . $size,
+            '-frames:v', (string)$count,
+            '-q:v', '3',
+            '-f', 'image2',
+            '-strftime', '1',
+            $dir . '/%Y%m%d%H%M%S.' . $format,
+        ];
+        return new ProcessSpec(
+            role: 'thumbnail',
+            binary: $context->ffmpeg,
+            argv: $argv,
+            prepare: [['kind' => 'mkdir', 'target' => $dir]],
+            health: [],
+            restart: new RestartPolicy('on-failure', 2000, 30000, 2, 600000, 900000),
+            stop: new StopPolicy(15, 2000, 9, 1000),
+            resources: new ResourceLimits(null, null, null, 10, 20),
+            log: new LogPolicy(),
+            outputs: [['kind' => 'thumbnail', 'target' => $dir]],
+            singletonKey: $config->name . ':thumbnail',
+            dependsOn: ['main'],
+            labels: [
+                'channel' => $config->name,
+                'role' => 'thumbnail',
+                'protocol' => 'file',
+                'output' => 'thumbnail',
+                'profile' => '',
+                'mergeUnit' => '',
+                'batch' => '1',
+                'outputKind' => '',
+                'outputTarget' => $dir,
+                'thumbnailCount' => (string)$count,
+                'thumbnailInterval' => (string)$interval,
+                'awaitPlaylist' => $playlist,
+            ],
+        );
+    }
+
+    /**
+     * T6-04 雪碧图 BATCH：等缩略图批处理完成后，把预览帧拼成雪碧图并写描述文件。
+     *
+     * @param list<array<string,mixed>> $outputs
+     */
+    private function buildSpriteProcess(ChannelConfig $config, RuntimeContext $context, array $outputs, array &$warnings): ?ProcessSpec
+    {
+        $hls = null;
+        foreach ($outputs as $output) {
+            if ($output['type'] === 'hls') {
+                $hls = $output;
+                break;
+            }
+        }
+        if ($hls === null) {
+            $warnings[] = ['code' => 'sprite.no_hls', 'field' => 'sprite.enabled', 'message' => '雪碧图需要至少一个 HLS 输出'];
+            return null;
+        }
+        $previewOn = (bool)$config->get('preview.enabled', false);
+        $thumbnailOn = (bool)$config->get('thumbnail.enabled', false);
+        if (!$previewOn && !$thumbnailOn) {
+            $warnings[] = [
+                'code' => 'sprite.no_frames',
+                'field' => 'sprite.enabled',
+                'message' => '雪碧图需要 preview.enabled 或 thumbnail.enabled 之一来产生帧',
+            ];
+            return null;
+        }
+        $dir = rtrim((string)$hls['path'], '/') . '/preview';
+        $sprite = $dir . '/sprite.jpg';
+        $json = $dir . '/sprite.json';
+        $cols = max(1, min(20, (int)$config->get('sprite.cols', 5)));
+        $rows = max(1, min(20, (int)$config->get('sprite.rows', 4)));
+        $tile = (string)$config->get('sprite.tile', '160x90');
+        $interval = max(1, $this->durationToSeconds((string)$config->get('sprite.interval', '60s')));
+        $script = rtrim((string)($context->root ?? ''), '/\\') . '/bin/tva-sprite';
+        $php = $context->php !== '' ? $context->php : 'php';
+        $argv = [
+            $php, $script,
+            '--dir', $dir,
+            '--cols', (string)$cols,
+            '--rows', (string)$rows,
+            '--tile', $tile,
+            '--interval', (string)$interval,
+            '--out', $sprite,
+            '--json', $json,
+            '--ffmpeg', $context->ffmpeg,
+        ];
+        // 有缩略图批处理时等它 EXITED_OK；否则跟随常驻预览进程。
+        $dependsOn = $thumbnailOn ? ['thumbnail'] : ['preview'];
+        $labels = [
+            'channel' => $config->name,
+            'role' => 'sprite',
+            'protocol' => 'file',
+            'output' => 'sprite',
+            'profile' => '',
+            'mergeUnit' => '',
+            'batch' => '1',
+            'outputKind' => '',
+            'outputTarget' => $sprite,
+            'spriteImage' => $sprite,
+            'spriteDescriptor' => $json,
+            'spriteCols' => (string)$cols,
+            'spriteRows' => (string)$rows,
+            'spriteTile' => $tile,
+        ];
+        if ($thumbnailOn) {
+            $labels['afterBatch'] = 'thumbnail';
+        }
+        return new ProcessSpec(
+            role: 'sprite',
+            binary: $php,
+            argv: $argv,
+            prepare: [['kind' => 'mkdir', 'target' => $dir]],
+            health: [],
+            restart: new RestartPolicy('on-failure', 2000, 30000, 2, 600000, 900000),
+            stop: new StopPolicy(15, 2000, 9, 1000),
+            resources: new ResourceLimits(null, null, null, 5, 20),
+            log: new LogPolicy(),
+            outputs: [['kind' => 'sprite', 'target' => $sprite]],
+            singletonKey: $config->name . ':sprite',
+            dependsOn: $dependsOn,
+            labels: $labels,
+        );
     }
 
     /**

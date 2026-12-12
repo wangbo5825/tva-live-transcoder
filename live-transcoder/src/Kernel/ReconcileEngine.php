@@ -205,6 +205,27 @@ final class ReconcileEngine
 
                 if ($this->store->latestPlanDigest($config->name) !== $config->digest) {
                     $this->store->savePlanSnapshot($config->name, $config->digest, $this->planToArray($plan));
+                    // T6-04：源预检结果在配置变化时落一条事件（供界面显示编码/分辨率/码率）。
+                    $probe = is_array($plan->meta['input_probe'] ?? null) ? $plan->meta['input_probe'] : null;
+                    if ($probe !== null) {
+                        $this->store->addEvent(
+                            null,
+                            $config->name,
+                            $probe['ok'] ? 'input.probed' : 'input.probe_failed',
+                            null,
+                            null,
+                            (string)($probe['protocol'] ?? ''),
+                            (string)json_encode([
+                                'video' => $probe['video'] ?? '',
+                                'audio' => $probe['audio'] ?? '',
+                                'width' => (int)($probe['width'] ?? 0),
+                                'height' => (int)($probe['height'] ?? 0),
+                                'bitrate' => (int)($probe['bitrate'] ?? 0),
+                                'ms' => (int)($probe['ms'] ?? 0),
+                                'error' => $probe['error'] ?? '',
+                            ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)
+                        );
+                    }
                 }
 
                 $result = $this->supervisor->reconcileChannel($channel, $config, $plan, $budget);

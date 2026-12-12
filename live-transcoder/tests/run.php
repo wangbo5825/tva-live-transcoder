@@ -3481,6 +3481,292 @@ TV;
     }
     check(str_contains($mpLiveError, 'multiPass'), 'w38 multi-pass rejected for live output', $mpLiveError);
 
+    // W47（T6-04）：缩略图/雪碧图 BATCH 与源预检 ffprobe —— 默认关闭不改计划。
+    $w47Base = "#type transcode\n#enabled false\n#inputs.0.url rtsp://127.0.0.1/live/w47\n"
+        . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n"
+        . "#outputs.0.path {$tmp}/w47-hls\n#outputs.0.segment 2\n#outputs.0.list 4\n";
+    $w47PlanDefault = $planner->plan($w38Loader->loadString($w47Base, 'w47def'), $context);
+    $w47Roles = array_map(static fn ($p): string => (string)$p->role, $w47PlanDefault->processes);
+    check($w47Roles === ['main'], 'w47 default plan has no batch processes', implode(',', $w47Roles));
+    check(
+        !str_contains(implode(' ', $w47PlanDefault->processes[0]->argv), '-frames:v'),
+        'w47 default main argv unchanged'
+    );
+
+    $w47ThumbPlan = $planner->plan($w38Loader->loadString($w47Base . "#thumbnail.enabled true\n#thumbnail.count 6\n", 'w47thumb'), $context);
+    $w47ThumbRoles = array_map(static fn ($p): string => (string)$p->role, $w47ThumbPlan->processes);
+    check($w47ThumbRoles === ['main', 'thumbnail'], 'w47 thumbnail adds batch process', implode(',', $w47ThumbRoles));
+    $w47Thumb = $w47ThumbPlan->processes[1];
+    check(($w47Thumb->labels['batch'] ?? '') === '1' && $w47Thumb->dependsOn === ['main'], 'w47 thumbnail is batch on main');
+    $w47ThumbArgv = implode(' ', $w47Thumb->argv);
+    check(
+        str_contains($w47ThumbArgv, '-frames:v 6') && str_contains($w47ThumbArgv, 'image2')
+            && str_contains($w47ThumbArgv, $tmp . '/w47-hls/preview/'),
+        'w47 thumbnail argv exports frames to preview dir',
+        $w47ThumbArgv
+    );
+
+    $w47SpritePlan = $planner->plan(
+        $w38Loader->loadString($w47Base . "#thumbnail.enabled true\n#sprite.enabled true\n#sprite.cols 3\n#sprite.rows 2\n#sprite.tile 160x90\n#sprite.interval 30s\n", 'w47sprite'),
+        $context
+    );
+    $w47Sprite = null;
+    foreach ($w47SpritePlan->processes as $w47p) {
+        if ($w47p->role === 'sprite') {
+            $w47Sprite = $w47p;
+        }
+    }
+    check($w47Sprite !== null, 'w47 sprite adds batch process');
+    if ($w47Sprite !== null) {
+        check(($w47Sprite->labels['batch'] ?? '') === '1' && $w47Sprite->dependsOn === ['thumbnail'], 'w47 sprite batch after thumbnail');
+        check(($w47Sprite->labels['afterBatch'] ?? '') === 'thumbnail', 'w47 sprite uses afterBatch gating');
+        check(
+            str_contains((string)($w47Sprite->labels['spriteDescriptor'] ?? ''), 'sprite.json')
+                && str_contains((string)($w47Sprite->labels['spriteImage'] ?? ''), 'sprite.jpg'),
+            'w47 sprite labels carry artifact paths'
+        );
+        $w47SpriteArgv = implode(' ', $w47Sprite->argv);
+        check(
+            str_contains($w47SpriteArgv, 'tva-sprite') && str_contains($w47SpriteArgv, '--cols 3')
+                && str_contains($w47SpriteArgv, '--rows 2') && str_contains($w47SpriteArgv, '--interval 30'),
+            'w47 sprite argv parameterized',
+            $w47SpriteArgv
+        );
+    }
+
+    $w47SpriteOnly = $planner->plan($w38Loader->loadString($w47Base . "#sprite.enabled true\n", 'w47s2'), $context);
+    $w47SpriteOnlyRoles = array_map(static fn ($p): string => (string)$p->role, $w47SpriteOnly->processes);
+    check($w47SpriteOnlyRoles === ['main'], 'w47 sprite without frames does not spawn');
+    $w47SpriteWarn = array_values(array_filter(
+        (array)($w47SpriteOnly->meta['warnings'] ?? []),
+        static fn ($w): bool => is_array($w) && ($w['code'] ?? '') === 'sprite.no_frames'
+    ));
+    check($w47SpriteWarn !== [], 'w47 sprite warns when no frame source');
+
+    // W49：雪碧图「图上第 N 格 = 描述文件第 N 帧」。
+    // 旧实现用 glob 直接读整个 preview 目录：选的是最新 N 张，ffmpeg 却从最早读；
+    // 损坏帧还会被 mjpeg 静默跳过（ffmpeg 仍返回 0），图与描述必然错位。
+    // 这里用 6 张红（早）+ 6 张蓝（晚）+ 1 张损坏帧 + 非图片 + 上一轮 sprite.jpg 验证。
+    if (DIRECTORY_SEPARATOR === '/') {
+        $w49Dir = $tmp . '/w49-sprite';
+        @mkdir($w49Dir, 0700, true);
+        $w49Groups = [
+            ['red', ['20261213000000', '20261213000010', '20261213000020', '20261213000030', '20261213000040', '20261213000050']],
+            ['blue', ['20261213010000', '20261213010010', '20261213010020', '20261213010030', '20261213010040', '20261213010050']],
+        ];
+        $w49Made = true;
+        foreach ($w49Groups as [$w49Color, $w49Stamps]) {
+            foreach ($w49Stamps as $w49Stamp) {
+                @exec(
+                    '/usr/bin/ffmpeg -hide_banner -loglevel error -y -f lavfi -i '
+                    . escapeshellarg('color=c=' . $w49Color . ':s=320x180') . ' -frames:v 1 '
+                    . escapeshellarg($w49Dir . '/' . $w49Stamp . '.jpg') . ' 2>/dev/null',
+                    $w49ExecOut,
+                    $w49ExecRc
+                );
+                if ($w49ExecRc !== 0) {
+                    $w49Made = false;
+                }
+            }
+        }
+        file_put_contents($w49Dir . '/notes.txt', 'not an image');
+        file_put_contents($w49Dir . '/20261213020000.jpg', random_bytes(64)); // 时间戳最新的损坏帧
+        if ($w49Made) {
+            copy($w49Dir . '/20261213000000.jpg', $w49Dir . '/sprite.jpg');   // 上一轮产物
+        }
+        $w49Php = phpCliBinary();
+        $w49Bin = preg_match('/^php(\d+(\.\d+)*)?(\.exe)?$/', strtolower(basename($w49Php))) === 1
+            ? [$w49Php]
+            : [$w49Php, 'php-cli'];
+        $w49Script = $root . '/bin/tva-sprite';
+        $w49RunSprite = static function (string $dir) use ($w49Bin, $w49Script): array {
+            $desc = [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+            $proc = @proc_open(
+                array_merge($w49Bin, [$w49Script, '--dir', $dir, '--cols', '3', '--rows', '2', '--tile', '160x90',
+                    '--interval', '30', '--out', $dir . '/sprite.jpg', '--json', $dir . '/sprite.json',
+                    '--ffmpeg', '/usr/bin/ffmpeg']),
+                $desc,
+                $pipes
+            );
+            if (!is_resource($proc)) {
+                return [255, '', 'cannot spawn', null];
+            }
+            $out = (string)stream_get_contents($pipes[1]);
+            $err = (string)stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $code = proc_close($proc);
+            $json = is_file($dir . '/sprite.json')
+                ? json_decode((string)file_get_contents($dir . '/sprite.json'), true)
+                : null;
+            return [$code, $out, $err, $json];
+        };
+        if (!$w49Made) {
+            check(true, 'w49 sprite frame alignment (ffmpeg 不可用，跳过)');
+        } else {
+            [$w49Code, , $w49Err, $w49Json] = $w49RunSprite($w49Dir);
+            check($w49Code === 0 && is_array($w49Json), 'w49 sprite generated', trim($w49Err));
+            if (is_array($w49Json)) {
+                $w49Frames = (array)($w49Json['frames'] ?? []);
+                check(count($w49Frames) === 6, 'w49 sprite keeps exactly the newest grid', 'frames=' . count($w49Frames));
+                check((int)($w49Json['sprite']['frames'] ?? 0) === 6, 'w49 descriptor frame count matches');
+                $w49First = (string)($w49Frames[0]['file'] ?? '');
+                check(str_starts_with($w49First, '2026121301'), 'w49 first frame is from newest group', $w49First);
+                check(
+                    !str_starts_with($w49First, 'sprite'),
+                    'w49 previous sprite output excluded from frames',
+                    $w49First
+                );
+                $w49Times = array_map(static fn ($f): int => (int)($f['time'] ?? -1), $w49Frames);
+                check($w49Times === [0, 10, 20, 30, 40, 50], 'w49 frame times from filename', implode(',', $w49Times));
+                check((string)($w49Json['sprite']['time_source'] ?? '') === 'filename', 'w49 descriptor marks filename time source');
+                check(
+                    in_array('20261213020000.jpg', (array)($w49Json['sprite']['skipped'] ?? []), true),
+                    'w49 corrupt frame skipped and recorded',
+                    (string)json_encode($w49Json['sprite']['skipped'] ?? [])
+                );
+                $w49Dims = trim((string)@shell_exec(
+                    '/usr/bin/ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 '
+                    . escapeshellarg($w49Dir . '/sprite.jpg') . ' 2>/dev/null'
+                ));
+                check($w49Dims === '480,180', 'w49 sprite dimensions match grid', $w49Dims);
+                $w49PxFile = $w49Dir . '/px.rgb';
+                @exec(
+                    '/usr/bin/ffmpeg -hide_banner -loglevel error -y -i ' . escapeshellarg($w49Dir . '/sprite.jpg')
+                    . ' -vf ' . escapeshellarg('format=rgb24,crop=2:2:2:2,scale=1:1') . ' -f rawvideo '
+                    . escapeshellarg($w49PxFile) . ' 2>/dev/null'
+                );
+                $w49Px = is_file($w49PxFile) ? (string)file_get_contents($w49PxFile) : '';
+                $w49R = strlen($w49Px) >= 3 ? ord($w49Px[0]) : -1;
+                $w49B = strlen($w49Px) >= 3 ? ord($w49Px[2]) : -1;
+                check(
+                    $w49R >= 0 && $w49B > 180 && $w49R < 80,
+                    'w49 first tile pixels belong to newest group',
+                    "r={$w49R} b={$w49B}"
+                );
+            }
+            // 只有 3 张图：照样生成，frames=3。
+            $w49Three = $tmp . '/w49-sprite3';
+            @mkdir($w49Three, 0700, true);
+            foreach (['20261213010030', '20261213010040', '20261213010050'] as $w49Stamp3) {
+                copy($w49Dir . '/' . $w49Stamp3 . '.jpg', $w49Three . '/' . $w49Stamp3 . '.jpg');
+            }
+            [$w49Code3, , $w49Err3, $w49Json3] = $w49RunSprite($w49Three);
+            check($w49Code3 === 0 && is_array($w49Json3), 'w49 sprite works with three frames', trim($w49Err3));
+            if (is_array($w49Json3)) {
+                check((int)($w49Json3['sprite']['frames'] ?? 0) === 3, 'w49 three-frame descriptor count');
+                check(
+                    (string)($w49Json3['frames'][2]['file'] ?? '') === '20261213010050.jpg',
+                    'w49 three-frame order preserved',
+                    (string)($w49Json3['frames'][2]['file'] ?? '')
+                );
+            }
+        }
+    }
+
+    // 源预检：真实文件 → ok；不可达地址 → 失败但默认不阻断；strictInput 才阻断。
+    if (DIRECTORY_SEPARATOR === '/') {        $w47Sample = $tmp . '/w47-input.ts';
+        @exec('/usr/bin/ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=160x90:rate=10 -t 2 '
+            . '-c:v libx264 -preset ultrafast -f mpegts ' . escapeshellarg($w47Sample) . ' 2>/dev/null');
+        $w47Runner = new \Streaming\Kernel\PreflightRunner();
+        if (is_file($w47Sample) && filesize($w47Sample) > 0) {
+            $probeOk = $w47Runner->probeInput('/usr/bin/ffprobe', $w47Sample, 4);
+            check(
+                $probeOk['ok'] === true && $probeOk['video'] !== '' && $probeOk['width'] === 160,
+                'w47 input probe parses real file',
+                (string)json_encode($probeOk, JSON_UNESCAPED_UNICODE)
+            );
+        } else {
+            check(true, 'w47 input probe parses real file (ffmpeg 不可用，跳过)');
+        }
+        $probeBad = $w47Runner->probeInput('/usr/bin/ffprobe', 'udp://127.0.0.1:5998', 3);
+        check($probeBad['ok'] === false && $probeBad['error'] !== '', 'w47 input probe reports unreachable input', (string)$probeBad['error']);
+
+        $w47ProbeCtx = new \Streaming\Contract\RuntimeContext(
+            root: $root,
+            paths: ['config' => $root . '/config', 'encoding_params' => $root . '/config/encoding-params', 'tvlist' => $root . '/config/tvlist'],
+            ffmpeg: '/usr/bin/ffmpeg',
+            ffprobe: '/usr/bin/ffprobe',
+            capabilities: null,
+        );
+        $w47FailBase = str_replace('rtsp://127.0.0.1/live/w47', 'udp://127.0.0.1:5998', $w47Base);
+        $w47SoftPlan = $planner->plan(
+            $w38Loader->loadString($w47FailBase . "#preflight.input true\n#preflight.timeout 3\n", 'w47soft'),
+            $w47ProbeCtx
+        );
+        check(($w47SoftPlan->meta['input_probe']['ok'] ?? true) === false, 'w47 probe failure recorded in meta');
+        check(count($w47SoftPlan->processes) >= 1, 'w47 probe failure does not block plan');
+        $w47StrictError = '';
+        try {
+            $planner->plan(
+                $w38Loader->loadString($w47FailBase . "#preflight.input true\n#preflight.strictInput true\n#preflight.timeout 3\n", 'w47strict'),
+                $w47ProbeCtx
+            );
+        } catch (\Throwable $e) {
+            $w47StrictError = $e->getMessage();
+        }
+        check(str_contains($w47StrictError, 'strictInput'), 'w47 strictInput blocks on probe failure', $w47StrictError);
+    }
+
+    // 批处理生命周期：成功→EXITED_OK；失败→BACKOFF；两者都不影响频道状态。
+    if (DIRECTORY_SEPARATOR === '/') {
+        $w47BatchStore = StateStore::open($tmp . '/w47-batch.sqlite');
+        $w47BatchSup = new Supervisor($w47BatchStore, $backend);
+        $w47BatchStore->upsertChannel('bt', 'transcode', 'digest', true);
+        $w47BatchConfig = new ChannelConfig('bt', 'transcode', '', '', [], 'digest');
+        $w47Main = new ProcessSpec(
+            role: 'main',
+            binary: '/bin/sh',
+            argv: ['/bin/sh', '-c', 'sleep 30'],
+            labels: ['restartInterval' => 'off']
+        );
+        $w47BatchOk = new ProcessSpec(
+            role: 'thumbnail',
+            binary: '/bin/sh',
+            argv: ['/bin/sh', '-c', 'exit 0'],
+            dependsOn: ['main'],
+            labels: ['batch' => '1', 'outputKind' => '']
+        );
+        $w47BatchPlan = new TaskPlan('service', [$w47Main, $w47BatchOk]);
+        $w47Budget = 3;
+        $w47BatchResult = $w47BatchSup->reconcileChannel($w47BatchStore->getChannel('bt'), $w47BatchConfig, $w47BatchPlan, $w47Budget);
+        sleep(1);
+        $w47Budget = 3;
+        $w47BatchResult = $w47BatchSup->reconcileChannel($w47BatchStore->getChannel('bt'), $w47BatchConfig, $w47BatchPlan, $w47Budget);
+        $w47ThumbTask = $w47BatchStore->getTask('bt:thumbnail');
+        check(($w47ThumbTask['state'] ?? '') === 'EXITED_OK', 'w47 batch task exits ok', (string)($w47ThumbTask['state'] ?? '?'));
+        check((int)($w47ThumbTask['batch'] ?? 0) === 1, 'w47 batch flag persisted');
+        check((string)($w47BatchResult['status'] ?? '') === 'RUNNING', 'w47 batch success keeps channel status', (string)($w47BatchResult['status'] ?? '?'));
+        $w47BatchSup->stopChannel('bt');
+
+        // 失败场景：批处理 exit 1，频道仍应保持 main 的 RUNNING。
+        $w47FailStore = StateStore::open($tmp . '/w47-batch-fail.sqlite');
+        $w47FailSup = new Supervisor($w47FailStore, $backend);
+        $w47FailStore->upsertChannel('btf', 'transcode', 'digest', true);
+        $w47FailConfig = new ChannelConfig('btf', 'transcode', '', '', [], 'digest');
+        $w47FailMain = new ProcessSpec(role: 'main', binary: '/bin/sh', argv: ['/bin/sh', '-c', 'sleep 30'], labels: ['restartInterval' => 'off']);
+        $w47FailBatch = new ProcessSpec(
+            role: 'sprite',
+            binary: '/bin/sh',
+            argv: ['/bin/sh', '-c', 'exit 1'],
+            dependsOn: ['main'],
+            labels: ['batch' => '1', 'outputKind' => '']
+        );
+        $w47FailPlan = new TaskPlan('service', [$w47FailMain, $w47FailBatch]);
+        $w47Budget = 3;
+        $w47FailSup->reconcileChannel($w47FailStore->getChannel('btf'), $w47FailConfig, $w47FailPlan, $w47Budget);
+        usleep(600000);
+        $w47Budget = 3;
+        $w47FailResult = $w47FailSup->reconcileChannel($w47FailStore->getChannel('btf'), $w47FailConfig, $w47FailPlan, $w47Budget);
+        $w47FailTask = $w47FailStore->getTask('btf:sprite');
+        check(in_array((string)($w47FailTask['state'] ?? ''), ['BACKOFF', 'QUARANTINED'], true), 'w47 batch failure backs off', (string)($w47FailTask['state'] ?? '?'));
+        check((string)($w47FailResult['status'] ?? '') === 'RUNNING', 'w47 batch failure keeps channel running', (string)($w47FailResult['status'] ?? '?'));
+        $w47FailEvents = array_column($w47FailStore->listEvents('btf', 50), 'kind');
+        check(!in_array('stream.stalled', $w47FailEvents, true), 'w47 batch failure does not mark degraded');
+        $w47FailSup->stopChannel('btf');
+    }
+
+
 
 
 

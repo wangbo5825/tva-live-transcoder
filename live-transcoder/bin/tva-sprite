@@ -1,0 +1,298 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/**
+ * 雪碧图生成（T6-04，BATCH 进程）：把预览/缩略图拼成一张雪碧图，并输出描述文件。
+ *
+ * 用法：
+ *   tva-sprite --dir <预览目录> --cols <列> --rows <行> --tile <WxH> --interval <秒>
+ *              --out <sprite.jpg> --json <sprite.json> [--ffmpeg /usr/bin/ffmpeg]
+ *
+ * 退出码：0 成功；1 失败（无图/拼接失败）；2 参数错误。
+ *
+ * W49 修正（保证「描述文件第 N 帧 = 图上第 N 格」）：
+ * - 不再用 `-pattern_type glob` 直接读预览目录（那样 ffmpeg 会读全部 jpg、从最早的开始取）。
+ *   改成：先选出最新的 cols×rows 张可用帧，硬链接/复制到临时暂存目录并按序号命名，
+ *   再用 glob 只读暂存目录；临时目录与文件在退出时清理。
+ * - 逐帧解码校验：损坏/截断的图会被 mjpeg 解码器静默跳过（ffmpeg 仍返回 0），
+ *   导致 tile 少一格。这里先跑一次单帧解码，失败的图跳过并记入描述文件。
+ * - 排除本脚本自己的产物（sprite.jpg / sprite.json），否则下一轮会把自己当缩略图。
+ * - 帧时间优先按文件名里的 YmdHis 时间戳换算相对偏移；解析失败或时间倒退时退回
+ *   index×interval，并在描述文件里用 time_source 标明用的是哪种方式。
+ */
+
+$options = [];
+$argvList = array_slice($argv, 1);
+for ($i = 0; $i < count($argvList); $i++) {
+    $arg = (string)$argvList[$i];
+    if (!str_starts_with($arg, '--')) {
+        continue;
+    }
+    $key = substr($arg, 2);
+    if (str_contains($key, '=')) {
+        [$key, $value] = explode('=', $key, 2);
+        $options[$key] = $value;
+    } elseif (isset($argvList[$i + 1]) && !str_starts_with((string)$argvList[$i + 1], '--')) {
+        $options[$key] = (string)$argvList[$i + 1];
+        $i++;
+    } else {
+        $options[$key] = true;
+    }
+}
+
+$dir = rtrim((string)($options['dir'] ?? ''), '/');
+$cols = max(1, (int)($options['cols'] ?? 5));
+$rows = max(1, (int)($options['rows'] ?? 4));
+$tile = (string)($options['tile'] ?? '160x90');
+$interval = max(1, (int)($options['interval'] ?? 60));
+$out = (string)($options['out'] ?? '');
+$jsonPath = (string)($options['json'] ?? '');
+$ffmpeg = (string)($options['ffmpeg'] ?? '/usr/bin/ffmpeg');
+
+if ($dir === '' || $out === '' || $jsonPath === '') {
+    fwrite(STDERR, "用法: tva-sprite --dir <目录> --out <sprite.jpg> --json <sprite.json> [--cols --rows --tile --interval --ffmpeg]\n");
+    exit(2);
+}
+if (preg_match('/^(\d+)x(\d+)$/', $tile, $m) !== 1) {
+    fwrite(STDERR, "ERROR: --tile 需形如 160x90\n");
+    exit(2);
+}
+$tileW = (int)$m[1];
+$tileH = (int)$m[2];
+
+/**
+ * 文件名（不含扩展名）是 YmdHis 时返回时间戳，否则 null。
+ */
+function sprite_file_timestamp(string $stem): ?int
+{
+    if (preg_match('/^(\d{14})$/', $stem, $m) !== 1) {
+        return null;
+    }
+    $dt = \DateTime::createFromFormat('!YmdHis', $m[1]);
+    if (!$dt instanceof \DateTime || $dt->format('YmdHis') !== $m[1]) {
+        return null;
+    }
+    return $dt->getTimestamp();
+}
+
+/**
+ * 单帧解码校验：截断/损坏的图会被 mjpeg 静默跳过，必须单独确认能解出一帧。
+ */
+function sprite_decodable(string $ffmpeg, string $file): bool
+{
+    $nullDevice = DIRECTORY_SEPARATOR === '\\' ? 'NUL' : '/dev/null';
+    $command = [
+        $ffmpeg, '-hide_banner', '-loglevel', 'error', '-xerror',
+        '-i', $file, '-frames:v', '1', '-f', 'null', '-',
+    ];
+    $descriptors = [0 => ['file', $nullDevice, 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+    $proc = @proc_open($command, $descriptors, $pipes);
+    if (!is_resource($proc)) {
+        return false;
+    }
+    stream_get_contents($pipes[1]);
+    stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    return proc_close($proc) === 0;
+}
+
+/** @param list<string> $files */
+function sprite_rm_stage(string $stageDir): void
+{
+    if ($stageDir === '' || !is_dir($stageDir)) {
+        return;
+    }
+    foreach (glob($stageDir . '/*') ?: [] as $staged) {
+        @unlink($staged);
+    }
+    @rmdir($stageDir);
+}
+
+$outReal = realpath($out);
+$jsonReal = realpath($jsonPath);
+$skipNames = [basename($out), basename($jsonPath)];
+$candidates = [];
+foreach (glob($dir . '/*') ?: [] as $file) {
+    if (!is_file($file)) {
+        continue;
+    }
+    if (preg_match('/\.(jpe?g|png)$/i', $file) !== 1) {
+        continue;
+    }
+    $base = basename($file);
+    // 不把雪碧图/描述文件自身当缩略图（否则多轮生成会自我污染）。
+    if (in_array($base, $skipNames, true) || preg_match('/^sprite\.[a-z]+$/i', $base) === 1) {
+        continue;
+    }
+    if ($outReal !== false && realpath($file) === $outReal) {
+        continue;
+    }
+    if ($jsonReal !== false && realpath($file) === $jsonReal) {
+        continue;
+    }
+    $candidates[] = $file;
+}
+sort($candidates);
+
+if ($candidates === []) {
+    fwrite(STDERR, "ERROR: 预览目录里没有可用的缩略图: {$dir}\n");
+    exit(1);
+}
+
+// 同一目录里若混有不同格式（例如改过 preview.format），以最新那张的扩展名为准，避免跨解码器拼接。
+$newestExt = strtolower((string)pathinfo((string)end($candidates), PATHINFO_EXTENSION));
+$candidates = array_values(array_filter(
+    $candidates,
+    static fn (string $file): bool => strtolower((string)pathinfo($file, PATHINFO_EXTENSION)) === $newestExt
+));
+
+$max = $cols * $rows;
+$skipped = [];
+$files = [];
+// 从最新往旧扫描，坏图跳过；只检查有限个候选，避免目录很大时逐张解码拖慢批处理。
+$scanLimit = min(count($candidates), $max * 2 + 4);
+for ($i = count($candidates) - 1; $i >= 0 && count($files) < $max && (count($candidates) - 1 - $i) < $scanLimit; $i--) {
+    $file = $candidates[$i];
+    if (!sprite_decodable($ffmpeg, $file)) {
+        $skipped[] = basename($file);
+        fwrite(STDERR, "WARN: 跳过无法解码的帧: " . basename($file) . "\n");
+        continue;
+    }
+    $files[] = $file;
+}
+$files = array_reverse($files); // 还原为时间正序：第 0 帧 = 图上第 0 格
+if ($files === []) {
+    @unlink($out);
+    @unlink($jsonPath);
+    fwrite(STDERR, "ERROR: 预览目录里的帧都无法解码: {$dir}\n");
+    exit(1);
+}
+
+// 暂存目录：只放本次选中的帧，按序号命名，保证 ffmpeg 读到且只读到这些帧。
+$stageDir = rtrim(sys_get_temp_dir(), '/\\') . '/tva-sprite-' . bin2hex(random_bytes(6));
+if (!@mkdir($stageDir, 0700, true) && !is_dir($stageDir)) {
+    fwrite(STDERR, "ERROR: 无法创建临时目录: {$stageDir}\n");
+    exit(1);
+}
+register_shutdown_function(static function () use (&$stageDir): void {
+    sprite_rm_stage($stageDir);
+});
+
+$ext = $newestExt === 'jpeg' ? 'jpeg' : $newestExt;
+foreach ($files as $index => $file) {
+    $target = sprintf('%s/%06d.%s', $stageDir, $index + 1, $ext);
+    if (!@link($file, $target) && !@copy($file, $target)) {
+        sprite_rm_stage($stageDir);
+        fwrite(STDERR, "ERROR: 无法准备临时帧: " . basename($file) . "\n");
+        exit(1);
+    }
+}
+
+// ffmpeg 拼接：只读暂存目录（内容 = 本次选中的帧，顺序 = 序号）。
+$pattern = $stageDir . '/*.' . $ext;
+$vf = sprintf(
+    'scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,tile=%dx%d',
+    $tileW,
+    $tileH,
+    $tileW,
+    $tileH,
+    $cols,
+    $rows
+);
+$command = [$ffmpeg, '-hide_banner', '-loglevel', 'error', '-y', '-pattern_type', 'glob', '-i', $pattern, '-vf', $vf, '-frames:v', '1', $out];
+$desc = [0 => ['file', DIRECTORY_SEPARATOR === '\\' ? 'NUL' : '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+$proc = @proc_open($command, $desc, $pipes);
+if (!is_resource($proc)) {
+    sprite_rm_stage($stageDir);
+    fwrite(STDERR, "ERROR: 无法启动 ffmpeg 生成雪碧图\n");
+    exit(1);
+}
+$stdout = (string)stream_get_contents($pipes[1]);
+$stderr = (string)stream_get_contents($pipes[2]);
+fclose($pipes[1]);
+fclose($pipes[2]);
+$code = proc_close($proc);
+sprite_rm_stage($stageDir);
+$stageDir = '';
+if ($code !== 0 || !is_file($out) || filesize($out) === 0) {
+    @unlink($out);
+    @unlink($jsonPath);
+    fwrite(STDERR, 'ERROR: 雪碧图生成失败: ' . trim($stderr !== '' ? $stderr : $stdout) . "\n");
+    exit(1);
+}
+
+// 帧时间：优先用文件名时间戳换算相对偏移；任何一张解析不出或时间倒退则整体退回 interval。
+$stamps = [];
+foreach ($files as $file) {
+    $stem = (string)pathinfo($file, PATHINFO_FILENAME);
+    $ts = sprite_file_timestamp($stem);
+    if ($ts === null) {
+        $stamps = [];
+        break;
+    }
+    $stamps[] = $ts;
+}
+$timeSource = 'interval';
+$timeByIndex = [];
+foreach (array_keys($files) as $index) {
+    $timeByIndex[$index] = $index * $interval;
+}
+if ($stamps !== [] && count($stamps) === count($files)) {
+    $first = $stamps[0];
+    $monotonic = true;
+    foreach ($stamps as $ts) {
+        if ($ts < $first) {
+            $monotonic = false;
+            break;
+        }
+    }
+    if ($monotonic) {
+        $timeSource = 'filename';
+        foreach ($stamps as $index => $ts) {
+            $timeByIndex[$index] = $ts - $first;
+        }
+    }
+}
+
+$frames = [];
+foreach ($files as $index => $file) {
+    $frames[] = [
+        'index' => $index,
+        'file' => basename($file),
+        'time' => $timeByIndex[$index],
+        'time_source' => $timeSource,
+        'x' => ($index % $cols) * $tileW,
+        'y' => intdiv($index, $cols) * $tileH,
+        'width' => $tileW,
+        'height' => $tileH,
+        'mtime' => (int)@filemtime($file),
+    ];
+}
+$descriptor = [
+    'sprite' => [
+        'image' => $out,
+        'cols' => $cols,
+        'rows' => $rows,
+        'tile' => ['width' => $tileW, 'height' => $tileH],
+        'width' => $cols * $tileW,
+        'height' => $rows * $tileH,
+        'interval' => $interval,
+        'frames' => count($frames),
+        'time_source' => $timeSource,
+        'skipped' => $skipped,
+        'generated_at' => time(),
+    ],
+    'frames' => $frames,
+];
+$json = json_encode($descriptor, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+if ($json === false || @file_put_contents($jsonPath, $json) === false) {
+    @unlink($out);
+    fwrite(STDERR, "ERROR: 无法写入描述文件: {$jsonPath}\n");
+    exit(1);
+}
+echo 'sprite=' . $out . ' json=' . $jsonPath . ' frames=' . count($frames)
+    . ' time_source=' . $timeSource . ' skipped=' . count($skipped) . "\n";
+exit(0);

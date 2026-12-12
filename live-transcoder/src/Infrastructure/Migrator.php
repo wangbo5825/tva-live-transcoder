@@ -321,6 +321,8 @@ SQL);
             'source_down_since' => 'INTEGER',
             // T6-03：multi-pass 的 passlog 前缀（第二遍结束清理）。
             'passlog' => 'TEXT',
+            // T6-04：批处理任务（缩略图/雪碧图/multi-pass 第一遍），成功即 EXITED_OK，不参与频道状态聚合。
+            'batch' => 'INTEGER NOT NULL DEFAULT 0',
         ];
         foreach ($columns as $name => $definition) {
             if (!isset($existing[$name])) {
