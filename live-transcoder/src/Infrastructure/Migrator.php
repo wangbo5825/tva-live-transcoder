@@ -319,6 +319,8 @@ SQL);
             'active_source_id' => 'INTEGER',
             'failover_count' => 'INTEGER NOT NULL DEFAULT 0',
             'source_down_since' => 'INTEGER',
+            // T6-03：multi-pass 的 passlog 前缀（第二遍结束清理）。
+            'passlog' => 'TEXT',
         ];
         foreach ($columns as $name => $definition) {
             if (!isset($existing[$name])) {

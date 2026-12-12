@@ -98,7 +98,8 @@ final class Plugin implements PluginInterface
         }
 
         $rawOutputs = $config->get('outputs', []);
-        $outputs = $this->normalizeOutputs($rawOutputs, $errors);
+        $hlsOptions = $this->normalizeHlsOptions($config, $context, $errors);
+        $outputs = $this->normalizeOutputs($rawOutputs, $errors, $hlsOptions);
         if ($outputs === [] && (!is_array($rawOutputs) || $rawOutputs === [])) {
             $errors[] = '至少需要一个输出（#outputs.0.type hls 等）';
         }
@@ -181,12 +182,24 @@ final class Plugin implements PluginInterface
                 }
 
                 $this->validateProfile($profile, $output, $index, $context, $errors, $warnings);
+                // T6-03：响度归一化 dialnorm 依赖 AC3/EAC3 编码器选项，其他编码器明确报错。
+                if ($this->loudnessMode($config) === 'dialnorm') {
+                    $audioCodec = strtolower((string)($profile['audio']['codec'] ?? 'copy'));
+                    if (!in_array($audioCodec, ['ac3', 'eac3'], true)) {
+                        $errors[] = "outputs.{$index}.profile: audio.loudness=dialnorm 仅支持 AC3/EAC3 音频编码（当前 {$audioCodec}）";
+                    }
+                }
                 $watermark = $this->resolveWatermark($profile, $context, $index, $errors, $warnings);
                 if ($watermark !== null && trim((string)$output['map']) !== '') {
                     $errors[] = "outputs.{$index}: 水印模式不支持自定义 map";
                 }
                 $preflight = array_merge($preflight, $this->buildPreflight($context, $output, $profile, $errors));
 
+                // T6-03：频道级 audio.loudness 覆盖编码参数内的响度（默认 off，不改变既有 argv）。
+                $channelLoudness = $this->loudnessMode($config);
+                if ($channelLoudness !== 'off' && is_array($profile['audio'] ?? null)) {
+                    $profile['audio']['loudness'] = $channelLoudness;
+                }
                 $prepared[] = [
                     'index' => $index,
                     'output' => $output,
@@ -259,11 +272,66 @@ final class Plugin implements PluginInterface
                 'message' => 'ABR 输出只使用主输入的音视频，额外输入不参与多档编码',
             ];
         }
+        // T6-03：multi-pass 只用于文件型输出（直播默认禁用），且要求单一输出。
+        $multiPass = $this->multiPassEnabled($config);
+        $passLog = '';
+        if ($multiPass) {
+            $liveTypes = [];
+            foreach ($outputs as $output) {
+                if (in_array((string)$output['type'], ['hls', 'dash', 'rtmp', 'flv', 'udp', 'srt'], true)) {
+                    $liveTypes[] = (string)$output['type'];
+                }
+            }
+            if ($liveTypes !== []) {
+                $errors[] = 'encode.multiPass 只支持文件型输出，直播输出不支持（' . implode('/', array_unique($liveTypes)) . '）';
+            } elseif (count($outputs) !== 1) {
+                $errors[] = 'encode.multiPass 需要且仅支持一个文件型输出';
+            }
+            $workDir = rtrim((string)($context->paths['tools_work'] ?? (dirname((string)($context->paths['state'] ?? '')) . '/tmp')), '/\\');
+            $passLog = $workDir . '/passlog/' . $config->name . '-' . substr(hash('sha256', $config->digest), 0, 8);
+        }
         foreach ($groups as $items) {
             $unitNo++;
             $role = $groupCount === 1 ? 'main' : 'unit-' . $unitNo;
             $mergeKey = (string)$items[0]['mergeKey'];
             $mergeUnits[$mergeKey] = ($mergeUnits[$mergeKey] ?? 0) + count($items);
+            if ($multiPass && $role === 'main') {
+                // 第一遍：统计分析写 passlog；第二遍：正式编码并读取 passlog。
+                $processes[] = $this->buildProcess(
+                    $config,
+                    $context,
+                    $activeInput,
+                    array_map(static fn (array $item): array => $item['output'], $items),
+                    $items[0]['profile'],
+                    $items[0]['watermark'],
+                    'pass1',
+                    $mergeKey,
+                    $gpuMode,
+                    $gpuVendor,
+                    $extraInputs,
+                    1,
+                    $passLog,
+                    ['outputKind' => '', 'outputTarget' => '', 'passlog' => $passLog],
+                );
+                $processes[] = $this->buildProcess(
+                    $config,
+                    $context,
+                    $activeInput,
+                    array_map(static fn (array $item): array => $item['output'], $items),
+                    $items[0]['profile'],
+                    $items[0]['watermark'],
+                    $role,
+                    $mergeKey,
+                    $gpuMode,
+                    $gpuVendor,
+                    $extraInputs,
+                    2,
+                    $passLog,
+                    ['passlog' => $passLog, 'afterBatch' => 'pass1'],
+                    ['pass1'],
+                );
+                continue;
+            }
             $processes[] = $this->buildProcess(
                 $config,
                 $context,
@@ -633,7 +701,7 @@ final class Plugin implements PluginInterface
     /**
      * @return list<array<string,mixed>>
      */
-    private function normalizeOutputs(mixed $raw, array &$errors): array
+    private function normalizeOutputs(mixed $raw, array &$errors, array $hlsOptions = []): array
     {
         if (!is_array($raw)) {
             $errors[] = 'outputs 必须是数组';
@@ -702,9 +770,128 @@ final class Plugin implements PluginInterface
                 'map' => trim((string)($item['map'] ?? '')),
                 'options' => is_array($item['options'] ?? null) ? $item['options'] : [],
                 'abr' => $abr,
+                // T6-01：HLS 切片容器与 LL-HLS 由频道级 hls.* 决定（默认 mpegts/off，argv 不变）。
+                'segmentType' => (string)($hlsOptions['segmentType'] ?? 'mpegts'),
+                'lowLatency' => (bool)($hlsOptions['lowLatency'] ?? false),
+                'partDuration' => (float)($hlsOptions['partDuration'] ?? 0.5),
             ];
         }
         return $outputs;
+    }
+
+    /** T6-03：encode.multiPass 开关（默认 off，直播默认禁用）。 */
+    private function multiPassEnabled(ChannelConfig $config): bool
+    {
+        $raw = $config->get('encode.multiPass', false);
+        if (is_bool($raw)) {
+            return $raw;
+        }
+        return in_array(strtolower(trim((string)$raw)), ['on', 'true', '1', 'yes'], true);
+    }
+
+    /**
+     * 频道级响度模式：off/ebu/dialnorm（也兼容历史数值写法）。
+     */    private function loudnessMode(ChannelConfig $config): string
+    {
+        $raw = strtolower(trim((string)$config->get('audio.loudness', 'off')));
+        if ($raw === '' || $raw === 'off' || $raw === 'false' || $raw === '0') {
+            return 'off';
+        }
+        return $raw;
+    }
+
+    /**
+     * T6-01：HLS 切片容器与 LL-HLS 选项（默认 mpegts/off，保证既有 argv 不变）。
+     *
+     * @return array{segmentType:string,lowLatency:bool,partDuration:float}
+     */
+    private function normalizeHlsOptions(ChannelConfig $config, RuntimeContext $context, array &$errors): array
+    {
+        $segmentType = strtolower(trim((string)$config->get('hls.segmentType', 'mpegts')));
+        if (!in_array($segmentType, ['mpegts', 'fmp4'], true)) {
+            $errors[] = 'hls.segmentType 只能是 mpegts/fmp4';
+            $segmentType = 'mpegts';
+        }
+        $lowLatencyRaw = $config->get('hls.lowLatency', 'off');
+        $lowLatency = is_bool($lowLatencyRaw)
+            ? $lowLatencyRaw
+            : in_array(strtolower(trim((string)$lowLatencyRaw)), ['on', 'true', '1', 'yes'], true);
+        $partDuration = (float)$config->get('hls.partDuration', 0.5);
+        if ($partDuration < 0.2 || $partDuration > 5.0) {
+            $errors[] = 'hls.partDuration 需在 0.2-5 秒之间';
+            $partDuration = 0.5;
+        }
+        if ($lowLatency && $segmentType !== 'fmp4') {
+            $errors[] = 'hls.lowLatency=on 需要 hls.segmentType=fmp4（mpegts 不支持 LL-HLS）';
+        }
+        if ($lowLatency && !$this->supportsLowLatency($context)) {
+            $errors[] = '当前转码组件不支持 LL-HLS（缺少 -hls_part），请关闭 hls.lowLatency 或升级组件';
+        }
+        return ['segmentType' => $segmentType, 'lowLatency' => $lowLatency, 'partDuration' => $partDuration];
+    }
+
+    /**
+     * LL-HLS 能力判定：ffmpeg 的 hls 复用器需提供 -hls_part 选项。
+     * 结果缓存（守护进程长驻），失败按不支持处理。
+     */
+    private function supportsLowLatency(RuntimeContext $context): bool
+    {
+        static $cache = [];
+        $bin = (string)$context->ffmpeg;
+        if (array_key_exists($bin, $cache)) {
+            return $cache[$bin];
+        }
+        $descriptors = [
+            0 => ['file', DIRECTORY_SEPARATOR === '\\' ? 'NUL' : '/dev/null', 'r'],
+            1 => ['pipe', 'w'],
+            2 => ['pipe', 'w'],
+        ];
+        $process = @proc_open([$bin, '-hide_banner', '-h', 'muxer=hls'], $descriptors, $pipes);
+        if (!is_resource($process)) {
+            return $cache[$bin] = false;
+        }
+        $out = (string)stream_get_contents($pipes[1]);
+        $err = (string)stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        proc_close($process);
+        return $cache[$bin] = (str_contains($out . $err, '-hls_part') || str_contains($out . $err, '-hls_ll'));
+    }
+
+    /**
+     * HLS 输出参数：默认（mpegts/off）与历史 argv 逐字节一致；开启 fmp4/LL-HLS 才追加。
+     *
+     * @param list<string> $argv
+     * @return list<string>
+     */
+    private function appendHlsArgs(array $argv, array $output, string $dir, string $playlist): array
+    {
+        $argv[] = '-f';
+        $argv[] = 'hls';
+        $argv[] = '-hls_time';
+        $argv[] = (string)$output['segment'];
+        $argv[] = '-hls_list_size';
+        $argv[] = (string)$output['list'];
+        $argv[] = '-hls_flags';
+        $argv[] = 'append_list+omit_endlist';
+        $argv[] = '-hls_start_number_source';
+        $argv[] = 'epoch';
+        $fmp4 = strtolower((string)($output['segmentType'] ?? 'mpegts')) === 'fmp4';
+        if ($fmp4) {
+            $argv[] = '-hls_segment_type';
+            $argv[] = 'fmp4';
+            $argv[] = '-hls_fmp4_init_filename';
+            $argv[] = 'init.mp4';
+        }
+        if (!empty($output['lowLatency'])) {
+            // 仅当组件支持 -hls_part 才会走到这里（normalizeHlsOptions 已校验）。
+            $argv[] = '-hls_part';
+            $argv[] = rtrim(rtrim(number_format((float)($output['partDuration'] ?? 0.5), 3, '.', ''), '0'), '.');
+        }
+        $argv[] = '-hls_segment_filename';
+        $argv[] = $dir . ($fmp4 ? '/%06d.m4s' : '/%06d.ts');
+        $argv[] = $playlist;
+        return $argv;
     }
 
     /**
@@ -948,8 +1135,12 @@ final class Plugin implements PluginInterface
         string $gpuMode,
         string $gpuVendor,
         array $extraInputs = [],
+        int $passMode = 0,
+        string $passLog = '',
+        array $extraLabels = [],
+        array $dependsOn = [],
     ): ProcessSpec {
-        $argv = $this->buildArgv($context, $input, $outputs, $profile, $watermark, $gpuMode, $gpuVendor, $extraInputs);
+        $argv = $this->buildArgv($context, $input, $outputs, $profile, $watermark, $gpuMode, $gpuVendor, $extraInputs, $passMode, $passLog);
         $prepare = [];
         $outputSpecs = [];
         $primary = null;
@@ -1006,7 +1197,7 @@ final class Plugin implements PluginInterface
             log: new LogPolicy(),
             outputs: $outputSpecs,
             singletonKey: $config->name . ':' . $role,
-            dependsOn: [],
+            dependsOn: $dependsOn,
             labels: [
                 'channel' => $config->name,
                 'role' => $role,
@@ -1027,7 +1218,7 @@ final class Plugin implements PluginInterface
                 'stallTimeout' => (string)$config->get('health.stallTimeout', 10),
                 'storageType' => (string)$config->get('storage.type', 'disk'),
                 'storageMaxBytes' => (string)$config->get('storage.maxBytes', 0),
-            ],
+            ] + $extraLabels,
         );
     }
 
@@ -1036,7 +1227,7 @@ final class Plugin implements PluginInterface
      * @param list<array<string,mixed>> $extraInputs 多输入（角色 video/audio/data）
      * @return list<string>
      */
-    private function buildArgv(RuntimeContext $context, array $input, array $outputs, array $profile, ?array $watermark, string $gpuMode, string $gpuVendor, array $extraInputs = []): array
+    private function buildArgv(RuntimeContext $context, array $input, array $outputs, array $profile, ?array $watermark, string $gpuMode, string $gpuVendor, array $extraInputs = [], int $passMode = 0, string $passLog = ''): array
     {
         $level = $context->logFfmpegLevel;
         if (!in_array($level, \Streaming\Contract\RuntimeContext::FFMPEG_LOG_LEVELS, true)) {
@@ -1162,6 +1353,25 @@ final class Plugin implements PluginInterface
             $argv[] = implode(',', array_map('strval', $filters));
         }
 
+        if ($passMode === 1) {
+            // T6-03：第一遍只做统计分析，不产出文件；-an 省掉音频编码。
+            $argv[] = '-pass';
+            $argv[] = '1';
+            $argv[] = '-passlogfile';
+            $argv[] = $passLog;
+            $argv[] = '-an';
+            $argv[] = '-f';
+            $argv[] = 'null';
+            $argv[] = '-';
+            return $argv;
+        }
+        if ($passMode === 2) {
+            $argv[] = '-pass';
+            $argv[] = '2';
+            $argv[] = '-passlogfile';
+            $argv[] = $passLog;
+        }
+
         if (count($outputs) === 1) {
             return $this->appendOutputArgs($argv, $outputs[0]);
         }
@@ -1279,6 +1489,7 @@ final class Plugin implements PluginInterface
         }
 
         $dir = rtrim((string)$output['path'], '/\\');
+        $fmp4 = strtolower((string)($output['segmentType'] ?? 'mpegts')) === 'fmp4';
         $argv[] = '-f';
         $argv[] = 'hls';
         $argv[] = '-hls_time';
@@ -1289,8 +1500,18 @@ final class Plugin implements PluginInterface
         $argv[] = 'append_list+omit_endlist';
         $argv[] = '-hls_start_number_source';
         $argv[] = 'epoch';
+        if ($fmp4) {
+            $argv[] = '-hls_segment_type';
+            $argv[] = 'fmp4';
+            $argv[] = '-hls_fmp4_init_filename';
+            $argv[] = 'init.mp4';
+        }
+        if (!empty($output['lowLatency'])) {
+            $argv[] = '-hls_part';
+            $argv[] = rtrim(rtrim(number_format((float)($output['partDuration'] ?? 0.5), 3, '.', ''), '0'), '.');
+        }
         $argv[] = '-hls_segment_filename';
-        $argv[] = $dir . '/rendition_%v/seg_%06d.ts';
+        $argv[] = $dir . ($fmp4 ? '/rendition_%v/seg_%06d.m4s' : '/rendition_%v/seg_%06d.ts');
         $argv[] = '-master_pl_name';
         $argv[] = 'master.m3u8';
         $argv[] = '-var_stream_map';
@@ -1424,19 +1645,7 @@ final class Plugin implements PluginInterface
         $type = $output['type'];
         if ($type === 'hls') {
             $dir = rtrim($output['path'], '/');
-            $argv[] = '-f';
-            $argv[] = 'hls';
-            $argv[] = '-hls_time';
-            $argv[] = (string)$output['segment'];
-            $argv[] = '-hls_list_size';
-            $argv[] = (string)$output['list'];
-            $argv[] = '-hls_flags';
-            $argv[] = 'append_list+omit_endlist';
-            $argv[] = '-hls_start_number_source';
-            $argv[] = 'epoch';
-            $argv[] = '-hls_segment_filename';
-            $argv[] = $dir . '/%06d.ts';
-            $argv[] = $dir . '/playlist.m3u8';
+            return $this->appendHlsArgs($argv, $output, $dir, $dir . '/playlist.m3u8');
         } elseif ($type === 'dash') {
             $dir = rtrim($output['path'], '/');
             $argv[] = '-f';
@@ -2174,9 +2383,18 @@ final class Plugin implements PluginInterface
         if (isset($audio['layout']) && trim((string)$audio['layout']) !== '') {
             $filters[] = 'aformat=channel_layouts=' . trim((string)$audio['layout']);
         }
-        $loudness = trim((string)($audio['loudness'] ?? ''));
-        if ($loudness !== '' && strtolower($loudness) !== 'off') {
-            $filters[] = 'loudnorm=I=' . $loudness . ':TP=-1.5:LRA=11';
+        $loudness = strtolower(trim((string)($audio['loudness'] ?? '')));
+        if ($loudness !== '' && $loudness !== 'off') {
+            // T6-03：ebu = EBU R128 目标（-23 LUFS）；dialnorm = 编码器选项（AC3/EAC3）。
+            if ($loudness === 'ebu') {
+                $filters[] = 'loudnorm=I=-23:TP=-2:LRA=7';
+            } elseif ($loudness === 'dialnorm') {
+                $args[] = '-dialnorm';
+                $args[] = '-23';
+            } else {
+                // 兼容既有数值写法：loudnorm=I=<数值>。
+                $filters[] = 'loudnorm=I=' . $loudness . ':TP=-1.5:LRA=11';
+            }
         }
         if ($filters !== []) {
             $args[] = '-af';

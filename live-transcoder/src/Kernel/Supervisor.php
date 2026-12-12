@@ -209,6 +209,12 @@ final class Supervisor
                 }
             }
 
+            // T6-03：批处理任务（multi-pass 第一遍）成功后保持 EXITED_OK，不重复拉起。
+            if (($task['state'] ?? '') === 'EXITED_OK') {
+                $states[] = 'EXITED_OK';
+                continue;
+            }
+
             $nextAttempt = (int)($task['next_attempt_at'] ?? 0);
             if ($nextAttempt > time()) {
                 $this->store->updateTask($taskId, ['state' => 'BACKOFF']);
@@ -314,6 +320,11 @@ final class Supervisor
     private function startTask(ChannelConfig $config, ProcessSpec $spec, string $taskId, array $task, string $specHash): bool
     {
         try {
+            // T6-03：第一遍开跑前清掉同前缀的旧 passlog/mbtree，避免上一轮残留 stats 导致
+            // x264「2pass curve failed to converge / Incomplete MB-tree stats file」。
+            if ((string)($spec->labels['role'] ?? '') === 'pass1') {
+                $this->cleanupPassLog(['passlog' => (string)($spec->labels['passlog'] ?? '')]);
+            }
             $handle = $this->backend->spawn($spec, $config->name);
             $this->handles[$taskId] = $handle;
             $previousStart = (int)($task['last_progress_at'] ?? 0);
@@ -364,6 +375,7 @@ final class Supervisor
                 'active_source_id' => ((int)($spec->labels['sourceId'] ?? 0)) > 0
                     ? (int)$spec->labels['sourceId'] : null,
                 'source_down_since' => null,
+                'passlog' => (string)($spec->labels['passlog'] ?? ''),
             ]);
             $this->store->addEvent($taskId, $config->name, 'task.started', (string)$task['state'], 'RUNNING', null, $spec->role);
             return true;
@@ -435,6 +447,26 @@ final class Supervisor
         if (!empty($task['run_id'])) {
             $this->store->finishRun((string)$task['run_id'], 'EXITED', $exit['exit_code'], $exit['exit_signal']);
         }
+        $role = (string)($task['role'] ?? '');
+        // T6-03：multi-pass 的第一遍是批处理——成功即 EXITED_OK，供第二遍依赖放行；失败才进退避。
+        if ($role === 'pass1') {
+            if ((int)($exit['exit_code'] ?? 1) === 0) {
+                $this->store->updateTask($taskId, [
+                    'state' => 'EXITED_OK',
+                    'pid' => null,
+                    'pgid' => null,
+                    'run_id' => null,
+                ]);
+                $this->store->addEvent($taskId, $channel, 'task.batch.done', 'RUNNING', 'EXITED_OK', 'multi_pass');
+                return;
+            }
+            $result = $this->recordFailure($channel, $taskId, $task, $spec, 'exit');
+            $this->store->addEvent($taskId, $channel, 'task.exited', 'RUNNING', (string)$result['state'], null, json_encode($exit) ?: '');
+            (new IncidentRecorder($this->store))->capture($channel, $task, 'task.exited', $exit['exit_code'], $exit['exit_signal']);
+            return;
+        }
+        // 第二遍结束（成功或失败）都清理 passlog，避免 var 下堆积临时文件。
+        $this->cleanupPassLog($task);
         $result = $this->recordFailure($channel, $taskId, $task, $spec, 'exit');
         $this->store->addEvent($taskId, $channel, 'task.exited', 'RUNNING', (string)$result['state'], null, json_encode($exit) ?: '');
         (new IncidentRecorder($this->store))->capture($channel, $task, 'task.exited', $exit['exit_code'], $exit['exit_signal']);
@@ -496,6 +528,8 @@ final class Supervisor
             'next_restart_at' => null,
         ]);
         $this->store->addEvent($taskId, $channel, 'task.stopped', (string)($task['state'] ?? null), 'STOPPED');
+        // T6-03：停止第二遍（或整个频道）时一并清理 passlog。
+        $this->cleanupPassLog($task);
         return true;
     }
 
@@ -569,11 +603,36 @@ final class Supervisor
      * 还要求该 playlist 已存在且至少引用一个切片。
      * 用于避免预览这类“读取别的任务产物”的任务在主任务刚启动时就拉起而立即失败。
      */
+    /** 清理 multi-pass 的 passlog 临时文件（var/tmp/passlog/<channel>-<digest>）。 */
+    private function cleanupPassLog(array $task): void
+    {
+        $passlog = trim((string)($task['passlog'] ?? ''));
+        if ($passlog === '') {
+            return;
+        }
+        foreach (glob($passlog . '*') ?: [] as $file) {
+            if (is_file($file)) {
+                @unlink($file);
+            }
+        }
+    }
+
     private function startReady(string $channel, ProcessSpec $spec): bool
     {
         foreach ($spec->dependsOn as $role) {
             $dep = $this->store->getTask($channel . ':' . $role);
-            if ($dep === null || (string)($dep['state'] ?? '') !== 'RUNNING') {
+            if ($dep === null) {
+                return false;
+            }
+            $state = (string)($dep['state'] ?? '');
+            // T6-03：批处理依赖（multi-pass 第一遍）必须“已成功结束”才放行第二遍，RUNNING 不放行。
+            if ((string)($spec->labels['afterBatch'] ?? '') === $role) {
+                if ($state !== 'EXITED_OK') {
+                    return false;
+                }
+                continue;
+            }
+            if ($state !== 'RUNNING') {
                 return false;
             }
         }

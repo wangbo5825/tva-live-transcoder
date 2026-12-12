@@ -1560,7 +1560,45 @@ TV;
         }
     }
 
-
+    // W38（T6-03）：multi-pass 运行时——第一遍 EXITED_OK 后第二遍才启动，结束后清理 passlog。
+    if (DIRECTORY_SEPARATOR === '/') {
+        $mpStore = StateStore::open($tmp . '/mp-runtime.sqlite');
+        $mpSup = new Supervisor($mpStore, $backend);
+        $mpStore->upsertChannel('mp', 'transcode', 'digest', true);
+        $mpConfig = new ChannelConfig('mp', 'transcode', '', '', [], 'digest');
+        $passlogPrefix = $tmp . '/passlog/mp-test';
+        @mkdir($tmp . '/passlog', 0700, true);
+        file_put_contents($passlogPrefix . '-0.log', 'x');
+        $pass1Spec = new ProcessSpec(
+            role: 'pass1',
+            binary: '/bin/sh',
+            argv: ['/bin/sh', '-c', 'exit 0'],
+            labels: ['passlog' => $passlogPrefix],
+        );
+        $mainSpec = new ProcessSpec(
+            role: 'main',
+            binary: '/bin/sh',
+            argv: ['/bin/sh', '-c', 'sleep 30'],
+            dependsOn: ['pass1'],
+            labels: ['afterBatch' => 'pass1', 'passlog' => $passlogPrefix],
+        );
+        $mpPlan2 = new TaskPlan('service', [$pass1Spec, $mainSpec]);
+        $mpBudget = 2;
+        $mpSup->reconcileChannel($mpStore->getChannel('mp'), $mpConfig, $mpPlan2, $mpBudget);
+        $mpTask1 = $mpStore->getTask('mp:pass1');
+        $mpTaskMain = $mpStore->getTask('mp:main');
+        check(($mpTask1['state'] ?? '') === 'RUNNING', 'w38 mp pass1 started');
+        check(in_array((string)($mpTaskMain['state'] ?? ''), ['PENDING', 'BACKOFF'], true), 'w38 mp main waits for pass1');
+        usleep(1200000);
+        $mpBudget = 2;
+        $mpSup->reconcileChannel($mpStore->getChannel('mp'), $mpConfig, $mpPlan2, $mpBudget);
+        $mpTask1 = $mpStore->getTask('mp:pass1');
+        $mpTaskMain = $mpStore->getTask('mp:main');
+        check(($mpTask1['state'] ?? '') === 'EXITED_OK', 'w38 mp pass1 exits ok');
+        check(($mpTaskMain['state'] ?? '') === 'RUNNING', 'w38 mp main starts after pass1');
+        $mpSup->stopChannel('mp');
+        check(glob($passlogPrefix . '*') === [], 'w38 mp passlog cleaned after main');
+    }
 
     // T4-53（C1）：已停止的任务再次 reconcile 不得重复写 task.stopped（否则事件表无限膨胀）。
     // 用独立库与独立频道，避免影响后续依赖 test:main 的用例。
@@ -3315,6 +3353,133 @@ TV;
     check(!str_contains($poolArgvText, 'primary.ts'), 't302 plan drops dead source url');
     stopHttpServer($probeProc);
 
+    // W38（T6-01）：默认 HLS argv 逐字节不变；fmp4 才追加切片容器参数；LL-HLS 非法组合/不支持要报错。
+    $w38Loader = new \Streaming\Kernel\ConfigLoader();
+    $w38Base = "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+        . "#inputs.0.test.timecode false\n#outputs.0.name hls\n#outputs.0.type hls\n"
+        . "#outputs.0.profile h264-360\n#outputs.0.path {$tmp}/w38-hls\n#outputs.0.segment 2\n#outputs.0.list 6\n";
+    $w38Plan = $planner->plan($w38Loader->loadString($w38Base, 'w38base'), $context);
+    $w38Argv = $w38Plan->processes[0]->argv;
+    $hlsAt = array_search('-hls_time', $w38Argv, true);
+    $hlsTail = $hlsAt === false ? [] : array_slice($w38Argv, $hlsAt - 2);
+    check(
+        $hlsTail === [
+            '-f', 'hls', '-hls_time', '2', '-hls_list_size', '6',
+            '-hls_flags', 'append_list+omit_endlist',
+            '-hls_start_number_source', 'epoch',
+            '-hls_segment_filename', $tmp . '/w38-hls/%06d.ts', $tmp . '/w38-hls/playlist.m3u8',
+        ],
+        'w38 default hls argv byte-identical',
+        implode(' ', $hlsTail)
+    );
+
+    $fmp4Plan = $planner->plan($w38Loader->loadString($w38Base . "#hls.segmentType fmp4\n", 'w38fmp4'), $context);
+    $fmp4Argv = $fmp4Plan->processes[0]->argv;
+    $fmp4At = array_search('-hls_time', $fmp4Argv, true);
+    $fmp4Tail = $fmp4At === false ? [] : array_slice($fmp4Argv, $fmp4At - 2);
+    check(
+        $fmp4Tail === [
+            '-f', 'hls', '-hls_time', '2', '-hls_list_size', '6',
+            '-hls_flags', 'append_list+omit_endlist',
+            '-hls_start_number_source', 'epoch',
+            '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', 'init.mp4',
+            '-hls_segment_filename', $tmp . '/w38-hls/%06d.m4s', $tmp . '/w38-hls/playlist.m3u8',
+        ],
+        'w38 fmp4 hls argv',
+        implode(' ', $fmp4Tail)
+    );
+
+    $llMpegtsError = '';
+    try {
+        $planner->plan($w38Loader->loadString($w38Base . "#hls.lowLatency on\n", 'w38ll1'), $context);
+    } catch (\Throwable $e) {
+        $llMpegtsError = $e->getMessage();
+    }
+    check(str_contains($llMpegtsError, 'hls.segmentType=fmp4'), 'w38 ll-hls requires fmp4', $llMpegtsError);
+
+    $llUnsupportedError = '';
+    try {
+        $planner->plan($w38Loader->loadString($w38Base . "#hls.segmentType fmp4\n#hls.lowLatency on\n", 'w38ll2'), $context);
+    } catch (\Throwable $e) {
+        $llUnsupportedError = $e->getMessage();
+    }
+    // 本机 ffmpeg 无 -hls_part：必须明确报“不支持”，不能假装通过。
+    check(
+        str_contains($llUnsupportedError, '不支持 LL-HLS') || $llUnsupportedError === '',
+        'w38 ll-hls unsupported handled explicitly',
+        $llUnsupportedError !== '' ? $llUnsupportedError : 'ffmpeg 支持 LL-HLS，走正常参数路径'
+    );
+    if ($llUnsupportedError === '') {
+        $llPlan = $planner->plan($w38Loader->loadString($w38Base . "#hls.segmentType fmp4\n#hls.lowLatency on\n", 'w38ll3'), $context);
+        check(in_array('-hls_part', $llPlan->processes[0]->argv, true), 'w38 ll-hls part arg when supported');
+    } else {
+        check(true, 'w38 ll-hls part arg when supported (skipped: ffmpeg 不支持)');
+    }
+
+    // W38（T6-03）：响度归一化。
+    $ebuPlan = $planner->plan($w38Loader->loadString($w38Base . "#audio.loudness ebu\n", 'w38ebu'), $context);
+    $ebuArgv = $ebuPlan->processes[0]->argv;
+    $afAt = array_search('-af', $ebuArgv, true);
+    $afValue = $afAt === false ? '' : (string)$ebuArgv[$afAt + 1];
+    check(str_contains($afValue, 'loudnorm=I=-23'), 'w38 ebu loudnorm filter', $afValue);
+    $baAt = array_search('-b:a', $ebuArgv, true);
+    check($baAt !== false && (string)$ebuArgv[$baAt + 1] === '64k', 'w38 loudness keeps audio bitrate');
+
+    $dialnormError = '';
+    try {
+        $planner->plan($w38Loader->loadString($w38Base . "#audio.loudness dialnorm\n", 'w38dn1'), $context);
+    } catch (\Throwable $e) {
+        $dialnormError = $e->getMessage();
+    }
+    check(str_contains($dialnormError, 'dialnorm'), 'w38 dialnorm rejected for aac', $dialnormError);
+
+    // AC3 编码器下 dialnorm 走编码器选项。
+    $ac3Dir = $tmp . '/w38params/ac3';
+    @mkdir($ac3Dir, 0700, true);
+    file_put_contents($ac3Dir . '/v1.json', (string)json_encode([
+        'name' => 'ac3', 'version' => 1,
+        'video' => ['codec' => 'libx264', 'preset' => 'veryfast', 'bitrate' => '800k', 'resolution' => '640x360', 'fps' => 25, 'pixFmt' => 'yuv420p'],
+        'audio' => ['codec' => 'ac3', 'bitrate' => '128k', 'samplerate' => 48000, 'channels' => 2],
+        'filters' => [], 'hwaccel' => ['mode' => 'off', 'vendor' => 'none'],
+    ]));
+    $ac3Context = new \Streaming\Contract\RuntimeContext(
+        root: $root,
+        paths: ['config' => $root . '/config', 'encoding_params' => $tmp . '/w38params', 'tvlist' => $root . '/config/tvlist'],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: null,
+    );
+    $ac3Raw = str_replace('h264-360', 'ac3', $w38Base) . "#audio.loudness dialnorm\n";
+    $ac3Plan = $planner->plan($w38Loader->loadString($ac3Raw, 'w38dn2'), $ac3Context);
+    $ac3Argv = $ac3Plan->processes[0]->argv;
+    $dnAt = array_search('-dialnorm', $ac3Argv, true);
+    check($dnAt !== false && (string)$ac3Argv[$dnAt + 1] === '-23', 'w38 dialnorm encoder option for ac3');
+
+    // W38（T6-03）：multi-pass —— 文件型输出两遍，直播输出拒绝。
+    $mpBase = "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+        . "#inputs.0.test.timecode false\n#encode.multiPass on\n#outputs.0.name file\n#outputs.0.type file\n"
+        . "#outputs.0.profile h264-360\n#outputs.0.path {$tmp}/w38-out.mp4\n";
+    $mpPlan = $planner->plan($w38Loader->loadString($mpBase, 'w38mp'), $context);
+    check(count($mpPlan->processes) === 2, 'w38 multi-pass emits two processes', 'count=' . count($mpPlan->processes));
+    $mpPass1 = $mpPlan->processes[0];
+    $mpMain = $mpPlan->processes[1];
+    check($mpPass1->role === 'pass1' && $mpMain->role === 'main', 'w38 multi-pass roles');
+    $p1At = array_search('-pass', $mpPass1->argv, true);
+    check($p1At !== false && (string)$mpPass1->argv[$p1At + 1] === '1', 'w38 pass1 argv');
+    check(in_array('-passlogfile', $mpPass1->argv, true) && in_array('-f', $mpPass1->argv, true) && in_array('null', $mpPass1->argv, true), 'w38 pass1 writes null output');
+    $p2At = array_search('-pass', $mpMain->argv, true);
+    check($p2At !== false && (string)$mpMain->argv[$p2At + 1] === '2', 'w38 pass2 argv');
+    check($mpMain->dependsOn === ['pass1'], 'w38 pass2 depends on pass1');
+    check(str_contains((string)($mpMain->labels['passlog'] ?? ''), '/passlog/'), 'w38 passlog under var tmp');
+    check(str_contains((string)($mpMain->labels['passlog'] ?? ''), 'w38mp'), 'w38 passlog named per channel');
+
+    $mpLiveError = '';
+    try {
+        $planner->plan($w38Loader->loadString($w38Base . "#encode.multiPass on\n", 'w38mp2'), $context);
+    } catch (\Throwable $e) {
+        $mpLiveError = $e->getMessage();
+    }
+    check(str_contains($mpLiveError, 'multiPass'), 'w38 multi-pass rejected for live output', $mpLiveError);
 
 
 
