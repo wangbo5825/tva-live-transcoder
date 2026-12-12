@@ -222,6 +222,41 @@ final class StateStore
         $stmt->execute([':state' => $state, ':now' => $this->now(), ':name' => $name]);
     }
 
+    /**
+     * T6-02：记录一次播放/控制请求活动。只前进不后退（并发请求不会把时间写小），并清除空闲标记。
+     */
+    public function touchActivity(string $name, ?int $at = null): void
+    {
+        $at = $at ?? $this->now();
+        $stmt = $this->pdo->prepare(
+            'UPDATE channels
+                SET last_activity_at = CASE
+                        WHEN last_activity_at IS NULL OR last_activity_at < :at THEN :at
+                        ELSE last_activity_at
+                    END,
+                    idle_since = NULL
+              WHERE name = :name'
+        );
+        $stmt->execute([':at' => $at, ':name' => $name]);
+    }
+
+    /**
+     * T6-02：按需频道进入空闲（IDLE）：记下空闲起点，供界面显示与再次唤醒。
+     */
+    public function setIdle(string $name, ?int $since = null): void
+    {
+        $stmt = $this->pdo->prepare(
+            "UPDATE channels SET observed_state = 'IDLE', idle_since = :since, updated_at = :now WHERE name = :name"
+        );
+        $stmt->execute([':since' => $since ?? $this->now(), ':now' => $this->now(), ':name' => $name]);
+    }
+
+    public function clearIdle(string $name): void
+    {
+        $stmt = $this->pdo->prepare('UPDATE channels SET idle_since = NULL WHERE name = :name');
+        $stmt->execute([':name' => $name]);
+    }
+
     public function latestPlanDigest(string $channel): ?string
     {
         $stmt = $this->pdo->prepare('SELECT digest FROM plan_snapshots WHERE channel = :channel ORDER BY id DESC LIMIT 1');

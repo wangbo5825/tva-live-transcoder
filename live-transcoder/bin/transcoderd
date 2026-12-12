@@ -47,6 +47,15 @@ $log = static function (string $level, string $message) use ($logFile): void {
 $supervisor = App::supervisor($config, $store);
 $engine = App::reconcile($config, $context, $store, isset($options['skip-preflight']), $supervisor);
 $maxSpawn = (int)($config['runtime']['max_spawn_per_cycle'] ?? 3);
+// T6-02 按需转码：从站点访问日志读 /live/<id>/… 的请求，作为播放活动。
+$activityLog = trim((string)($config['activity']['access_log'] ?? ''));
+if ($activityLog === '') {
+    $activityLog = rtrim((string)($config['paths']['logs'] ?? '.'), '/\\') . '/caddy-access.log';
+}
+$activity = new \Streaming\Kernel\ActivityWatcher($activityLog);
+if (is_file($activityLog) && !is_readable($activityLog)) {
+    $log('warn', '访问日志不可读，按需转码只能靠控制面启动: ' . $activityLog);
+}
 
 $once = isset($options['once']);
 $control = null;
@@ -184,6 +193,11 @@ try {
         if (!$store->leaseRenew($owner, $lease['token'], $ttl)) {
             $log('error', '租约续期失败，退出');
             break;
+        }
+
+        $wake = $activity->poll($store, null, $engine->onDemandChannels());
+        if (($wake['touched'] ?? []) !== []) {
+            $log('info', 'on-demand wake ' . implode(',', array_keys($wake['touched'])));
         }
 
         $summary = $engine->reconcileOnce($maxSpawn);

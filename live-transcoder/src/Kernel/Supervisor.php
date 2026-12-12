@@ -289,6 +289,47 @@ final class Supervisor
     }
 
     /**
+     * T6-02 按需转码：空闲停止。这是正常停，不是失败——
+     * 不写退避、不计失败次数、不动熔断状态；活动任务停到 IDLE，事件 task.idle_stop。
+     *
+     * @return array{spawned:int,stopped:int,status:string}
+     */
+    public function idleChannel(string $name): array
+    {
+        $stopped = 0;
+        foreach ($this->store->listTasks($name) as $task) {
+            $taskId = (string)$task['id'];
+            $state = (string)($task['state'] ?? '');
+            // 已经是空闲/退避/熔断的任务保留原状态：熔断信息与尝试次数不能因为空闲丢掉。
+            // EXITED_OK（缩略图/雪碧图/multi-pass 第一遍）要重置成 IDLE，唤醒后重新生成。
+            if (in_array($state, ['IDLE', 'BACKOFF', 'QUARANTINED', 'FAILED'], true)) {
+                continue;
+            }
+            if ($this->isTaskAlive($task)) {
+                if ($this->stopExistingTask($name, $task, null, 'task.idle_stop', 'IDLE')) {
+                    $stopped++;
+                }
+            }
+            $fresh = $this->store->getTask($taskId);
+            if ($fresh === null) {
+                continue;
+            }
+            // 正常停：清掉重试/定期重启计时，下一次请求从干净状态拉起。
+            $this->store->updateTask($taskId, [
+                'state' => 'IDLE',
+                'attempts' => 0,
+                'next_attempt_at' => null,
+                'next_restart_at' => null,
+                'queued_at' => null,
+                'pid' => null,
+                'pgid' => null,
+                'run_id' => null,
+            ]);
+        }
+        return ['spawned' => 0, 'stopped' => $stopped, 'status' => 'IDLE'];
+    }
+
+    /**
      * @return array{spawned:int,stopped:int,status:string}
      */
     public function stopChannel(string $name, ?ChannelConfig $config = null): array
@@ -496,7 +537,7 @@ final class Supervisor
         return $this->stopExistingTask($channel, $task, $spec);
     }
 
-    private function stopExistingTask(string $channel, array $task, ?ProcessSpec $spec = null): bool
+    private function stopExistingTask(string $channel, array $task, ?ProcessSpec $spec = null, string $eventKind = 'task.stopped', string $toState = 'STOPPED'): bool
     {
         $taskId = (string)$task['id'];
         $handle = $this->handles[$taskId] ?? null;
@@ -538,7 +579,7 @@ final class Supervisor
             'run_id' => null,
             'next_restart_at' => null,
         ]);
-        $this->store->addEvent($taskId, $channel, 'task.stopped', (string)($task['state'] ?? null), 'STOPPED');
+        $this->store->addEvent($taskId, $channel, $eventKind, (string)($task['state'] ?? null), $toState);
         // T6-03：停止第二遍（或整个频道）时一并清理 passlog。
         $this->cleanupPassLog($task);
         return true;
@@ -677,7 +718,7 @@ final class Supervisor
     {
         $rank = [
             'QUARANTINED' => 9, 'FAILED' => 8, 'BACKOFF' => 7, 'DEGRADED' => 6,
-            'PENDING' => 5, 'STOPPED' => 4, 'RUNNING' => 1,
+            'PENDING' => 5, 'STOPPED' => 4, 'IDLE' => 3, 'RUNNING' => 1,
         ];
         $worst = 'STOPPED';
         $worstRank = 0;

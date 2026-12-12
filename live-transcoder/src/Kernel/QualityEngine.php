@@ -101,6 +101,11 @@ final class QualityEngine
                 $skipped++;
                 continue;
             }
+            // T6-02：按需频道空闲时输出目录是上一次的旧切片，不能拿它做质量判定（会误报 quality.failed）。
+            if ((string)($state['observed_state'] ?? '') === 'IDLE') {
+                $skipped++;
+                continue;
+            }
             $interval = $this->durationToSeconds((string)$config->get('quality.interval', '300s'), 300);
             $last = $this->lastCheck[$config->name] ?? 0;
             if ($now - $last < $interval) {

@@ -1182,9 +1182,24 @@ final class HttpKernel
             }
         }
 
+        // T6-02：管理台打开按需频道的详情（读取播放摘要/输出目录）也算一次请求；
+        // 常驻频道不写活动时间，保持原有行为不变。
+        if (($row['desired_state'] ?? 'off') === 'on' && (bool)($info['lifecycle']['on_demand'] ?? false)) {
+            $now = time();
+            $this->store->touchActivity($name, $now);
+            $row['last_activity_at'] = $now;
+        }
+        $lifecycleInfo = is_array($info['lifecycle'] ?? null) ? $info['lifecycle'] : [];
+
         return [
             'channel' => $row,
             'config' => $info,
+            'lifecycle' => self::lifecycleStateFor(
+                $row,
+                (bool)($lifecycleInfo['on_demand'] ?? false),
+                (int)($lifecycleInfo['idle_timeout'] ?? \Streaming\Kernel\Lifecycle::DEFAULT_IDLE_TIMEOUT),
+                time()
+            ),
             'tasks' => $this->store->listTasks($name),
             'health' => [
                 'latest' => $this->store->latestHealth($name),
@@ -1213,6 +1228,27 @@ final class HttpKernel
             'incidents' => $this->store->listIncidents($name, 20),
             'plan' => $plan,
             'plan_error' => $planError,
+        ];
+    }
+
+    /**
+     * T6-02 频道详情里的按需状态：是否按需、空闲超时、最近活动与剩余空闲秒数。
+     *
+     * @param array<string,mixed> $row
+     * @return array<string,mixed>
+     */
+    public static function lifecycleStateFor(array $row, bool $onDemand, int $idleTimeout, int $now): array
+    {
+        $timeout = $idleTimeout > 0 ? $idleTimeout : \Streaming\Kernel\Lifecycle::DEFAULT_IDLE_TIMEOUT;
+        $last = (int)($row['last_activity_at'] ?? 0);
+        return [
+            'on_demand' => $onDemand,
+            'state' => strtoupper((string)($row['observed_state'] ?? 'STOPPED')),
+            'idle_timeout' => $timeout,
+            'warmup' => \Streaming\Kernel\Lifecycle::WARMUP_SECONDS,
+            'last_activity_at' => $last,
+            'idle_since' => (int)($row['idle_since'] ?? 0) ?: null,
+            'idle_remaining' => $onDemand ? ($last > 0 ? max(0, $last + $timeout - $now) : 0) : null,
         ];
     }
 
@@ -1731,7 +1767,7 @@ final class HttpKernel
     }
 
     /**
-     * @return array{exists:bool,raw:string,digest:?string,type:string,enabled:bool,inputs:array,outputs:array,error:?string}
+     * @return array{exists:bool,raw:string,digest:?string,type:string,enabled:bool,inputs:array,outputs:array,lifecycle:array{on_demand:bool,idle_timeout:int},error:?string}
      */
     private function configInfo(string $name): array
     {
@@ -1745,6 +1781,7 @@ final class HttpKernel
                 'enabled' => false,
                 'inputs' => [],
                 'outputs' => [],
+                'lifecycle' => ['on_demand' => false, 'idle_timeout' => \Streaming\Kernel\Lifecycle::DEFAULT_IDLE_TIMEOUT],
                 'error' => null,
             ];
         }
@@ -1762,6 +1799,10 @@ final class HttpKernel
                 'enabled' => $config->enabled(),
                 'inputs' => is_array($inputs) ? $inputs : [],
                 'outputs' => is_array($outputs) ? $outputs : [],
+                'lifecycle' => [
+                    'on_demand' => \Streaming\Kernel\Lifecycle::onDemand($config),
+                    'idle_timeout' => \Streaming\Kernel\Lifecycle::idleTimeoutSeconds($config),
+                ],
                 'error' => null,
             ];
         } catch (\Throwable $e) {
@@ -1773,6 +1814,7 @@ final class HttpKernel
                 'enabled' => false,
                 'inputs' => [],
                 'outputs' => [],
+                'lifecycle' => ['on_demand' => false, 'idle_timeout' => \Streaming\Kernel\Lifecycle::DEFAULT_IDLE_TIMEOUT],
                 'error' => $e->getMessage(),
             ];
         }

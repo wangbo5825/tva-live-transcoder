@@ -74,8 +74,8 @@ final class ConfigLoader
             }
         }
 
-        // 该字段的合法值是 "off" 字符串，不能按布尔值解析。
-        if ($key === 'lifecycle.restartInterval') {
+        // 该字段的合法值是 "off"/"on" 字符串，不能按布尔值解析。
+        if (in_array($key, ['lifecycle.restartInterval', 'lifecycle.onDemand'], true)) {
             return $value;
         }
 

@@ -67,6 +67,8 @@ require_once __DIR__ . '/Infrastructure/ProcessIdentity.php';
 require_once __DIR__ . '/Infrastructure/ProcessHandle.php';
 require_once __DIR__ . '/Infrastructure/ProcessBackend.php';
 require_once __DIR__ . '/Kernel/Supervisor.php';
+require_once __DIR__ . '/Kernel/Lifecycle.php';
+require_once __DIR__ . '/Kernel/ActivityWatcher.php';
 require_once __DIR__ . '/Kernel/ReconcileEngine.php';
 require_once __DIR__ . '/Kernel/HealthEngine.php';
 require_once __DIR__ . '/Kernel/QualityEvaluator.php';

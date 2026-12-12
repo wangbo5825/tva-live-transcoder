@@ -186,7 +186,24 @@ SQL);
         $this->ensureSourcePoolColumns($pdo);
         $this->ensureHealthColumns($pdo);
         $this->ensureChannelId($pdo);
+        $this->ensureChannelLifecycleColumns($pdo);
         $this->ensureIncidentColumns($pdo);
+    }
+
+    /**
+     * T6-02 按需转码：频道级活动时间与空闲起点。
+     */
+    private function ensureChannelLifecycleColumns(PDO $pdo): void
+    {
+        $existing = [];
+        foreach ($pdo->query('PRAGMA table_info(channels)')->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $existing[(string)$row['name']] = true;
+        }
+        foreach (['last_activity_at' => 'INTEGER', 'idle_since' => 'INTEGER'] as $name => $type) {
+            if (!isset($existing[$name])) {
+                $pdo->exec("ALTER TABLE channels ADD COLUMN {$name} {$type}");
+            }
+        }
     }
 
     /**

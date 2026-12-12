@@ -199,6 +199,30 @@ final class ReconcileEngine
                     continue;
                 }
 
+                // T6-02 按需转码：没有请求（且过了预热窗口）就不计划、不起进程，直接置 IDLE。
+                // 优先级：desired=off 的手动停止最高；其次是这里的按需空闲；再往下才是
+                // 依赖门控 / 定期重启 / 退避熔断（都只在“有请求要拉起”时生效）。
+                if (Lifecycle::onDemand($config)) {
+                    $activity = $this->activityDecision($config, $channel);
+                    if (!$activity['active']) {
+                        $idle = $this->supervisor->idleChannel($config->name);
+                        if ((string)($channel['observed_state'] ?? '') !== 'IDLE') {
+                            $this->store->setIdle($config->name, time());
+                        }
+                        $summary['stopped'] += $idle['stopped'];
+                        $summary['channels'][] = [
+                            'name' => $name,
+                            'desired' => 'on',
+                            'observed' => 'IDLE',
+                            'spawned' => 0,
+                            'stopped' => $idle['stopped'],
+                            'reason' => $activity['reason'],
+                            'error' => null,
+                        ];
+                        continue;
+                    }
+                }
+
                 $config = $this->withActiveSource($config);
                 $plan = $this->planner->plan($config, $this->context);
                 $this->preflight->run($plan, $this->context, $this->skipPreflight);
@@ -229,6 +253,11 @@ final class ReconcileEngine
                 }
 
                 $result = $this->supervisor->reconcileChannel($channel, $config, $plan, $budget);
+                // T6-02：从 IDLE 被请求唤醒并成功拉起 → 记一条 on_demand_start（只在状态切换时写）。
+                if ((string)($channel['observed_state'] ?? '') === 'IDLE' && (int)$result['spawned'] > 0) {
+                    $this->store->addEvent(null, $config->name, 'task.on_demand_start', 'IDLE', (string)$result['status'], 'request');
+                    $this->store->clearIdle($config->name);
+                }
                 $this->store->setObservedState($config->name, $result['status']);
                 // T3-02/T3-07：主任务因断流失败（进入退避）时切换源；同一源只切一次，避免抖动。
                 if (in_array((string)$result['status'], ['BACKOFF', 'QUARANTINED'], true)) {
@@ -269,6 +298,61 @@ final class ReconcileEngine
         }
 
         return $summary;
+    }
+
+    /**
+     * 开启按需转码的频道名：播放活动只对这些频道有意义，避免给常驻频道每请求写一次状态库。
+     *
+     * @return list<string>
+     */
+    public function onDemandChannels(): array
+    {
+        $names = [];
+        foreach (glob(rtrim($this->tvlistDir, '/\\') . '/*.tvlist') ?: [] as $file) {
+            try {
+                $config = $this->loader->loadFile($file);
+            } catch (\Throwable $e) {
+                continue;
+            }
+            if (Lifecycle::onDemand($config)) {
+                $names[] = $config->name;
+            }
+        }
+        return $names;
+    }
+
+    /**
+     * T6-02：按需频道的活动判定（请求时间 + 启动预热窗口）。
+     *
+     * @param array<string,mixed> $channel
+     * @return array{active:bool,reason:string,remaining:int,window:int}
+     */
+    private function activityDecision(ChannelConfig $config, array $channel): array
+    {
+        return Lifecycle::decide(
+            (int)($channel['last_activity_at'] ?? 0),
+            $this->latestTaskStart($config->name),
+            Lifecycle::idleTimeoutSeconds($config),
+            time()
+        );
+    }
+
+    /** 最近一次“在跑或刚拉起”的任务启动时间（预热窗口用）。 */
+    private function latestTaskStart(string $channel): int
+    {
+        $latest = 0;
+        foreach ($this->store->listTasks($channel) as $task) {
+            $state = (string)($task['state'] ?? '');
+            if (!in_array($state, ['RUNNING', 'STARTING', 'DEGRADED', 'PENDING'], true)) {
+                continue;
+            }
+            $run = $this->store->latestRun((string)$task['id']);
+            $started = (int)($run['started_at'] ?? 0);
+            if ($started > $latest) {
+                $latest = $started;
+            }
+        }
+        return $latest;
     }
 
     /**

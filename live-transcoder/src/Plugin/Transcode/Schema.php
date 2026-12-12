@@ -20,6 +20,9 @@ final class Schema
             new ConfigField('gpu.vendor', 'enum', 'none', false, ['none', 'nvidia', 'qsv', 'vaapi', 'videotoolbox'], null, null, null, 'GPU 厂商', 'transcode'),
             new ConfigField('lifecycle.restartInterval', 'string', 'off', false, null, null, null, '/^(off|\d+[smhd])$/', '定期重启', 'resilience'),
             new ConfigField('lifecycle.restartJitter', 'string', '5m', false, null, null, null, '/^\d+[smhd]$/', '重启抖动', 'resilience'),
+            // T6-02 按需转码：默认关闭；空闲超时支持 30s/10m 这类写法。
+            new ConfigField('lifecycle.onDemand', 'enum', 'off', false, ['off', 'on'], null, null, null, '按需转码', 'resilience'),
+            new ConfigField('lifecycle.idleTimeout', 'string', '5m', false, null, null, null, '/^\d+[smhd]$/', '空闲超时', 'resilience'),
             new ConfigField('quality.enabled', 'bool', false, false, null, null, null, null, '深度质量检查', 'quality'),
             new ConfigField('quality.interval', 'string', '300s', false, null, null, null, '/^\d+[smhd]$/', '质量检查间隔', 'quality'),
             new ConfigField('preview.enabled', 'bool', false, false, null, null, null, null, '预览图', 'preview'),

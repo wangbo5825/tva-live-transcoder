@@ -2001,6 +2001,7 @@ final class View
             $d === 'ON' && $o === 'BACKOFF' => '等待重试',
             $d === 'ON' && $o === 'FAILED' => '启动失败',
             $d === 'ON' && $o === 'QUARANTINED' => '多次失败，已暂停',
+            $o === 'IDLE' => '按需待机',
             $o === 'ORPHANED' => '进程异常',
             $o === 'DEGRADED' => '输出异常',
             $o === 'RUNNING' => '运行中',
@@ -2042,6 +2043,7 @@ final class View
             'ORPHANED' => '进程异常',
             'BACKOFF' => '等待重试',
             'STOPPED' => '已停止',
+            'IDLE' => '空闲',
             default => $state,
         };
     }
@@ -2149,6 +2151,10 @@ final class View
 
     public static function statePill(string $state): string
     {
+        if (strtoupper($state) === 'IDLE') {
+            // 按需待机：既不是失败也不是手动停止，列表里单独显示“空闲”。
+            return '<span class="pill idle"><span class="dot"></span>空闲</span>';
+        }
         $key = self::stateKey($state);
         $labels = [
             'running' => '运行',

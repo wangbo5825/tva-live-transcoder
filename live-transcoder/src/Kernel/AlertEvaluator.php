@@ -73,6 +73,9 @@ final class AlertEvaluator
                     'message' => '频道输出停滞，已判定降级',
                     'since' => $since,
                 ];
+            } elseif ($state === 'IDLE') {
+                // T6-02：按需待机是正常状态，没有进程就不该按“输出停滞”告警。
+                continue;
             } else {
                 $latest = $this->store->latestHealth($name);
                 if ($latest !== null && (int)($latest['at'] ?? 0) >= $now - $stallWindow) {

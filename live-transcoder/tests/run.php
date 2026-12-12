@@ -3664,6 +3664,244 @@ TV;
         }
     }
 
+    // W50（T6-02）：按需转码 —— 配置键、空闲判定、播放活动来源、IDLE 状态与详情 payload。
+    $w50Base = "#type transcode\n#enabled true\n#inputs.0.kind test\n#inputs.0.test.pattern color\n#inputs.0.test.timecode false\n"
+        . "#outputs.0.type hls\n#outputs.0.profile h264-360\n#outputs.0.path {$tmp}/w50-hls\n";
+    $w50On = $loader->loadString($w50Base . "#lifecycle.onDemand on\n#lifecycle.idleTimeout 30s\n", 'w50on');
+    check(\Streaming\Kernel\Lifecycle::onDemand($w50On) === true, 'w50 on-demand on parsed');
+    check(\Streaming\Kernel\Lifecycle::idleTimeoutSeconds($w50On) === 30, 'w50 idle timeout 30s');
+    $w50Off = $loader->loadString($w50Base, 'w50off');
+    check(\Streaming\Kernel\Lifecycle::onDemand($w50Off) === false, 'w50 on-demand off by default');
+    check(\Streaming\Kernel\Lifecycle::idleTimeoutSeconds($w50Off) === 300, 'w50 idle timeout default 5m');
+    check(
+        \Streaming\Kernel\Lifecycle::normalizeTimeout('10m') === 600
+            && \Streaming\Kernel\Lifecycle::normalizeTimeout('bad') === 300,
+        'w50 duration parser and fallback'
+    );
+    $w50Active = \Streaming\Kernel\Lifecycle::decide(1000, 0, 300, 1100);
+    check(
+        $w50Active['active'] === true && $w50Active['remaining'] === 200,
+        'w50 request keeps channel active',
+        (string)json_encode($w50Active)
+    );
+    $w50Warm = \Streaming\Kernel\Lifecycle::decide(0, 1000, 60, 1010);
+    check($w50Warm['active'] === true && $w50Warm['reason'] === 'warmup', 'w50 warmup window keeps fresh start');
+    $w50Idle = \Streaming\Kernel\Lifecycle::decide(1000, 0, 60, 1061);
+    check($w50Idle['active'] === false, 'w50 no request past timeout is idle');
+    $w50Never = \Streaming\Kernel\Lifecycle::decide(0, 0, 60, 1000);
+    check(
+        $w50Never['active'] === false && $w50Never['reason'] === 'no_request',
+        'w50 never-requested channel is idle'
+    );
+    $w50Schema = \Streaming\Plugin\Transcode\Schema::build();
+    check(
+        $w50Schema->field('lifecycle.onDemand') !== null && $w50Schema->field('lifecycle.idleTimeout') !== null,
+        'w50 schema exposes lifecycle keys'
+    );
+    $w50SchemaFields = array_column(
+        $w50Schema->validate(['type' => 'transcode', 'lifecycle' => ['onDemand' => 'maybe', 'idleTimeout' => 'soon']]),
+        'field'
+    );
+    check(
+        in_array('lifecycle.onDemand', $w50SchemaFields, true) && in_array('lifecycle.idleTimeout', $w50SchemaFields, true),
+        'w50 invalid lifecycle values rejected',
+        implode(',', $w50SchemaFields)
+    );
+    // 关闭时计划/进程完全不变。
+    $w50PlanOff = $planner->plan(
+        $loader->loadString($w50Base . "#lifecycle.onDemand off\n#lifecycle.idleTimeout 30s\n", 'w50plan'),
+        $context
+    );
+    $w50PlanNone = $planner->plan($loader->loadString($w50Base, 'w50plan'), $context);
+    check(
+        json_encode($w50PlanOff->processes) === json_encode($w50PlanNone->processes),
+        'w50 off keeps plan processes unchanged'
+    );
+    // 空闲状态在列表/详情里的文案与 payload。
+    check(\Streaming\Http\View::stateLabel('IDLE') === '空闲', 'w50 idle state label');
+    check(str_contains(\Streaming\Http\View::statePill('IDLE'), '空闲'), 'w50 idle state pill');
+    check(str_contains(\Streaming\Http\View::comboInfo('on', 'IDLE')['text'], '按需'), 'w50 idle combo text');
+    $w50Payload = \Streaming\Http\HttpKernel::lifecycleStateFor(
+        ['observed_state' => 'IDLE', 'last_activity_at' => 1000, 'idle_since' => 1200],
+        true,
+        60,
+        1010
+    );
+    check(
+        $w50Payload['on_demand'] === true && $w50Payload['idle_remaining'] === 50 && $w50Payload['state'] === 'IDLE',
+        'w50 lifecycle payload reports remaining idle',
+        (string)json_encode($w50Payload)
+    );
+
+    // 播放活动来源：站点访问日志新增行 → 频道活动时间；半行/非 JSON 不误判。
+    $w50LogStore = StateStore::open($tmp . '/w50-access.sqlite');
+    $w50LogStore->upsertChannel('acc', 'transcode', 'd', true, 'accid123');
+    $w50Log = $tmp . '/w50-access.log';
+    file_put_contents($w50Log, json_encode(['request' => ['uri' => '/live/accid123/playlist.m3u8']]) . "\n");
+    $w50Watcher = new \Streaming\Kernel\ActivityWatcher($w50Log);
+    $w50First = $w50Watcher->poll($w50LogStore);
+    check(($w50First['touched'] ?? []) === [], 'w50 watcher skips history at startup');
+    file_put_contents(
+        $w50Log,
+        json_encode(['request' => ['uri' => '/live/accid123/playlist.m3u8?token=x']]) . "\n"
+        . json_encode(['request' => ['uri' => '/admin']]) . "\n",
+        FILE_APPEND
+    );
+    $w50Poll = $w50Watcher->poll($w50LogStore);
+    $w50Row = $w50LogStore->getChannel('acc');
+    check(
+        isset($w50Poll['touched']['acc']) && (int)($w50Row['last_activity_at'] ?? 0) > 0,
+        'w50 watcher touches channel on playlist request'
+    );
+    file_put_contents($w50Log, '{"request":{"uri":"/live/accid123/seg.ts"}}', FILE_APPEND); // 无换行 = 半行
+    $w50Partial = $w50Watcher->poll($w50LogStore);
+    check(($w50Partial['touched'] ?? []) === [], 'w50 watcher waits for complete line');
+    file_put_contents($w50Log, "\n", FILE_APPEND);
+    $w50Full = $w50Watcher->poll($w50LogStore);
+    check(isset($w50Full['touched']['acc']), 'w50 watcher consumes completed line');
+    file_put_contents($w50Log, "garbage\n", FILE_APPEND);
+    $w50Garbage = $w50Watcher->poll($w50LogStore);
+    check(($w50Garbage['skipped'] ?? 0) >= 1, 'w50 watcher ignores non-json lines');
+    // 只对待按需频道记活动：常驻频道不应因为播放请求被写入活动列。
+    $w50LogStore->upsertChannel('acc2', 'transcode', 'd', true, 'accid2');
+    file_put_contents($w50Log, json_encode(['request' => ['uri' => '/live/accid2/playlist.m3u8']]) . "\n", FILE_APPEND);
+    $w50Filtered = $w50Watcher->poll($w50LogStore, null, ['acc']);
+    check(
+        ($w50Filtered['touched'] ?? []) === [] && (int)($w50LogStore->getChannel('acc2')['last_activity_at'] ?? 0) === 0,
+        'w50 watcher skips non on-demand channels'
+    );
+    file_put_contents($w50Log, json_encode(['request' => ['uri' => '/live/accid2/playlist.m3u8']]) . "\n", FILE_APPEND);
+    $w50Filtered2 = $w50Watcher->poll($w50LogStore, null, ['acc2']);
+    check(isset($w50Filtered2['touched']['acc2']), 'w50 watcher touches on-demand channel');
+    $w50LogStore->setIdle('acc', 1234);
+    check((string)($w50LogStore->getChannel('acc')['observed_state'] ?? '') === 'IDLE', 'w50 set idle marks state');
+    $w50LogStore->touchActivity('acc', 2000);
+    check(($w50LogStore->getChannel('acc')['idle_since'] ?? null) === null, 'w50 activity clears idle marker');
+    $w50Before = (int)($w50LogStore->getChannel('acc')['last_activity_at'] ?? 0);
+    $w50LogStore->touchActivity('acc', 1500);
+    check(
+        (int)($w50LogStore->getChannel('acc')['last_activity_at'] ?? 0) === $w50Before,
+        'w50 activity time never goes backwards'
+    );
+
+    // 引擎级：无请求不拉起 → 请求拉起 → 预热不误停 → 超时停到 IDLE 且不熔断 → 再请求再拉起。
+    if (DIRECTORY_SEPARATOR === '/') {
+        $w50Root = $tmp . '/w50root';
+        foreach (['/config/tvlist', '/config/encoding-params/h264-360', '/var/state', '/var/log', '/var/media', '/var/run'] as $w50Dir) {
+            @mkdir($w50Root . $w50Dir, 0700, true);
+        }
+        copy($root . '/config/plugins.php', $w50Root . '/config/plugins.php');
+        foreach (glob($root . '/config/encoding-params/h264-360/*') ?: [] as $w50Src) {
+            copy($w50Src, $w50Root . '/config/encoding-params/h264-360/' . basename($w50Src));
+        }
+        $w50Fake = $w50Root . '/fake-ffmpeg';
+        file_put_contents($w50Fake, "#!/bin/sh\nsleep 60\n");
+        chmod($w50Fake, 0755);
+        file_put_contents(
+            $w50Root . '/config/tvlist/w50.tvlist',
+            "#type transcode\n#enabled true\n#inputs.0.kind test\n#inputs.0.test.pattern color\n#inputs.0.test.timecode false\n"
+            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n"
+            . "#outputs.0.path {$w50Root}/var/media/w50\n#outputs.0.segment 2\n#outputs.0.list 4\n"
+            . "#lifecycle.onDemand on\n#lifecycle.idleTimeout 60s\n"
+        );
+        $w50Store = StateStore::open($w50Root . '/var/state/transcoder.sqlite');
+        $w50Sup = new Supervisor($w50Store, new ProcessBackend($w50Root . '/var/log', $w50Root . '/var/media'));
+        $w50Ctx = new \Streaming\Contract\RuntimeContext(
+            root: $w50Root,
+            paths: [
+                'config' => $w50Root . '/config',
+                'encoding_params' => $w50Root . '/config/encoding-params',
+                'tvlist' => $w50Root . '/config/tvlist',
+                'media' => $w50Root . '/var/media',
+                'logs' => $w50Root . '/var/log',
+            ],
+            ffmpeg: $w50Fake,
+            ffprobe: $w50Fake,
+            capabilities: null,
+        );
+        $w50Engine = new \Streaming\Kernel\ReconcileEngine(
+            $w50Store,
+            new ConfigLoader(),
+            $planner,
+            new \Streaming\Kernel\PreflightRunner(),
+            $w50Sup,
+            $w50Ctx,
+            $w50Root . '/config/tvlist',
+            true
+        );
+        $w50Run = $w50Engine->reconcileOnce(3);
+        $w50Chan = $w50Store->getChannel('w50');
+        check(
+            (string)($w50Chan['observed_state'] ?? '') === 'IDLE',
+            'w50 on-demand starts idle',
+            (string)($w50Chan['observed_state'] ?? '?')
+        );
+        check($w50Store->listTasks('w50') === [], 'w50 idle spawns no task');
+        check((string)($w50Run['channels'][0]['observed'] ?? '') === 'IDLE', 'w50 reconcile summary reports idle');
+        check($w50Engine->onDemandChannels() === ['w50'], 'w50 engine lists on-demand channels');
+
+        $w50Store->touchActivity('w50');
+        $w50Run = $w50Engine->reconcileOnce(3);
+        $w50Main = $w50Store->getTask('w50:main');
+        check(
+            ($w50Main['state'] ?? '') === 'RUNNING' && (int)($w50Main['pid'] ?? 0) > 0,
+            'w50 request starts main process',
+            (string)($w50Main['state'] ?? '?')
+        );
+        check(
+            in_array('task.on_demand_start', array_column($w50Store->listEvents('w50', 50), 'kind'), true),
+            'w50 start event recorded'
+        );
+
+        // 预热：活动时间已过期，但任务刚启动 → 不停。
+        $w50Store->pdo()->exec('UPDATE channels SET last_activity_at = ' . (time() - 3600) . " WHERE name = 'w50'");
+        $w50Engine->reconcileOnce(3);
+        $w50Main = $w50Store->getTask('w50:main');
+        check(($w50Main['state'] ?? '') === 'RUNNING', 'w50 warmup keeps freshly started task');
+
+        // 预热结束且无请求 → 停到 IDLE，不进退避、不写熔断事件。
+        $w50Store->pdo()->exec("UPDATE task_runs SET started_at = started_at - 120 WHERE task_id = 'w50:main'");
+        $w50Engine->reconcileOnce(3);
+        $w50Main = $w50Store->getTask('w50:main');
+        $w50EventKinds = array_column($w50Store->listEvents('w50', 100), 'kind');
+        check(($w50Main['state'] ?? '') === 'IDLE', 'w50 idle stop marks task IDLE', (string)($w50Main['state'] ?? '?'));
+        check(
+            (string)($w50Store->getChannel('w50')['observed_state'] ?? '') === 'IDLE',
+            'w50 idle stop marks channel IDLE'
+        );
+        check(in_array('task.idle_stop', $w50EventKinds, true), 'w50 idle stop event recorded');
+        check(!in_array('task.backoff', $w50EventKinds, true), 'w50 idle stop does not back off');
+        check(!in_array('task.quarantined', $w50EventKinds, true), 'w50 idle stop does not open circuit');
+        check((int)($w50Main['attempts'] ?? -1) === 0, 'w50 idle stop resets attempts');
+
+        // 再次请求 → 重新拉起，并再记一次唤醒事件。
+        $w50Store->touchActivity('w50');
+        $w50Engine->reconcileOnce(3);
+        $w50Main = $w50Store->getTask('w50:main');
+        check(
+            ($w50Main['state'] ?? '') === 'RUNNING' && (int)($w50Main['pid'] ?? 0) > 0,
+            'w50 second request restarts main',
+            (string)($w50Main['state'] ?? '?')
+        );
+        $w50Wakes = array_values(array_filter(
+            $w50Store->listEvents('w50', 100),
+            static fn ($e): bool => is_array($e) && ($e['kind'] ?? '') === 'task.on_demand_start'
+        ));
+        check(count($w50Wakes) >= 2, 'w50 wake event recorded again', 'count=' . count($w50Wakes));
+
+        // 与定期重启共存：到点重启后仍 RUNNING（不会被误判空闲）。
+        $w50Store->touchActivity('w50');
+        $w50Store->updateTask('w50:main', ['next_restart_at' => time() - 1]);
+        $w50Engine->reconcileOnce(3);
+        $w50Main = $w50Store->getTask('w50:main');
+        check(($w50Main['state'] ?? '') === 'RUNNING', 'w50 scheduled restart keeps running');
+        check(
+            in_array('restart.scheduled', array_column($w50Store->listEvents('w50', 100), 'kind'), true),
+            'w50 scheduled restart still fires'
+        );
+        $w50Sup->stopChannel('w50');
+    }
+
     // 源预检：真实文件 → ok；不可达地址 → 失败但默认不阻断；strictInput 才阻断。
     if (DIRECTORY_SEPARATOR === '/') {        $w47Sample = $tmp . '/w47-input.ts';
         @exec('/usr/bin/ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=160x90:rate=10 -t 2 '

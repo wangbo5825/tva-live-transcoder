@@ -242,6 +242,11 @@ final class ControlServer
     {
         $this->requireChannel($channelName);
         $this->store->setDesiredState($channelName, 'on');
+        // T6-02：手动启动也算一次请求，保证按需频道至少运行一个空闲窗口（常驻频道不写这一列）。
+        $config = $this->channelConfig($channelName);
+        if ($config !== null && \Streaming\Kernel\Lifecycle::onDemand($config)) {
+            $this->store->touchActivity($channelName);
+        }
         $summary = $this->reconcile->reconcileOnce((int)($this->config['runtime']['max_spawn_per_cycle'] ?? 3));
         return ['summary' => $summary, 'channel' => $this->store->getChannel($channelName)];
     }
@@ -278,8 +283,12 @@ final class ControlServer
     private function restart(string $channelName): array
     {
         $this->requireChannel($channelName);
-        $this->supervisor->stopChannel($channelName, $this->channelConfig($channelName));
+        $config = $this->channelConfig($channelName);
+        $this->supervisor->stopChannel($channelName, $config);
         $this->store->setDesiredState($channelName, 'on');
+        if ($config !== null && \Streaming\Kernel\Lifecycle::onDemand($config)) {
+            $this->store->touchActivity($channelName);
+        }
         $summary = $this->reconcile->reconcileOnce((int)($this->config['runtime']['max_spawn_per_cycle'] ?? 3));
         return ['summary' => $summary, 'channel' => $this->store->getChannel($channelName)];
     }

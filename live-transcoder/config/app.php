@@ -55,6 +55,11 @@ return [
         // 用于判断节目源状态；越细日志增长越快，仍受保留天数/每频道上限约束。
         'log_ffmpeg_level' => 'warning',
     ],
+    // 按需转码（T6-02）的播放活动来源：站点访问日志里 /live/<channel_id>/… 的请求。
+    // 留空表示 <paths.logs>/caddy-access.log；可用 TVA_ACCESS_LOG 显式指定。
+    'activity' => [
+        'access_log' => getenv('TVA_ACCESS_LOG') ?: '',
+    ],
     // 发布片段与访问规则（T2-22/T4-45）：控制面生成站点受管区块 + 规则文件，
     // validate 通过后重启 frankenphp 生效，失败自动回滚。
     'publish' => [
