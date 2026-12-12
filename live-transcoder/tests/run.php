@@ -3786,6 +3786,46 @@ PEM;
     // 全新安装同样把 install/ 部署到前缀（与升级行为一致，前缀内可直接排障/卸载服务）。
     $installSh = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/install.sh');
     check(str_contains($installSh, 'for d in bin src public config install'), 'install deploys install dir');
+
+    // W41：共享安装脚本支持第二个子系统 live-recorder。
+    check(
+        str_contains($installSh, 'infer_from_manifest') && str_contains($installSh, 'infer_from_dirname'),
+        'w41 subsystem inference from manifest and dirname'
+    );
+    check(
+        str_contains($installSh, 'live-recorder) default_port=18300')
+            || str_contains($installSh, 'live-recorder|recorder) default_port=18300'),
+        'w41 recorder default port 18300'
+    );
+    check(
+        !preg_match('/SUBSYSTEM="live-transcoder"/', $installSh),
+        'w41 no silent fallback to live-transcoder'
+    );
+    check(
+        str_contains($installSh, '无法推断子系统') && str_contains($installSh, '--subsystem <子系统名>'),
+        'w41 inference failure asks for --subsystem'
+    );
+    $serviceSh = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/install-service.sh');
+    check(
+        str_contains($serviceSh, 'live-recorder) EXEC_REL="bin/recorderd"'),
+        'w41 service exec per subsystem'
+    );
+    check(
+        str_contains($serviceSh, '启动程序不存在或不可执行') && str_contains($serviceSh, '--exec'),
+        'w41 service missing binary clear error'
+    );
+    $siteSh = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/install-site.sh');
+    $envSh = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/check-env.sh');
+    check(
+        str_contains($siteSh, 'live-recorder|recorder) PORT=18300')
+            && str_contains($envSh, 'live-recorder|recorder) PORT_BASE=18300'),
+        'w41 site and check-env know recorder port range'
+    );
+    $verifySh = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/verify.sh');
+    check(
+        str_contains($verifySh, 'bin/recorderctl') && str_contains($verifySh, 'CLI_REL_SET'),
+        'w41 verify detects subsystem CLI'
+    );
 } catch (\Throwable $e) {
     $fail++;
     echo 'FAIL  exception: ' . $e->getMessage() . "\n";

@@ -23,6 +23,7 @@ CLI_REL="bin/tvatask"
 PHP_BIN="${TVA_PHP:-}"
 JSON=0
 STRICT_HEALTH=0
+CLI_REL_SET=0
 
 usage() { awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1 {exit}' "$0"; exit 2; }
 
@@ -30,7 +31,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --subsystem) SUBSYSTEM="${2:-}"; shift 2 ;;
     --prefix) PREFIX="${2:-}"; shift 2 ;;
-    --cli) CLI_REL="${2:-}"; shift 2 ;;
+    --cli) CLI_REL="${2:-}"; CLI_REL_SET=1; shift 2 ;;
     --port) PORT="${2:-}"; shift 2 ;;
     --php) PHP_BIN="${2:-}"; shift 2 ;;
     --strict-health) STRICT_HEALTH=1; shift ;;
@@ -43,6 +44,16 @@ done
 
 [ -n "$SUBSYSTEM" ] || { echo "缺少 --subsystem" >&2; exit 2; }
 [ -n "$PREFIX" ] || { echo "缺少 --prefix" >&2; exit 2; }
+
+# 子系统的运维 CLI 名称不同（转码 bin/tvatask）：未显式给 --cli 时按实际文件探测。
+if [ "$CLI_REL_SET" -eq 0 ] && [ ! -f "$PREFIX/$CLI_REL" ]; then
+  for candidate in bin/tvatask bin/recordertask bin/recorderctl bin/recorder bin/live-recorder; do
+    if [ -f "$PREFIX/$candidate" ]; then
+      CLI_REL="$candidate"
+      break
+    fi
+  done
+fi
 
 PASS=0; WARN=0; FAIL=0
 RES=()
@@ -91,7 +102,7 @@ done
 # 2) CLI 可执行且能响应（用不产生副作用的方式：无参调用应打印用法/帮助并以非 0 退出）
 CLI="$PREFIX/$CLI_REL"
 if [ ! -f "$CLI" ]; then
-  add FAIL cli "不存在: $CLI"
+  add FAIL cli "不存在: $CLI（子系统 $SUBSYSTEM 的运维 CLI；可用 --cli <相对路径> 指定）"
 else
   [ -x "$CLI" ] && add PASS cli "$CLI_REL 可执行" || add FAIL cli "$CLI_REL 缺少执行权限"
   if [ -n "$PHP_BIN" ] && [ -x "$PHP_BIN" ]; then

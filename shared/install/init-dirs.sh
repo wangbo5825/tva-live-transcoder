@@ -118,6 +118,10 @@ fi
 
 # API 令牌（T4-50b）：live-transcoder 首次安装生成随机令牌；已存在不覆盖，避免升级换 token。
 TOKEN_FILE="$PREFIX/var/state/api-token.txt"
+if [ "$SUBSYSTEM" != "live-transcoder" ]; then
+  # 只对转码子系统成立的逻辑：其它子系统的令牌策略由各自子系统负责，这里显式说明而不是静默跳过。
+  [ "$CHECK" -eq 1 ] && echo "  [INFO] 子系统 $SUBSYSTEM 不由本脚本生成 API 令牌（仅 live-transcoder）"
+fi
 if [ "$SUBSYSTEM" = "live-transcoder" ]; then
   if [ -f "$TOKEN_FILE" ]; then
     [ "$CHECK" -eq 1 ] && echo "  [OK]   var/state/api-token.txt（已存在）"

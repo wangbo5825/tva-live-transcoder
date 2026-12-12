@@ -47,7 +47,7 @@ done
 case "$SUBSYSTEM" in
   live-transcoder) PORT_BASE=18100; PORT_END=18199 ;;
   live-distributor) PORT_BASE=18200; PORT_END=18299 ;;
-  recorder) PORT_BASE=18300; PORT_END=18399 ;;
+  live-recorder|recorder) PORT_BASE=18300; PORT_END=18399 ;;
   vod) PORT_BASE=18400; PORT_END=18499 ;;
 esac
 

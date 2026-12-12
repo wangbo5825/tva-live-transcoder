@@ -50,17 +50,35 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# 零参数：从包根目录名推断子系统（live-transcoder-0.5.2-linux-x86_64 → live-transcoder）
+# 零参数：按优先级推断子系统
+#   ① --subsystem（已在上面解析）
+#   ② 包内 MANIFEST 的 subsystem: 字段（build-package.sh 生成）
+#   ③ 目录名剥掉 -<semver>-linux-<arch>[-<edition>] 后缀
+#   ④ 都不行就报错并提示 --subsystem（绝不静默回落 live-transcoder）
+infer_from_manifest() {
+  [ -f "$PKG_ROOT/MANIFEST" ] || return 1
+  sed -n 's/^subsystem:[[:space:]]*\([a-z0-9][a-z0-9-]*\)[[:space:]]*$/\1/p' "$PKG_ROOT/MANIFEST" | head -1
+}
+
+infer_from_dirname() {
+  basename "$PKG_ROOT" \
+    | sed -nE 's/^(.+)-[0-9]+\.[0-9]+\.[0-9]+-linux-[A-Za-z0-9_]+(-[a-z0-9]+)?$/\1/p' \
+    | head -1
+}
+
 if [ -z "$SUBSYSTEM" ]; then
   base="$(basename "$PKG_ROOT")"
-  SUBSYSTEM="$(printf '%s' "$base" | sed -nE 's/^((live-transcoder|live-distributor|recorder|vod|live)).*$/\1/p')"
-  if [ -z "$SUBSYSTEM" ] && [ -f "$PKG_ROOT/VERSION" ] && [ -d "$PKG_ROOT/bin" ] && [ -d "$PKG_ROOT/src" ]; then
-    # 开发目录（无版本后缀）也允许，但要求能识别直播转码子系统
-    SUBSYSTEM="live-transcoder"
+  SUBSYSTEM="$(infer_from_manifest)"
+  if [ -n "$SUBSYSTEM" ]; then
+    echo "  子系统来源: MANIFEST（$SUBSYSTEM）"
+  else
+    SUBSYSTEM="$(infer_from_dirname)"
+    [ -n "$SUBSYSTEM" ] && echo "  子系统来源: 包目录名（$SUBSYSTEM）"
   fi
   if [ -z "$SUBSYSTEM" ]; then
-    echo "无法从目录名推断子系统: $base" >&2
-    echo "请显式指定：--subsystem live-transcoder --prefix /opt/streaming2026/live-transcoder" >&2
+    echo "ERROR: 无法推断子系统（包目录: $base，MANIFEST 缺失或无 subsystem 字段）" >&2
+    echo "请显式指定：sudo ./install/install.sh --subsystem <子系统名> [--prefix /opt/streaming2026/<子系统名>]" >&2
+    echo "已知子系统端口段：live-transcoder=18100 live-distributor=18200 live-recorder/recorder=18300 vod=18400" >&2
     exit 2
   fi
 fi
@@ -68,7 +86,7 @@ fi
 case "$SUBSYSTEM" in
   live-transcoder) default_port=18100 ;;
   live-distributor) default_port=18200 ;;
-  recorder) default_port=18300 ;;
+  live-recorder|recorder) default_port=18300 ;;
   vod) default_port=18400 ;;
   *) default_port=18100 ;;
 esac

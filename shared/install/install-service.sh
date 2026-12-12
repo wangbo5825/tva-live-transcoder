@@ -16,7 +16,7 @@
 #   ./install-service.sh --subsystem live-transcoder --prefix ... --uninstall
 #
 # PHP 解析顺序：TVA_PHP > --php > $FRAMPP_HOME/bin/php > /opt/frampp/bin/php > PATH 里的 php
-# unit 用解析到的 PHP 绝对路径启动 bin/transcoderd，不依赖 systemd 的 PATH
+# unit 用解析到的 PHP 绝对路径启动子系统可执行文件（默认 bin/transcoderd，可用 --exec 覆盖），不依赖 systemd 的 PATH
 #
 # 退出码：0 成功/满足；1 失败或不满足；2 参数错误
 
@@ -24,7 +24,8 @@ set -uo pipefail
 
 SUBSYSTEM=""
 PREFIX=""
-EXEC_REL="bin/transcoderd"
+EXEC_REL=""
+EXEC_REL_SET=0
 UNIT_DIR="/etc/systemd/system"
 CHECK=0
 UNINSTALL=0
@@ -40,7 +41,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --subsystem) SUBSYSTEM="${2:-}"; shift 2 ;;
     --prefix) PREFIX="${2:-}"; shift 2 ;;
-    --exec) EXEC_REL="${2:-}"; shift 2 ;;
+    --exec) EXEC_REL="${2:-}"; EXEC_REL_SET=1; shift 2 ;;
     --unit-dir) UNIT_DIR="${2:-}"; shift 2 ;;
     --env-file) ENV_FILE="${2:-}"; shift 2 ;;
     --restart-sec) RESTART_SEC="${2:-}"; shift 2 ;;
@@ -91,12 +92,40 @@ if [ -z "$PHP_BIN" ] || [ ! -x "$PHP_BIN" ]; then
   exit 1
 fi
 
+# 子系统默认可执行文件（--exec 可覆盖）；找不到就明确报错，不跨子系统误用。
+if [ "$EXEC_REL_SET" -eq 0 ]; then
+  case "$SUBSYSTEM" in
+    live-transcoder) EXEC_REL="bin/transcoderd" ;;
+    live-recorder) EXEC_REL="bin/recorderd" ;;
+    recorder) EXEC_REL="bin/recorderd" ;;
+    *)
+      EXEC_REL=""
+      for candidate in bin/transcoderd bin/recorderd bin/live-recorderd bin/recorder; do
+        if [ -x "$PREFIX/$candidate" ]; then
+          EXEC_REL="$candidate"
+          break
+        fi
+      done
+      ;;
+  esac
+  if [ -z "$EXEC_REL" ]; then
+    echo "ERROR: 无法确定子系统 $SUBSYSTEM 的启动程序（--exec 指定，例如 --exec bin/recorderd）" >&2
+    exit 1
+  fi
+fi
+
 UNIT="streaming2026-${SUBSYSTEM}.service"
 UNIT_PATH="$UNIT_DIR/$UNIT"
 EXEC_BIN="$PREFIX/$EXEC_REL"
 
 if [ "$(id -u)" -ne 0 ] && [ "$CHECK" -eq 0 ]; then
   echo "ERROR: 需要 root 执行" >&2
+  exit 1
+fi
+
+if [ ! -x "$EXEC_BIN" ] && [ "$UNINSTALL" -eq 0 ]; then
+  echo "ERROR: 启动程序不存在或不可执行: $EXEC_BIN" >&2
+  echo "       子系统 $SUBSYSTEM 的可执行文件应随安装包部署在 <prefix>/$EXEC_REL；若命名不同，请用 --exec <相对路径> 指定。" >&2
   exit 1
 fi
 
@@ -211,7 +240,7 @@ if [ "$SUPERVISOR" = "none" ]; then
   if [ -x "$PREFIX/bin/start.sh" ]; then
     echo "  启动：$PREFIX/bin/start.sh"
   else
-    echo "  启动：$PHP_BIN $PREFIX/bin/transcoderd --skip-preflight"
+    echo "  启动：$PHP_BIN $EXEC_BIN --skip-preflight"
   fi
   echo "  提示：非 root 运行需 $PREFIX 与 $PREFIX/var 对运行用户可写"
   exit 0

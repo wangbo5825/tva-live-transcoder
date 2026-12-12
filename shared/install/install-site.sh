@@ -55,7 +55,7 @@ if [ -z "$PORT" ]; then
   case "$SUBSYSTEM" in
     live-transcoder) PORT=18100 ;;
     live-distributor) PORT=18200 ;;
-    recorder) PORT=18300 ;;
+    live-recorder|recorder) PORT=18300 ;;
     vod) PORT=18400 ;;
     *) PORT=18100 ;;
   esac
