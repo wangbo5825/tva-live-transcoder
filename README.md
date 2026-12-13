@@ -133,6 +133,7 @@ it backs up code, state and configuration first and can roll back.
 - [`docs/04-functional-design.md`](docs/04-functional-design.md) — functional behaviour
 - [`docs/11-editions.md`](docs/11-editions.md) — editions, distribution, capability matrix
 - [`09-operations.md`](09-operations.md) — monitoring, probing and troubleshooting
+- [`CHANGELOG.md`](CHANGELOG.md) — release history and known limitations
 
 Release notes and the changelog, not this README, carry version status and verification
 results.
@@ -270,6 +271,7 @@ sudo ./install/install.sh
 - [`docs/04-functional-design.md`](docs/04-functional-design.md) — 功能行为
 - [`docs/11-editions.md`](docs/11-editions.md) — 版本、分发与能力矩阵
 - [`09-operations.md`](09-operations.md) — 监控、探针与排错
+- [`CHANGELOG.md`](CHANGELOG.md) — 发布历史与已知限制
 
 版本状态与验证结果请见 release notes 与变更日志，本文不再重复。
 
