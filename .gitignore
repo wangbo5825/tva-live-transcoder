@@ -8,3 +8,6 @@
 *.sqlite-wal
 *.log
 /live-transcoder/plugins/
+
+# 本地打包输出（发布件不入库）
+/dist/
