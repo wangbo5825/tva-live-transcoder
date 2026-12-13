@@ -4,11 +4,10 @@ All notable changes to TVATA Live Transcoder are documented here.
 Version status, verification results and known limitations live in this file and in
 release notes — not in the README.
 
-## [0.6.1] — unreleased
+## [0.6.1] — 2026-12-13
 
 Fixes for the three limitations listed under 0.6.0 plus two issues found during release
-verification. No other feature changes. Package name, size, entries, checksum and tag are
-filled in at release.
+verification. No other feature changes.
 
 ### Added
 
@@ -74,8 +73,19 @@ filled in at release.
 
 ### Package
 
-- The package now includes `LICENSE` (Apache License 2.0) and `NOTICE` (commit `0bce15a`).
-- Package name, size, entries, sha256 and tag: filled in at release.
+- `live-transcoder-0.6.1-linux-x86_64.tar.gz` — 285,246 bytes, 133 entries,
+  sha256 `f32262631668309cc7d4df0d8de5f0438aade015696c93c983b7a0af1f9bf251`, tag `v0.6.1`.
+  `MANIFEST` reports `edition: standard`, `files: 111`.
+- The package includes `LICENSE` (Apache License 2.0) and `NOTICE`, and the installer deploys
+  both into the installation prefix (commit `e7455e4`). It contains no `plugins/`, no
+  `maintain/`, and no `*.pem` / `*.key` / `*.tpkg` files.
+- Release verification (24/24 checks): fresh install with a site `PASS=8 WARN=0 FAIL=0`
+  (`VERSION 0.6.1`, service active+enabled, `/health` 200, `LICENSE`/`NOTICE` present in the
+  prefix); 0.6.0 → 0.6.1 upgrade `PASS=21 WARN=3 FAIL=0` ("upgrade complete, new version
+  0.6.1"); rollback `PASS=10 FAIL=0` back to 0.6.0; install/upgrade without a site
+  `PASS=17 WARN=4 FAIL=0` (health step SKIP, no automatic rollback); CLI exposes `retry`.
+- Tests: core **832 passed / 0 failed**, including two assertions that the license files are
+  deployed with the installation (`e7455e4`).
 
 ## [0.6.0] — 2026-12-13
 
@@ -111,7 +121,7 @@ Community edition relicensed to **Apache License 2.0**.
 ### Known limitations
 
 > multi-pass, sprite refresh and the on-demand cold start listed below are fixed in 0.6.1
-> (unreleased); 0.6.0 packages still behave as described here.
+> (2026-12-13); 0.6.0 packages still behave as described here.
 
 - **LL-HLS is not supported.** The bundled FFmpeg has no low-latency HLS options;
   selecting it reports an explicit error rather than pretending to support it.

@@ -942,7 +942,7 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 - **内存盘容量与频道数**：5s 检查使用率与 inode；80% 预警、90% 热清理、95% 拒绝新发布并暂停低优先级频道。按 `quota / 单频道预留` 估算可用频道数上限，在创建/启动时做准入，不允许写满内存盘。
 - 输出目标默认引用发布根；自定义其他目录需提示“可能无法通过发布入口访问”。
 - 映射由 reconcile 创建/清理；禁止目录列表；修改根/前缀/端口必须提示 URL 变化。
-- **发布是独立步骤（0.6.1，`9af1a53`，未发版）**：站点片段里的发布映射由管理员在「服务访问」**显式发布**后动态插入，**默认不自动发布**（对外暴露应是显式动作）。发布前 `/live/<id>/` 的 **404 属「未发布」预期行为，不是 `install-site` 缺块，也不是故障**；推导出的入口标 `published=false`、`status=unpublished`，**不计入异常**（`errors=0`），行内显示「发布后生效」并提供一键发布。实测：发布后 3 秒 200、删除入口 4 秒后 404、重新发布 3 秒后 200。
+- **发布是独立步骤（0.6.1，`9af1a53`，已发布）**：站点片段里的发布映射由管理员在「服务访问」**显式发布**后动态插入，**默认不自动发布**（对外暴露应是显式动作）。发布前 `/live/<id>/` 的 **404 属「未发布」预期行为，不是 `install-site` 缺块，也不是故障**；推导出的入口标 `published=false`、`status=unpublished`，**不计入异常**（`errors=0`），行内显示「发布后生效」并提供一键发布。实测：发布后 3 秒 200、删除入口 4 秒后 404、重新发布 3 秒后 200。
 
 **端口与服务边界（2026-12-08 补充）**
 
@@ -984,11 +984,11 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 | **加密流（HLS AES-128 / CENC / DRM）** | **P2 · 待讨论** | 未实现 | 先登记需求：密钥管理、密钥轮换、播放器兼容与授权方式后续单独讨论；本版不实现，不阻塞主链路 |
 | SCTE-35 / 多租户 / 分布式 / NLE | 不做 | 不做 | 超出转码模块边界，由其他子系统或专业组件承担 |
 
-> **0.6.1（已实现，未发版）**：上表三条限制已修复并真机验证（`1189f4c`，core 812），另修两处发版验证问题（`9af1a53`，core **832**）——隔离任务人工恢复（`task.retry`，`restart` 不清隔离）与发布入口「未发布」语义（默认不自动发布，未发布时 `/live` 404 属预期）。**0.6.1 未发版前，对外仍按 0.6.0 发布说明描述**（不得对外声称 multi-pass 已稳定）。
+> **0.6.1（已发布，2026-12-13，tag `v0.6.1`）**：上表三条限制已修复并真机验证（`1189f4c`，core 812），另修两处发版验证问题（`9af1a53`，core **832**）——隔离任务人工恢复（`task.retry`，`restart` 不清隔离）与发布入口「未发布」语义（默认不自动发布，未发布时 `/live` 404 属预期）。**0.6.1 已发布**；对外口径以 `CHANGELOG.md` 与发布说明为准（multi-pass 仍默认关闭、仅文件型单输出，不得声称默认可用）。
 
 P2 能力必须保持开关化、默认关闭、不阻塞主链路，不改变默认 HLS 行为。
 
-**状态口径**：只用「已实现（已验证）／未实现」。**未发版的能力如 0.6.1 修复项，必须在行内标注「0.6.1 未发版」**，对外口径以 `CHANGELOG.md` 与发布说明为准；不得把未发版修复当作已发布能力宣传。P2 里的未实现项（LL-HLS、按客户端选档）不得在界面给出可操作的开关或假数据，按 03 第 6.1 节隐藏或明确提示不支持。
+**状态口径**：只用「已实现（已验证）／未实现」。**版本状态以 `CHANGELOG.md` 与发布说明为准**；能力行内标注所属版本，未发布的能力不得当作已发布宣传。P2 里的未实现项（LL-HLS、按客户端选档）不得在界面给出可操作的开关或假数据，按 03 第 6.1 节隐藏或明确提示不支持。
 
 ### 2.11 频道生成工具（配置期，一次性执行）
 
@@ -1083,7 +1083,7 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 
 - 指数退避 + 抖动；稳定运行超过阈值后清零。
 - 窗口内失败次数超限 → `QUARANTINED`，期间不再拉起，UI/事件显著提示。
-- **隔离的人工恢复（0.6.1，`9af1a53`，未发版）**：`QUARANTINED` 且 `next_attempt_at` 为空时熔断门取 `PHP_INT_MAX`，历史数据会永久卡死。提供 `task.retry` 控制动作（CLI `bin/tvatask retry <频道> [角色]`、API `POST /api/v1/channels/<name>/actions/retry`、管理台「重试」按钮）：清 `attempts`/`next_attempt_at`/`next_restart_at`/`stall_since` 与 pid 标记，写 `task.retry` 事件并立即 reconcile；任务在跑时返回 `running`、不误杀。迁移为历史空窗口行补「迁移时间 + 900s」，写 `task.quarantine.backfill`（幂等）。**`restart` 不清隔离**（避免绕过熔断），返回 `quarantined=true` + `retry_hint`。
+- **隔离的人工恢复（0.6.1，`9af1a53`，已发布）**：`QUARANTINED` 且 `next_attempt_at` 为空时熔断门取 `PHP_INT_MAX`，历史数据会永久卡死。提供 `task.retry` 控制动作（CLI `bin/tvatask retry <频道> [角色]`、API `POST /api/v1/channels/<name>/actions/retry`、管理台「重试」按钮）：清 `attempts`/`next_attempt_at`/`next_restart_at`/`stall_since` 与 pid 标记，写 `task.retry` 事件并立即 reconcile；任务在跑时返回 `running`、不误杀。迁移为历史空窗口行补「迁移时间 + 900s」，写 `task.quarantine.backfill`（幂等）。**`restart` 不清隔离**（避免绕过熔断），返回 `quarantined=true` + `retry_hint`。
 - 依赖未就绪（如输出目录不可写）不启动下游进程。
 
 ### 3.7 日志
@@ -2045,7 +2045,7 @@ live-transcoder/
 
 ### 9.4 版本号规则
 
-- 版本文件：`live-transcoder/VERSION`，当前 `0.6.0`；采用 **SemVer `MAJOR.MINOR.PATCH`**。
+- 版本文件：`live-transcoder/VERSION`，当前 `0.6.1`；采用 **SemVer `MAJOR.MINOR.PATCH`**。
 - 阶段：`0.x` 为开发期（允许接口调整）；`1.0.0` 为第一个稳定版；`1.x` 内保持向后兼容。
 - 递增：修 bug / 兼容补丁 → PATCH；新增功能且兼容 → MINOR；破坏性变更或需人工迁移 → MAJOR，并在升级说明中写迁移步骤。
 - **版本历史**：
@@ -2058,8 +2058,8 @@ live-transcoder/
   - `0.5.1`（2026-12-10）：`HttpKernel` knownPath 补 `/` 与 `/channels/<name>`（修 `/admin`、频道详情 404）、`install-service.sh` enable 后 `systemctl start`；已发布，tag `v0.5.1` → `0cb5cca`；社区服务器复验六项全过、升级 PASS=17 WARN=3 FAIL=0；公开树 core 535/0。
   - `0.5.2`（2026-12-10）：FIX-3 `install-site.sh` 可选 `--manage-allow`/`--access-rules-file` 注入 `/admin*` 访问控制（非白名单 403）、FIX-4 `verify.sh` 非 root 降级 WARN、FIX-5 注释统一 `/api/v1/health`、FIX-6 favicon data URI、`upgrade.sh` 升级/回滚同步替换 `install/`（**已装机器升级后 install/ 同步刷新**）；已发布，tag `v0.5.2` → `71a4323`——标准版 `live-transcoder-0.5.2-linux-x86_64.tar.gz`（224,230 字节 / 118 条目，sha256 `d4397eb7…59e136`）；测试 core 538（商用插件测试不在公开仓）。0.5.1 及更早包/tag 冻结。
   - `0.5.3`（早于 0.6.0）：FIX-4 收口（`verify.sh` 非 root 目录检查改 WARN/SKIP）、站点片段注释按是否启用访问控制区分；已发布，tag `v0.5.3` → `62214da`——标准版 `live-transcoder-0.5.3-linux-x86_64.tar.gz`（224,650 字节 / 118 条目，sha256 `68bab7f6…a6176769`）；测试 core 538。取代 0.5.2，社区服务器运行在 0.5.3。
-  - `0.6.0`（2026-12-13）：安装简化（零参数 `install.sh`、可选托管与直接启停、`--no-site` 不误判回滚）、系统页 5.8、频道 ID B 档、转码日志级别、P2 能力（fMP4、按需转码、响度归一化、缩略图/雪碧图与源预检、源池）、shared 多子系统支持；已发布，tag `v0.6.0`——标准版 `live-transcoder-0.6.0-linux-x86_64.tar.gz`（**277,071 字节 / 131 条目**，sha256 `87b0587c2fd72f7a5bf649cb6697491b5b8c269b56222f049f1c09aabac03d3b`，`MANIFEST edition: standard`）；测试 core **794**；发版验收：新装 PASS=8、0.5.3→0.6.0 升级 PASS=21 WARN=3、回滚 PASS=10、`--no-site` PASS=17 WARN=4。**未实现/实验性**：LL-HLS（ffmpeg 无低延迟参数）、multi-pass（实验性、默认关闭，**0.6.1 已修复收敛根因、未发版**）、按客户端能力选档。0.5.3 及更早包/tag 冻结。
-  - `0.6.1`（已实现，未发版，`1189f4c` + `9af1a53`）：multi-pass 收敛根因修复（仍默认关闭、仅文件型单输出）、雪碧图 `sprite.refresh` 周期刷新、按需转码空闲唤醒 404→2–4 秒可取新列表、包内 `LICENSE`/`NOTICE`；另含**隔离任务人工恢复**（`task.retry`）与**发布入口「未发布」语义**（默认不自动发布，未发布时 `/live` 404 属预期）；测试 core **832**（未发版）。包名/sha/tag 与发版状态以 `CHANGELOG.md` 为准。
+  - `0.6.0`（2026-12-13）：安装简化（零参数 `install.sh`、可选托管与直接启停、`--no-site` 不误判回滚）、系统页 5.8、频道 ID B 档、转码日志级别、P2 能力（fMP4、按需转码、响度归一化、缩略图/雪碧图与源预检、源池）、shared 多子系统支持；已发布，tag `v0.6.0`——标准版 `live-transcoder-0.6.0-linux-x86_64.tar.gz`（**277,071 字节 / 131 条目**，sha256 `87b0587c2fd72f7a5bf649cb6697491b5b8c269b56222f049f1c09aabac03d3b`，`MANIFEST edition: standard`）；测试 core **794**；发版验收：新装 PASS=8、0.5.3→0.6.0 升级 PASS=21 WARN=3、回滚 PASS=10、`--no-site` PASS=17 WARN=4。**未实现/实验性**：LL-HLS（ffmpeg 无低延迟参数）、multi-pass（默认关闭、仅文件型单输出，**0.6.1 已修复收敛根因**）、按客户端能力选档。0.5.3 及更早包/tag 冻结。
+  - `0.6.1`（2026-12-13）：multi-pass 收敛根因修复（仍默认关闭、仅文件型单输出）、雪碧图 `sprite.refresh` 周期刷新、按需转码空闲唤醒 404→2–4 秒可取新列表、`LICENSE`/`NOTICE` 随包分发并由安装器部署到前缀（`e7455e4`）；另含**隔离任务人工恢复**（`task.retry`）与**发布入口「未发布」语义**（默认不自动发布，未发布时 `/live` 404 属预期）。已发布，tag `v0.6.1`——标准版 `live-transcoder-0.6.1-linux-x86_64.tar.gz`（**285,246 字节 / 133 条目**，sha256 `f32262631668309cc7d4df0d8de5f0438aade015696c93c983b7a0af1f9bf251`，`MANIFEST edition: standard`、`files 111`）；测试 core **832**（含 2 条许可部署断言）；发版验收 24/24：新装 PASS=8、0.6.0→0.6.1 升级 PASS=21 WARN=3、回滚 PASS=10、`--no-site` PASS=17 WARN=4；CLI 含 `retry`。0.6.0 包/tag 冻结。
 - 升级与回滚以 `VERSION` + manifest 为准：正常升级只允许版本递增；回滚恢复备份时的版本号与代码/状态库，不“就地降级”。与人沟通回滚目标时用完整版本号（如 `0.5.3`）。
 - 发布流程：改代码 → 递增 `VERSION` → 更新 manifest/迁移说明 → `upgrade.sh --check` → 冒烟 → 发布。
 - **版本形态（标准版/商用插件）**：许可、功能矩阵、分发与额度口径见 [11-editions.md](11-editions.md)（唯一准据）；**社区版（标准版）采用 Apache License 2.0，可商用**，商用版为闭源插件、按单独商业协议；`0.6.0` 已发布（tag `v0.6.0`，2026-12-13）：**公开仓只发标准版**；商用能力与授权由私有仓的商用插件另行分发（版本、校验值与安装细节不在公开文档）；标准版装完即用、无授权门禁。同源升级/回滚会同步刷新 `install/` 脚本。剩余 T6-08 公开仓库推送、T6-14/15 后续。
