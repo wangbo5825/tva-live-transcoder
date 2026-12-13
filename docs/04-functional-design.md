@@ -127,6 +127,7 @@
   - `none`：仅本地文件消费，不对外暴露。
 - 命名与保留名：单码率统一 `playlist.m3u8`，只有 HLS ABR 用 `master.m3u8`；`admin/api/assets/legacy/live` 不能作为频道 ID 或流名。
 - URL 生成：单码率 HLS 用 `playlist.m3u8`，ABR 用 `master.m3u8`，DASH 用 `manifest.mpd`；状态库保存最终 URL，UI 可预览/复制。路径使用频道 ID，禁止把中文/符号频道名直接放进 URL。
+- **发布是独立步骤（0.6.1 未发版）**：站点片段的发布映射由管理员在「服务访问」**显式发布**后动态插入，**默认不自动发布**（对外暴露应是显式动作，这是我们的取舍）。发布前 `/live/<id>/` 的 **404 属「未发布」预期，不是 `install-site` 缺块、也不是故障**：推导出的入口显示「未发布 / 发布后生效」，`published=false`、`status=unpublished`，**不计入异常**（`errors=0`、不告警），并提供一键发布按钮；服务访问页顶部与频道详情的发布地址旁都有对应提示。实测：发布后约 3 秒 200，删除入口约 4 秒后 404，重新发布约 3 秒后 200。
 - 映射生命周期：输出启用创建、输出关闭清理、频道删除清理；映射关系可查询。
 - 安全：子路径唯一、禁止路径穿越/符号链接逃逸/目录列表；端口来自分配表，冲突禁止保存。
 - 端口边界：管理端口（默认 18100）提供 `/admin` 与管理 API；专用流端口（默认 18101，可配）只提供流，拒绝 `/admin*`。
@@ -134,7 +135,7 @@
 - 策略管理：`public/intranet/custom` 均可管理（新建/编辑/复用/查看引用）；intranet 网段可编辑，custom 维护 allow/deny IP/CIDR，deny 优先。
 - 访问测试：先选策略域（流/管理），只输入 IP，返回 allowed/denied 与命中规则；测试不需要填 allow/deny，也不修改规则。
 - 应用与回滚：优先用 `caddy-access`；插件缺失时在自有站点片段生成等价 Caddy `remote_ip` 规则（apply → validate → reload → 失败回滚），效果一致。两者都不可用才阻断发布，apply 明确失败、不写“已生效”。
-- 状态与探针：入口状态由实际探针（HEAD/GET manifest、规则生效检查）判定，不以频道运行状态推断；探针失败标 error 并告警。
+- 状态与探针：入口状态由实际探针（HEAD/GET manifest、规则生效检查）判定，不以频道运行状态推断；**「未发布」不计为 error**（`status=unpublished`、`errors=0`），探针真失败才标 error 并告警。
 - 审计：发布模式、路径/端口、访问规则变更记录操作者、时间与摘要。
 - 探针：定期 HEAD/GET manifest，失败标记 error 并触发告警。
 
@@ -145,7 +146,7 @@
 - 启动：argv 数组 + setsid 进程组；记录身份三元组；准备目录与锁。
 - 停止：TERM 进程组 → 宽限 → KILL；幂等。
 - 重启：只重启变化角色；不默认清理产物。
-- 退避/熔断：指数退避 + 抖动；窗口超限进入隔离，可手动恢复。
+- 退避/熔断：指数退避 + 抖动；窗口超限进入隔离，可手动恢复。**人工恢复（0.6.1 未发版）**：管理台「重试」按钮 / CLI `tvatask retry <频道> [角色]` / API `POST /api/v1/channels/<name>/actions/retry`，清失败计数与下次重试时间后立即重启；任务在跑时只提示 `running`、不误杀。**`restart` 不会清隔离**（避免绕过熔断），会返回 `quarantined=true` 并给出重试提示。
 - 租约/fencing：只有租约持有者可写库/拉起；接管递增 fencing token；旧 token 写入拒绝。
 - 并发与排队：全局/驱动/频道三级上限；超限按 priority 排队；单轮拉起数受限；不抢占运行中任务。
 - configDigest：配置变化按 digest 滚动重启；supervisor 重启后 adopt 存活实例，不重复拉起。

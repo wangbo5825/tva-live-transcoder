@@ -6,8 +6,40 @@ release notes — not in the README.
 
 ## [0.6.1] — unreleased
 
-Fixes for the three limitations listed under 0.6.0. No new features. Package name, size,
-entries, checksum and tag are filled in at release.
+Fixes for the three limitations listed under 0.6.0 plus two issues found during release
+verification. No other feature changes. Package name, size, entries, checksum and tag are
+filled in at release.
+
+### Added
+
+- **Manual recovery from quarantine (T6-22).** Tasks quarantined with an empty
+  `next_attempt_at` used to be stuck forever (the circuit breaker gate takes `PHP_INT_MAX`).
+  Added a `task.retry` control action with a CLI (`bin/tvatask retry <channel> [role]`), an
+  API endpoint (`POST /api/v1/channels/<name>/actions/retry`) and a "Retry" button in the
+  console. It clears attempts, `next_attempt_at`, `next_restart_at`, `stall_since` and the pid
+  flags, writes a `task.retry` event and reconciles immediately; when the task is already
+  running it returns `running` and does not kill the process. A migration backfills a
+  "migration time + 900s" window for historical quarantined rows with an empty
+  `next_attempt_at` and emits `task.quarantine.backfill` (idempotent). `restart` deliberately
+  does **not** clear quarantine — it returns `quarantined=true` with a `retry_hint`. Verified:
+  a constructed `QUARANTINED`/`attempts=5`/`next_attempt_at=NULL` task reaches `RUNNING` about
+  1.2 seconds after `tvatask retry`, with events `task.retry` → `task.started`.
+
+### Changed
+
+- **Publish entries report "not published" instead of failing (T6-23).** A `/live/<id>/` 404
+  is the expected result of *not having published*, not a missing `install-site` block: the
+  publish mapping is inserted into the site fragment dynamically when an administrator
+  publishes in "Service access". Derived entries now report `published=false` /
+  `status=unpublished`, are **not counted as errors** (`errors=0`), and show "takes effect
+  after publishing" with a one-click publish action; the service-access page shows a top
+  notice and the channel publish URL carries the same hint. `INSTALL.md` gained a publishing
+  section (no automatic publishing, both publish paths, expected `curl` 200, how to diagnose a
+  404). Measured: with the original fragment the publish-map block and `handle_path /live`
+  route are absent and `/live/<id>/` returns 404; after publishing 200 within 3 seconds,
+  404 about 4 seconds after removing the entry, 200 within 3 seconds after publishing again.
+  **Not publishing automatically is a deliberate trade-off** — exposing a stream should be an
+  explicit action — so a 404 on `/live` means "not published", not a fault.
 
 ### Fixed
 
@@ -35,6 +67,10 @@ entries, checksum and tag are filled in at release.
   are not idled out. Remaining limitation: the first request is a 404 and players must retry;
   returning `503` + `Retry-After` requires the site fragment (`shared/install`) and is not
   part of this release.
+- **License files are now installed (T6-21).** The package already carried `LICENSE` and
+  `NOTICE`, but the installer did not copy them into the install prefix and upgrades left
+  them stale. Both are now deployed by `install.sh`, refreshed by `upgrade.sh` and restored
+  on rollback, as required by Apache-2.0 §4(a)/§4(d).
 
 ### Package
 
