@@ -179,6 +179,10 @@ if [ "$DRY" -eq 0 ] && [ "$PKG_ROOT" != "$(cd "$PREFIX" 2>/dev/null && pwd)" ]; 
     [ -d "$PKG_ROOT/$d" ] && cp -a "$PKG_ROOT/$d/." "$PREFIX/$d/"
   done
   [ -f "$PKG_ROOT/VERSION" ] && cp -f "$PKG_ROOT/VERSION" "$PREFIX/VERSION"
+  # 许可与归属文件随安装部署（Apache 2.0 §4(a)/§4(d)）
+  for f in LICENSE NOTICE; do
+    [ -f "$PKG_ROOT/$f" ] && cp -f "$PKG_ROOT/$f" "$PREFIX/$f"
+  done
   echo "  代码已部署到 $PREFIX"
 fi
 

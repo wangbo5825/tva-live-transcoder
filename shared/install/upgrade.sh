@@ -503,6 +503,12 @@ swap_code() { # $1=dist dir
 
   [ -f "$PREFIX/VERSION" ] && cp -f "$PREFIX/VERSION" "$old/VERSION"
   [ -f "$dist/VERSION" ] && cp -f "$dist/VERSION" "$PREFIX/VERSION"
+  # 许可与归属文件随包更新（Apache 2.0 §4(a)/§4(d)：分发物必须带许可证副本与 NOTICE）。
+  local f
+  for f in LICENSE NOTICE; do
+    if [ -f "$PREFIX/$f" ]; then cp -f "$PREFIX/$f" "$old/$f" 2>/dev/null || true; fi
+    if [ -f "$dist/$f" ]; then cp -f "$dist/$f" "$PREFIX/$f"; fi
+  done
   rm -rf "$stage"
   OLD_CODE_DIR="$old"
   return 0

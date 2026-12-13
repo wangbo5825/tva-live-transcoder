@@ -4614,6 +4614,15 @@ TV;
     // 全新安装同样把 install/ 部署到前缀（与升级行为一致，前缀内可直接排障/卸载服务）。
     $installSh = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/install.sh');
     check(str_contains($installSh, 'for d in bin src public config install'), 'install deploys install dir');
+    // 许可与归属文件必须随安装/升级部署到前缀（Apache 2.0 §4(a)/§4(d)）。
+    check(
+        str_contains($installSh, 'for f in LICENSE NOTICE'),
+        'install deploys LICENSE and NOTICE'
+    );
+    check(
+        str_contains($upgradeSh, 'for f in LICENSE NOTICE'),
+        'upgrade refreshes LICENSE and NOTICE'
+    );
 
     // W41：共享安装脚本支持第二个子系统 live-recorder。
     check(
