@@ -4,6 +4,43 @@ All notable changes to TVATA Live Transcoder are documented here.
 Version status, verification results and known limitations live in this file and in
 release notes — not in the README.
 
+## [0.6.1] — unreleased
+
+Fixes for the three limitations listed under 0.6.0. No new features. Package name, size,
+entries, checksum and tag are filled in at release.
+
+### Fixed
+
+- **multi-pass convergence (T6-18).** Pass 1 used `-an`, so the two passes encoded different
+  stream sets. When audio starts before video, `-r` (CFR) duplicates frames in pass 2 but not
+  in pass 1; a 1–2 frame difference leaves x264 with insufficient mbtree statistics
+  (`Incomplete MB-tree stats file` / `2pass curve failed to converge`, exit code 187). Pass 1
+  no longer uses `-an`, so both passes encode the same streams (cost: one extra audio encode
+  in pass 1). Verified: 20 consecutive runs of the same source all succeed with exit code 0.
+  multi-pass remains **off by default** and is limited to **file-based single-output** tasks;
+  live and multi-output tasks are rejected with 422.
+- **Sprite refresh (T6-19).** New `sprite.refresh` setting: `off` (default), `60s`, `5m`. At
+  most one sprite batch runs per channel; overlapping triggers queue serially instead of
+  piling up. A failed refresh uses the existing backoff and does not mark the channel
+  DEGRADED; `off` behaves exactly as in 0.6.0. There is **no lower bound** on the interval: a
+  very small value runs batches back-to-back and keeps using CPU. Measured with a 10s
+  interval: `generated_at` updates every 10–11 seconds and each refresh emits a
+  `task.batch.refresh` event.
+- **On-demand cold start (T6-20).** When a channel idles out, the playlists and segments
+  directly under its HLS/DASH output root are removed (not recursive; `preview/` and sprite
+  artifacts are kept). A normal operator stop does **not** clear them. While idle, a request
+  for the playback URL returns **404** (never a stale playlist); the request wakes the channel
+  through the site access log, and a retry after about **2–4 seconds** returns **200** with a
+  fresh `EXT-X-MEDIA-SEQUENCE`. Playing clients poll every 1–2 seconds, count as activity and
+  are not idled out. Remaining limitation: the first request is a 404 and players must retry;
+  returning `503` + `Retry-After` requires the site fragment (`shared/install`) and is not
+  part of this release.
+
+### Package
+
+- The package now includes `LICENSE` (Apache License 2.0) and `NOTICE` (commit `0bce15a`).
+- Package name, size, entries, sha256 and tag: filled in at release.
+
 ## [0.6.0] — 2026-12-13
 
 Community edition relicensed to **Apache License 2.0**.
@@ -36,6 +73,9 @@ Community edition relicensed to **Apache License 2.0**.
   instead of failing and rolling back; installations with a site still require HTTP 200.
 
 ### Known limitations
+
+> multi-pass, sprite refresh and the on-demand cold start listed below are fixed in 0.6.1
+> (unreleased); 0.6.0 packages still behave as described here.
 
 - **LL-HLS is not supported.** The bundled FFmpeg has no low-latency HLS options;
   selecting it reports an explicit error rather than pretending to support it.
