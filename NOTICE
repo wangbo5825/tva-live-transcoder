@@ -1,0 +1,24 @@
+TVATA Live Transcoder
+Copyright 2026 Beijing Yashi Interactive Technology Co., Ltd. (北京雅视互动科技有限公司)
+
+This product is licensed under the Apache License, Version 2.0.
+The full license text is provided in the LICENSE file in this repository.
+
+Third-party components
+----------------------
+The product uses external programs and libraries that are distributed under
+their own licenses, including but not limited to:
+
+  - FFmpeg / ffprobe (https://ffmpeg.org) — LGPL/GPL depending on the build
+  - FrankenPHP (https://frankenphp.dev) — MIT
+  - Caddy (https://caddyserver.com) — Apache License 2.0
+  - SQLite (https://sqlite.org) — public domain
+
+Refer to each project for its exact license terms. This repository does not
+redistribute those programs; installations obtain them separately.
+
+Trademarks
+----------
+"TVATA" and the TVATA logo are trademarks of Beijing Yashi Interactive
+Technology Co., Ltd. The Apache License does not grant permission to use these
+names or marks except for reasonable and customary reference to this project.
