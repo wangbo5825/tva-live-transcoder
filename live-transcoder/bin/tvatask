@@ -54,6 +54,7 @@ function usage(): void
     out('  quality <channel> [--json]        查看质量检查历史');
     out('  quality:check <channel>           立即执行一次质量检查');
     out('  start|stop|restart <channel>      控制频道（需要 transcoderd）');
+    out('  retry <channel> [role]            解除隔离/退避并立即重试（默认 main）');
     out('  reconcile [--local]               触发一轮对账');
     out('  doctor [--json]                   能力与状态检查');
     out('  capture:udp --iface=<网卡> [--seconds=30] [--json]  抓 UDP 并生成草稿');
@@ -284,6 +285,7 @@ switch ($command) {
     case 'start':
     case 'stop':
     case 'restart':
+    case 'retry':
         $name = $positional[0] ?? '';
         if ($name === '') {
             err('缺少频道名');
@@ -291,7 +293,12 @@ switch ($command) {
         }
         try {
             $client = new ControlClient($config['control']['listen']);
-            $response = $client->request($command, ['channel' => $name]);
+            // W58：retry = 解除隔离（task.retry），可带任务角色（默认 main）。
+            $payload = ['channel' => $name];
+            if ($command === 'retry' && isset($positional[1]) && $positional[1] !== '') {
+                $payload['role'] = (string)$positional[1];
+            }
+            $response = $client->request($command === 'retry' ? 'task.retry' : $command, $payload);
         } catch (ControlUnavailable $e) {
             err('transcoderd 未运行: ' . $e->getMessage());
             exit(3);

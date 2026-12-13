@@ -188,6 +188,7 @@ final class ControlServer
             'start' => $this->start($channelName),
             'stop' => $this->stop($channelName),
             'restart' => $this->restart($channelName),
+            'task.retry' => $this->retryTask($payload),
             'config.save' => $this->saveConfig($payload),
             'config.delete' => $this->deleteConfig($payload),
             'profile.create' => $this->createProfile($payload),
@@ -290,7 +291,81 @@ final class ControlServer
             $this->store->touchActivity($channelName);
         }
         $summary = $this->reconcile->reconcileOnce((int)($this->config['runtime']['max_spawn_per_cycle'] ?? 3));
-        return ['summary' => $summary, 'channel' => $this->store->getChannel($channelName)];
+        $blocked = array_values(array_filter(
+            $this->store->listTasks($channelName),
+            static fn (array $t): bool => in_array((string)($t['state'] ?? ''), ['QUARANTINED', 'BACKOFF'], true)
+        ));
+        return [
+            'summary' => $summary,
+            'channel' => $this->store->getChannel($channelName),
+            // 重启不清隔离（熔断代表连续失败），但要把“为什么没起来”说清楚，并给出显式恢复入口。
+            'quarantined' => $blocked !== [],
+            'retry_hint' => $blocked !== [] ? '存在隔离任务，请使用“重试/解除隔离”（task.retry）恢复' : '',
+        ];
+    }
+
+    /**
+     * W58：人工解除隔离/退避并立即重试。
+     *
+     * restart 刻意不清隔离：熔断代表“连续失败”，重启同一进程不该顺手绕过它；
+     * 人工确认要恢复时才走这条显式动作（清 attempts / next_attempt_at / 失败标记）。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function retryTask(array $payload): array
+    {
+        $channel = $this->safeChannelName((string)($payload['channel'] ?? ''));
+        $this->requireChannel($channel);
+        $role = trim((string)($payload['role'] ?? 'main'));
+        if ($role === '') {
+            $role = 'main';
+        }
+        if (preg_match('/^[A-Za-z0-9._-]{1,64}$/', $role) !== 1) {
+            throw new ControlError('task.invalid', '任务角色无效', 422);
+        }
+        $taskId = $channel . ':' . $role;
+        $task = $this->store->getTask($taskId);
+        if ($task === null) {
+            throw new ControlError('task.not_found', "任务不存在: {$taskId}", 404);
+        }
+        if ($this->supervisor->taskAlive($task)) {
+            return [
+                'retried' => false,
+                'reason' => 'running',
+                'message' => '任务正在运行，未做处理',
+                'task' => $task,
+            ];
+        }
+        $previous = (string)($task['state'] ?? '');
+        $this->store->updateTask($taskId, [
+            'state' => 'IDLE',
+            'attempts' => 0,
+            'next_attempt_at' => null,
+            'next_restart_at' => null,
+            'queued_at' => null,
+            'stall_since' => null,
+            'pid' => null,
+            'pgid' => null,
+            'run_id' => null,
+            'start_ticks' => null,
+            'boot_id' => null,
+        ]);
+        $this->store->addEvent($taskId, $channel, 'task.retry', $previous, 'IDLE', 'manual');
+        $config = $this->channelConfig($channel);
+        // 人工重试意味着“要它跑起来”：desired 置 on；按需频道同时记一次活动，避免刚拉起又被空闲停掉。
+        $this->store->setDesiredState($channel, 'on');
+        if ($config !== null && \Streaming\Kernel\Lifecycle::onDemand($config)) {
+            $this->store->touchActivity($channel);
+        }
+        $summary = $this->reconcile->reconcileOnce((int)($this->config['runtime']['max_spawn_per_cycle'] ?? 3));
+        return [
+            'retried' => true,
+            'from' => $previous,
+            'summary' => $summary,
+            'task' => $this->store->getTask($taskId),
+            'channel' => $this->store->getChannel($channel),
+        ];
     }
 
     /**

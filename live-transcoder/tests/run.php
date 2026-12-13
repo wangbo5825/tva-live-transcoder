@@ -4126,9 +4126,16 @@ TV;
         check($derived['status'] === 200 && is_array($derivedJson), 't443 http derived json', substr($derived['body'], 0, 160));
         check(!httpBodyLeaksInternal($derived['body']), 't443 http derived no php warnings', substr($derived['body'], 0, 160));
         check(
-            ($derivedData['source'] ?? '') === 'derived' && ($derivedData['total'] ?? -1) === 1 && ($derivedData['errors'] ?? -1) === 1,
-            't443 http derived stats from probe',
+            ($derivedData['source'] ?? '') === 'derived' && ($derivedData['total'] ?? -1) === 1
+                && ($derivedData['errors'] ?? -1) === 0,
+            't443 http derived entries unpublished not errors',
             'total=' . (int)($derivedData['total'] ?? -1) . ' errors=' . (int)($derivedData['errors'] ?? -1)
+        );
+        // W58：推导出来的入口只是“可发布候选”，未写进 publish.json、未下发映射 → 标 未发布，404 不算故障。
+        check(
+            ($derivedData['services'][0]['status'] ?? '') === 'unpublished'
+                && ($derivedData['services'][0]['published'] ?? true) === false,
+            't443 http derived entry marked unpublished'
         );
 
         // 未登录访问管理页：302 到登录页，正文不含 PHP 警告。
@@ -4717,6 +4724,199 @@ TV;
     check(
         $w52SkipAt !== false && $w52RollbackAt !== false && $w52SkipAt < $w52RollbackAt,
         'w52 health skip happens before the rollback decision'
+    );
+
+    // W58：遗留隔离恢复 —— 迁移补熔断窗口 + 显式 task.retry（restart 不清隔离）。
+    $w58Store = StateStore::open($tmp . '/w58.sqlite');
+    $w58Store->upsertChannel('aec', 'transcode', 'd', true);
+    $w58Store->upsertTask('aec:main', 'aec', 'main', 'on', 'h');
+    $w58Store->updateTask('aec:main', ['state' => 'QUARANTINED', 'attempts' => 5, 'next_attempt_at' => null]);
+    $w58Store->setObservedState('aec', 'QUARANTINED');
+    $w58Reopened = StateStore::open($tmp . '/w58.sqlite');
+    $w58Row = $w58Reopened->getTask('aec:main');
+    check(
+        (int)($w58Row['next_attempt_at'] ?? 0) > time(),
+        'w58 migration backfills quarantine window',
+        'next=' . (string)($w58Row['next_attempt_at'] ?? 'null')
+    );
+    check(
+        in_array('task.quarantine.backfill', array_column($w58Reopened->listEvents('aec', 20), 'kind'), true),
+        'w58 migration records backfill event'
+    );
+    $w58Before = (int)($w58Reopened->getTask('aec:main')['next_attempt_at'] ?? 0);
+    $w58Again = StateStore::open($tmp . '/w58.sqlite');
+    check(
+        (int)($w58Again->getTask('aec:main')['next_attempt_at'] ?? 0) === $w58Before,
+        'w58 backfill runs once'
+    );
+
+    // 控制面/CLI/API/UI 的入口都在。
+    $w58Task = (string)@file_get_contents($root . '/bin/tvatask');
+    check(
+        str_contains($w58Task, "case 'retry'") && str_contains($w58Task, "'task.retry'"),
+        'w58 cli exposes retry'
+    );
+    $w58Http = (string)@file_get_contents($root . '/src/Http/HttpKernel.php');
+    check(
+        str_contains($w58Http, 'restart|retry') && str_contains($w58Http, "'task.retry'"),
+        'w58 api exposes retry action'
+    );
+    $w58View = (string)@file_get_contents($root . '/src/Http/View.php');
+    check(str_contains($w58View, 'data-action="retry"'), 'w58 ui shows retry button');
+    $w58Js = (string)@file_get_contents($root . '/public/assets/app.js');
+    check(str_contains($w58Js, 'action === "retry"'), 'w58 ui wires retry action');
+
+    if (DIRECTORY_SEPARATOR === '/') {
+        // 引擎级：next_attempt_at=null 的隔离任务，task.retry 能在一次 reconcile 内拉起为 RUNNING。
+        $w58Root = $tmp . '/w58root';
+        foreach (['/config/tvlist', '/config/encoding-params/h264-360', '/var/state', '/var/log', '/var/media', '/var/run'] as $w58Dir) {
+            @mkdir($w58Root . $w58Dir, 0700, true);
+        }
+        copy($root . '/config/plugins.php', $w58Root . '/config/plugins.php');
+        foreach (glob($root . '/config/encoding-params/h264-360/*') ?: [] as $w58Src) {
+            copy($w58Src, $w58Root . '/config/encoding-params/h264-360/' . basename($w58Src));
+        }
+        $w58Fake = $w58Root . '/fake-ffmpeg';
+        file_put_contents($w58Fake, "#!/bin/sh\nsleep 30\n");
+        chmod($w58Fake, 0755);
+        file_put_contents(
+            $w58Root . '/config/tvlist/w58.tvlist',
+            "#type transcode\n#enabled true\n#inputs.0.kind test\n#inputs.0.test.pattern color\n#inputs.0.test.timecode false\n"
+            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n"
+            . "#outputs.0.path {$w58Root}/var/media/w58\n#outputs.0.segment 2\n#outputs.0.list 4\n"
+        );
+        $w58Db = $w58Root . '/var/state/transcoder.sqlite';
+        $w58Live = StateStore::open($w58Db);
+        $w58Backend = new ProcessBackend($w58Root . '/var/log', $w58Root . '/var/media');
+        $w58Sup = new Supervisor($w58Live, $w58Backend);
+        $w58Ctx = new \Streaming\Contract\RuntimeContext(
+            root: $w58Root,
+            paths: [
+                'config' => $w58Root . '/config',
+                'encoding_params' => $w58Root . '/config/encoding-params',
+                'tvlist' => $w58Root . '/config/tvlist',
+                'media' => $w58Root . '/var/media',
+                'logs' => $w58Root . '/var/log',
+            ],
+            ffmpeg: $w58Fake,
+            ffprobe: $w58Fake,
+            capabilities: null,
+        );
+        $w58Engine = new \Streaming\Kernel\ReconcileEngine(
+            $w58Live,
+            new ConfigLoader(),
+            $planner,
+            new \Streaming\Kernel\PreflightRunner(),
+            $w58Sup,
+            $w58Ctx,
+            $w58Root . '/config/tvlist',
+            true
+        );
+        $w58Config = [
+            'paths' => [
+                'root' => $w58Root,
+                'config' => $w58Root . '/config',
+                'tvlist' => $w58Root . '/config/tvlist',
+                'encoding_params' => $w58Root . '/config/encoding-params',
+                'state' => $w58Db,
+                'logs' => $w58Root . '/var/log',
+                'media' => $w58Root . '/var/media',
+                'socket' => '',
+            ],
+            'ffmpeg' => $w58Fake,
+            'ffprobe' => $w58Fake,
+            'control' => ['listen' => 'tcp://127.0.0.1:19997'],
+            'runtime' => ['tick_ms' => 1000, 'lease_ttl' => 5, 'max_spawn_per_cycle' => 3],
+        ];
+        $w58Server = new \Streaming\Control\ControlServer(
+            'tcp://127.0.0.1:19997',
+            $w58Live,
+            $w58Engine,
+            $w58Sup,
+            $w58Ctx,
+            $w58Config,
+            null,
+            null
+        );
+        // 先建频道并把主任务做成“旧版隔离”：QUARANTINED + next_attempt_at=null。
+        $w58Engine->reconcileOnce(3);
+        $w58Sup->stopChannel('w58');
+        $w58Live->updateTask('w58:main', ['state' => 'QUARANTINED', 'attempts' => 5, 'next_attempt_at' => null]);
+        $w58Live->setObservedState('w58', 'QUARANTINED');
+        $w58Retry = $w58Server->handle([
+            'request_id' => 'w58-retry', 'actor' => 'test', 'action' => 'task.retry', 'payload' => ['channel' => 'w58'],
+        ]);
+        $w58TaskRow = $w58Live->getTask('w58:main');
+        check(
+            ($w58Retry['ok'] ?? false) === true && ($w58Retry['data']['retried'] ?? false) === true,
+            'w58 retry accepted',
+            (string)json_encode($w58Retry['code'] ?? '')
+        );
+        check(
+            ($w58TaskRow['state'] ?? '') === 'RUNNING' && (int)($w58TaskRow['attempts'] ?? 0) === 1,
+            'w58 retry starts task within one reconcile',
+            (string)($w58TaskRow['state'] ?? '?')
+        );
+        check(
+            in_array('task.retry', array_column($w58Live->listEvents('w58', 50), 'kind'), true),
+            'w58 retry event recorded'
+        );
+        // restart 不清隔离：把任务再做成隔离态，restart 应保持 QUARANTINED 并给出提示。
+        $w58Sup->stopChannel('w58');
+        $w58Live->updateTask('w58:main', ['state' => 'QUARANTINED', 'attempts' => 5, 'next_attempt_at' => null]);
+        $w58Restart = $w58Server->handle([
+            'request_id' => 'w58-restart', 'actor' => 'test', 'action' => 'restart', 'payload' => ['channel' => 'w58'],
+        ]);
+        $w58TaskRow = $w58Live->getTask('w58:main');
+        check(
+            ($w58Restart['ok'] ?? false) === true && ($w58Restart['data']['quarantined'] ?? false) === true
+                && (string)($w58TaskRow['state'] ?? '') === 'QUARANTINED',
+            'w58 restart does not clear quarantine',
+            (string)($w58TaskRow['state'] ?? '?')
+        );
+        check(
+            str_contains((string)($w58Restart['data']['retry_hint'] ?? ''), 'task.retry'),
+            'w58 restart points to retry'
+        );
+        $w58Sup->stopChannel('w58');
+    }
+
+    // W58：发布入口 —— 推导模式必须显式标注“未发布”，并提供一键发布按钮。
+    $w58Derived = \Streaming\Http\View::services([
+        'services' => [[
+            'channel' => 'qa-live', 'output' => 'hls', 'kind' => 'HLS', 'mode' => 'frampp-subpath',
+            'path' => '/live/qa-live', 'url' => '/live/qa-live/playlist.m3u8', 'access' => 'intranet',
+            'status' => 'unpublished', 'published' => false,
+            'probe' => ['state' => 'invalid', 'reason' => '入口不可访问', 'http_status' => 404],
+        ]],
+        'source' => 'derived', 'total' => 1, 'active' => 0, 'ports' => 0, 'errors' => 0,
+    ], ['csrf' => 'c', 'user' => 'admin', 'online' => true]);
+    check(
+        str_contains($w58Derived, '尚未发布') && str_contains($w58Derived, '未发布'),
+        'w58 services page marks derived entries unpublished'
+    );
+    check(
+        str_contains($w58Derived, 'data-action="publish-publish"') && str_contains($w58Derived, 'data-channel="qa-live"'),
+        'w58 services page offers one-click publish'
+    );
+    $w58Published = \Streaming\Http\View::services([
+        'services' => [[
+            'id' => 'svc-qa-live-hls-abc', 'channel' => 'qa-live', 'output' => 'hls', 'kind' => 'HLS',
+            'mode' => 'frampp-subpath', 'path' => '/live/qa-live', 'url' => '/live/qa-live/playlist.m3u8',
+            'access' => 'intranet', 'status' => 'active', 'published' => true,
+            'probe' => ['state' => 'valid', 'reason' => '', 'http_status' => 200],
+        ]],
+        'source' => 'publish.json', 'total' => 1, 'active' => 1, 'ports' => 0, 'errors' => 0,
+    ], ['csrf' => 'c', 'user' => 'admin', 'online' => true]);
+    check(
+        !str_contains($w58Published, 'data-action="publish-publish"') && str_contains($w58Published, 'data-action="publish-edit"'),
+        'w58 published entries show edit not publish'
+    );
+    check(str_contains($w58View, '需在「服务访问」发布后生效'), 'w58 channel page hints publish step');
+    $w58Install = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/build-package.sh');
+    check(
+        str_contains($w58Install, '/live/<频道ID>/') && str_contains($w58Install, '默认不会自动发布'),
+        'w58 install doc documents publish step'
     );
 
     // W55（0.6.1）：multi-pass 稳定性 —— pass1 必须与 pass2 用同一套输出流，

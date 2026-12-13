@@ -832,12 +832,19 @@ final class HttpKernel
             return;
         }
 
-        if (preg_match('#^/api/v1/channels/([^/]+)/actions/(start|stop|restart)$#', $path, $m) === 1) {
+        if (preg_match('#^/api/v1/channels/([^/]+)/actions/(start|stop|restart|retry)$#', $path, $m) === 1) {
             if ($method !== 'POST') {
                 throw new HttpError(405, '请使用 POST');
             }
             $name = $this->safeName(rawurldecode($m[1]));
-            $this->respondControl($this->forward($m[2], ['channel' => $name]));
+            // W58：retry 走 task.retry（可带 role），其余动作原样转发。
+            $action = $m[2] === 'retry' ? 'task.retry' : $m[2];
+            $body = $this->jsonBody();
+            $payload = ['channel' => $name];
+            if ($action === 'task.retry' && is_array($body) && isset($body['role']) && is_string($body['role']) && $body['role'] !== '') {
+                $payload['role'] = $body['role'];
+            }
+            $this->respondControl($this->forward($action, $payload));
             return;
         }
 
@@ -1916,6 +1923,7 @@ final class HttpKernel
             if (!is_array($entry)) {
                 continue;
             }
+            $entry['published'] = true;
             $services[] = $this->probeService($probe, $entry);
         }
 
@@ -2270,7 +2278,13 @@ final class HttpKernel
         $probe = $this->publisher();
         $services = [];
         foreach ($this->derivedServiceEntries() as $entry) {
-            $services[] = $this->probeService($probe, $entry);
+            $entry['derived'] = true;
+            $service = $this->probeService($probe, $entry);
+            // W58：推导出来的只是“可发布候选”，还没写进 publish.json、也没下发站点映射；
+            // 不能用探针的 404 当故障显示，否则新装机器看起来像坏了。
+            $service['published'] = false;
+            $service['status'] = 'unpublished';
+            $services[] = $service;
         }
         return ['services' => $services] + $this->serviceStats($services) + ['source' => 'derived'];
     }
@@ -2576,8 +2590,8 @@ final class HttpKernel
             'auth.weak' => 422,
             'channel.not_found', 'config.not_found', 'profile.not_found', 'output.not_found' => 404,
             'config.conflict', 'profile.exists', 'profile.in_use' => 409,
-            'config.invalid', 'config.empty', 'config.too_large', 'channel.invalid', 'quality.unavailable', 'preflight.failed', 'profile.invalid', 'settings.invalid', 'publish.invalid', 'tools.invalid', 'tools.unavailable' => 422,
-            'profile.not_found', 'output.not_found', 'publish.not_found' => 404,
+            'config.invalid', 'config.empty', 'config.too_large', 'channel.invalid', 'quality.unavailable', 'preflight.failed', 'profile.invalid', 'settings.invalid', 'publish.invalid', 'tools.invalid', 'tools.unavailable', 'task.invalid' => 422,
+            'profile.not_found', 'output.not_found', 'publish.not_found', 'task.not_found' => 404,
             'control.unavailable', 'publish.tool_missing', 'publish.site_missing' => 503,
             'settings.write_failed' => 500,
             default => 400,

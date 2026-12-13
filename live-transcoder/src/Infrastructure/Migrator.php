@@ -188,6 +188,39 @@ SQL);
         $this->ensureChannelId($pdo);
         $this->ensureChannelLifecycleColumns($pdo);
         $this->ensureIncidentColumns($pdo);
+        $this->ensureQuarantineRetryWindow($pdo);
+    }
+
+    /**
+     * W58：旧版本留下的 QUARANTINED 任务 next_attempt_at 为 NULL，永远等不到半开重试。
+     * 迁移时补一个“迁移时间 + 默认熔断窗口（15m）”的值，让无人值守的升级也能自动恢复；
+     * 并写一条事件留痕（只处理一次：补过以后 next_attempt_at 不再为 NULL）。
+     */
+    private function ensureQuarantineRetryWindow(PDO $pdo): void
+    {
+        $window = 900; // 默认 RestartPolicy::circuitOpenMs=900000
+        $now = time();
+        $rows = $pdo->query(
+            "SELECT id, channel FROM tasks WHERE state = 'QUARANTINED' AND (next_attempt_at IS NULL OR next_attempt_at = 0)"
+        )->fetchAll(PDO::FETCH_ASSOC);
+        if ($rows === []) {
+            return;
+        }
+        $update = $pdo->prepare('UPDATE tasks SET next_attempt_at = :at, updated_at = :now WHERE id = :id');
+        $event = $pdo->prepare(
+            "INSERT INTO task_events (task_id, channel, kind, from_state, to_state, reason, detail, at)
+             VALUES (:task, :channel, 'task.quarantine.backfill', 'QUARANTINED', 'QUARANTINED', 'migration', :detail, :at)"
+        );
+        foreach ($rows as $row) {
+            $at = $now + $window;
+            $update->execute([':at' => $at, ':now' => $now, ':id' => (string)$row['id']]);
+            $event->execute([
+                ':task' => (string)$row['id'],
+                ':channel' => (string)$row['channel'],
+                ':detail' => 'next_attempt_at=' . $at . ' window=' . $window . 's（旧版本隔离无窗口，补齐半开重试）',
+                ':at' => $now,
+            ]);
+        }
     }
 
     /**

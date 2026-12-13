@@ -710,7 +710,8 @@ final class View
             '<span>频道 ID <b class="mono">#' . self::e($channelId) . '</b>'
             . '<button class="btn btn-sm" type="button" data-action="copy-text" data-copy="' . self::e($channelId) . '">复制</button></span>'
             . '<span>发布地址 <b class="mono">/live/' . self::e($channelId) . '/</b>'
-            . '<button class="btn btn-sm" type="button" data-action="copy-text" data-copy="/live/' . self::e($channelId) . '/">复制</button></span>';
+            . '<button class="btn btn-sm" type="button" data-action="copy-text" data-copy="/live/' . self::e($channelId) . '/">复制</button>'
+            . '<span class="sub">需在「服务访问」发布后生效</span></span>';
 
         // 原型 10 tab；quality 为现状附加 tab（原型健康页含质量检查），保留以免丢失既有能力。
         $tabs = [
@@ -1364,10 +1365,12 @@ final class View
         $rows = '';
         foreach ($services as $service) {
             $status = (string)($service['status'] ?? 'disabled');
-            $statusPill = match ($status) {
-                'active' => '<span class="pill ok"><span class="dot"></span>active</span>',
-                'error' => '<span class="pill bad"><span class="dot"></span>error</span>',
-                'pending' => '<span class="pill warn"><span class="dot"></span>pending</span>',
+            $unpublished = ($service['published'] ?? true) === false || $status === 'unpublished';
+            $statusPill = match (true) {
+                $unpublished => '<span class="pill idle"><span class="dot"></span>未发布</span>',
+                $status === 'active' => '<span class="pill ok"><span class="dot"></span>active</span>',
+                $status === 'error' => '<span class="pill bad"><span class="dot"></span>error</span>',
+                $status === 'pending' => '<span class="pill warn"><span class="dot"></span>pending</span>',
                 default => '<span class="pill idle"><span class="dot"></span>disabled</span>',
             };
             $id = (string)($service['id'] ?? '');
@@ -1380,10 +1383,15 @@ final class View
                 . ((string)($service['access'] ?? '') === 'custom'
                     ? '<div class="sub">allow ' . self::e($listText($service['allow'] ?? '')) . ' / deny ' . self::e($listText($service['deny'] ?? '')) . '</div>'
                     : '') . '</td>'
-                . '<td>' . $statusPill . self::probeMeta($service) . '</td>'
+                . '<td>' . $statusPill . ($unpublished ? '<div class="sub">发布后生效</div>' : self::probeMeta($service)) . '</td>'
                 . '<td class="right"><div class="row-actions">'
-                . ($id !== '' ? '<button class="btn btn-sm" data-action="publish-edit" data-publish="' . self::e($id) . '">编辑</button>'
-                    . '<button class="btn btn-sm btn-danger" data-action="publish-delete" data-publish="' . self::e($id) . '">删除</button>' : '')
+                . ($id !== ''
+                    ? '<button class="btn btn-sm" data-action="publish-edit" data-publish="' . self::e($id) . '">编辑</button>'
+                        . '<button class="btn btn-sm btn-danger" data-action="publish-delete" data-publish="' . self::e($id) . '">删除</button>'
+                    : '<button class="btn btn-sm btn-primary" data-action="publish-publish"'
+                        . ' data-channel="' . self::e($service['channel'] ?? '') . '"'
+                        . ' data-output="' . self::e($service['output'] ?? '') . '"'
+                        . ' data-kind="' . self::e($service['kind'] ?? 'HLS') . '">发布</button>')
                 . '</div></td>'
                 . '</tr>';
         }
@@ -1410,6 +1418,9 @@ final class View
             . '<div class="kpi gray"><div class="kpi-label">异常</div><div class="kpi-value">' . (int)($data['errors'] ?? 0) . '</div><div class="kpi-foot">探针失败</div></div>'
             . '</div>'
             . '<div class="inline-note">状态来自本机真实探针：HTTP 可访问 + 本地切片新鲜度。规则下发在下一阶段接入。</div>'
+            . ($source === 'publish.json'
+                ? ''
+                : '<div class="inline-note warn" style="margin-top:10px">以下入口由频道输出推导，<b>尚未发布</b>：未发布时 /live 地址会返回 404（这是预期行为，不是故障）。点每行右侧「发布」保存并下发映射，几秒后生效；发布后可再用本页状态确认。</div>')
             . '<section class="card"><div class="card-hd"><div><h3 class="card-title">发布入口</h3><div class="card-sub">输出目录 → frampp 子路径或独立端口</div></div></div>'
             . '<div class="table-wrap"><table><thead><tr><th>频道/输出</th><th>类型</th><th>模式</th><th>访问 URL</th><th>访问策略</th><th>状态</th><th class="right">操作</th></tr></thead><tbody>' . $rows . '</tbody></table></div></section>'
             . '<section class="card" style="margin-top:16px" data-cap="publish_modes"><div class="card-hd"><div><h3 class="card-title">访问测试</h3><div class="card-sub">deny 优先 · IPv4/CIDR</div></div></div>'
@@ -1982,6 +1993,10 @@ final class View
             $html .= '<button class="btn btn-sm btn-primary" data-action="start" data-channel="' . self::e($name) . '">启动</button>';
         }
         $html .= '<button class="btn btn-sm" data-action="restart" data-channel="' . self::e($name) . '">重启</button>';
+        // W58：隔离后重启不会自动恢复（避免误绕过熔断），单独给“重试”解除隔离。
+        if (strtoupper($observed) === 'QUARANTINED') {
+            $html .= '<button class="btn btn-sm btn-primary" data-action="retry" data-channel="' . self::e($name) . '" title="清除失败隔离并立即重试">重试</button>';
+        }
         return $html;
     }
 

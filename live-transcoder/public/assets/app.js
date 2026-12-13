@@ -396,6 +396,11 @@
       runAction(target, "/actions/restart", "已提交重启");
       return;
     }
+    if (action === "retry") {
+      // W58：解除隔离并立即重试（restart 不会自动清隔离）
+      runAction(target, "/actions/retry", "已提交重试");
+      return;
+    }
     if (action === "quality-check") {
       const name = target.dataset.channel || "";
       target.disabled = true;
@@ -1385,6 +1390,32 @@
       else if (action === "publish-edit") openPublishModal(id);
       else if (action === "publish-delete") deletePublish(id);
       else if (action === "publish-test") testPublish();
+      else if (action === "publish-publish") {
+        // W58：推导入口一键发布（内网策略 + frampp 子路径），保存后由控制面下发并重载。
+        btn.disabled = true;
+        try {
+          const { response, data } = await api("/api/v1/publish", {
+            method: "POST",
+            body: JSON.stringify({
+              channel: btn.getAttribute("data-channel") || "",
+              output: btn.getAttribute("data-output") || "",
+              kind: btn.getAttribute("data-kind") || "HLS",
+              mode: "frampp-subpath",
+              access: "intranet",
+            }),
+          });
+          if (response.ok && data && data.ok) {
+            toast("已发布，正在生效…", "ok");
+            setTimeout(() => window.location.reload(), 1600);
+          } else {
+            toast((data && data.message) || "发布失败", "error");
+          }
+        } catch (e) {
+          toast("请求失败：" + e.message, "error");
+        } finally {
+          btn.disabled = false;
+        }
+      }
     });
   }
 

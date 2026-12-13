@@ -219,6 +219,20 @@ mkdir -p "\$INSTALL_DIR" && cp -a . "\$INSTALL_DIR"/        # 代码就位
 - 频道配置：\`config/tvlist/*.tvlist\`；改完由控制面保存，不要手改运行中的库。
 - 开发/联调环境可设 \`TVA_ENV=dev\` 才会启用 \`dev-token\`，生产不要设。
 
+### 3.1 发布入口（/live/<频道ID>/）
+**默认不会自动发布**：装完/新建频道后，\`/live/<频道ID>/playlist.m3u8\` 返回 404 是预期行为
+（站点片段里还没有发布映射）。在管理台「服务访问」页给频道建入口，或对推导出的入口点「发布」；
+保存后控制面会写入站点映射并重载站点，几秒后生效。也可以用接口直接发布：
+\`\`\`bash
+curl -s -X POST -H "X-API-Token: \$(cat var/state/api-token.txt)" -H 'Content-Type: application/json' \\
+  -d '{"channel":"<频道名>","kind":"HLS","mode":"frampp-subpath","access":"intranet"}' \\
+  http://127.0.0.1:18100/api/v1/publish
+# 验证（<频道ID> 在频道详情页可见）
+curl -s -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:18100/live/<频道ID>/playlist.m3u8   # 期望 200
+\`\`\`
+- 未发布时的 404 不是安装故障；发布后仍是 404 再按第 4 节排查站点与输出目录。
+- 访问策略：\`intranet\`（默认，仅私网）/\`public\`/\`custom\`（allow/deny 列表）。
+
 ## 4. 冒烟与验收
 \`\`\`bash
 bin/tvatask doctor                 # 依赖与状态库检查

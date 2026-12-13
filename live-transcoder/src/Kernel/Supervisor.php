@@ -630,6 +630,16 @@ final class Supervisor
         return true;
     }
 
+    /**
+     * W58：供控制面判断任务是否真的在跑（人工重试前用，避免误杀运行中的进程）。
+     *
+     * @param array<string,mixed> $task
+     */
+    public function taskAlive(array $task): bool
+    {
+        return $this->isTaskAlive($task);
+    }
+
     private function isTaskAlive(array $task): bool
     {
         $taskId = (string)$task['id'];
