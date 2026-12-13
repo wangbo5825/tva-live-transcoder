@@ -51,6 +51,10 @@ Community edition relicensed to **Apache License 2.0**.
 `live-transcoder-0.6.0-linux-x86_64.tar.gz` — 277,071 bytes, 131 entries,
 sha256 `87b0587c2fd72f7a5bf649cb6697491b5b8c269b56222f049f1c09aabac03d3b`.
 
+> The 0.6.0 package was built before the license change and does not contain the
+> `LICENSE`/`NOTICE` files. Starting with the next release, both files are included in the
+> package (the source repository has been Apache-2.0 since this release).
+
 ## [0.5.3] — 2026-12-10
 
 - `verify.sh` no longer reports false failures for directories when run as a non-root user.

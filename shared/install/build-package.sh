@@ -88,6 +88,16 @@ for d in bin src public config; do
   fi
 done
 cp -a "$SRC/VERSION" "$PKG/VERSION"
+# 许可文件随包分发（Apache 2.0 §4(a) 要求随分发提供许可证副本；NOTICE 按 §4(d) 一并提供）。
+# 仓库根与本子系统目录都可能有，优先仓库根。
+for f in LICENSE NOTICE; do
+  for base in "$SRC/.." "$SRC"; do
+    if [ -f "$base/$f" ]; then
+      cp -a "$base/$f" "$PKG/$f" && echo "  + $f"
+      break
+    fi
+  done
+done
 if [ "$EDITION" = "enterprise" ]; then
   mkdir -p "$PKG/plugins"
   cp -a "$PLUGIN_DIR" "$PKG/plugins/premium" || { echo "copy plugins failed" >&2; exit 1; }
