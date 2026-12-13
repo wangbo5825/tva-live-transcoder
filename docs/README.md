@@ -15,6 +15,6 @@
 
 - [../09-operations.md](../09-operations.md)：监控与运维接入（spug HTTP 探针、接口与状态码语义）；
 - `INSTALL.md`（发布包内）：安装、站点、升级/回滚；
-- [../LICENSE](../LICENSE)、[../CLA.md](../CLA.md)：许可与贡献流程。
+- [../LICENSE](../LICENSE)（Apache License 2.0）、[../NOTICE](../NOTICE)（版权与第三方组件声明）、[../ABOUT.md](../ABOUT.md)（项目背景）、[../CLA.md](../CLA.md)（贡献流程）：许可与归属。
 
 **商用授权**：授权（授权码、签发、密钥、激活与门禁）属商用插件专有内容，文档随商用插件另行分发，不在本仓。

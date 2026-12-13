@@ -193,7 +193,7 @@
 - 诊断：supervisor 状态、SQLite 完整性/大小、孤儿进程、`doctor` 结果、诊断包导出。
 - 升级/回滚：`shared/install/upgrade.sh` 完成 `VACUUM INTO` 快照、配置/旧代码/manifest 备份、只替换 `bin/src/public/shared`（0.4.0 起含 `plugins`，回滚时备份/旧目录无 `plugins` 则移除，`a212fdb`）、迁移、冒烟、起服务与失败自动回滚；支持 `--rollback`/`--restore-channel`/`--check`/`--list-backups`；单频道可回滚。
 - 版本号：`VERSION` 采用 SemVer（当前 **0.6.0**；0.1.0 首版、0.2.0 无授权版、0.3.0 授权版由 0.3.1 安装修复版取代、0.4.0 社区/商用双版本、0.5.0 标准版 + 插件包、0.5.1/0.5.2 安装与访问控制修复、0.5.3 verify 与站点注释修复、0.6.0 安装简化/系统页/P2 能力），升级只允许递增，回滚按完整版本号恢复。
-- **版本形态与分发**：标准版（PolyForm Noncommercial 1.0.0，非商用源码可见）与商用插件（商业许可）的功能矩阵、构建产物、许可与分发口径以 [11-editions.md](11-editions.md) 为准；**0.6.0 已发布（2026-12-13，tag `v0.6.0`）**：标准版装完即用；商用插件包由私有仓另行分发、需激活后使用商用能力；`install-site.sh` 可选 `--manage-allow`/`--access-rules-file` 注入 `/admin*` 访问控制；同源升级/回滚同步刷新 `install/`；0.5.3 及更早包/tag 冻结；商用能力置灰已落地（`d28feb9`）。
+- **版本形态与分发**：**社区版（标准版）采用 Apache License 2.0，允许商业与非商业使用、修改、分发**；**商用版为闭源插件、按单独商业协议分发**；功能矩阵、构建产物、许可与分发口径以 [11-editions.md](11-editions.md) 为准；**0.6.0 已发布（2026-12-13，tag `v0.6.0`）**：社区版装完即用；商用插件包由私有仓另行分发、需激活后使用商用能力；`install-site.sh` 可选 `--manage-allow`/`--access-rules-file` 注入 `/admin*` 访问控制；同源升级/回滚同步刷新 `install/`；**0.5.3 及更早的已发布包仍按当时的 PolyForm Noncommercial 1.0.0 分发（不回溯）**；商用能力置灰已落地（`d28feb9`）。
 
 ### 3.12 兼容
 
