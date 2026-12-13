@@ -1397,12 +1397,14 @@ final class Plugin implements PluginInterface
         }
 
         if ($passMode === 1) {
-            // T6-03：第一遍只做统计分析，不产出文件；-an 省掉音频编码。
+            // T6-03/0.6.1：第一遍只做统计分析，不产出文件。
+            // 注意不要再加 -an：pass1 与 pass2 的输出流集合必须一致，否则当音频/视频起始
+            // 时间不同（TS/RTMP 采集常见）时，-r 的 CFR 时间基准在两遍之间会差一帧，
+            // 导致 x264 在末帧读 mbtree 统计时越界（Incomplete MB-tree stats file，退出码 187）。
             $argv[] = '-pass';
             $argv[] = '1';
             $argv[] = '-passlogfile';
             $argv[] = $passLog;
-            $argv[] = '-an';
             $argv[] = '-f';
             $argv[] = 'null';
             $argv[] = '-';
@@ -2579,6 +2581,15 @@ final class Plugin implements PluginInterface
         ];
         if ($thumbnailOn) {
             $labels['afterBatch'] = 'thumbnail';
+        }
+        // T6-04：周期刷新——批处理成功后按该间隔重新排队（默认 off 不写标签，行为与原来一致）。
+        // 注意 durationToSeconds() 对无法解析的值回落 60，这里必须显式识别 off，否则默认就变成每 60s 刷新。
+        $refreshRaw = strtolower(trim((string)$config->get('sprite.refresh', 'off')));
+        $refresh = preg_match('/^\d+[smhd]$/', $refreshRaw) === 1
+            ? $this->durationToSeconds($refreshRaw)
+            : 0;
+        if ($refresh > 0) {
+            $labels['batchRefresh'] = (string)$refresh;
         }
         return new ProcessSpec(
             role: 'sprite',

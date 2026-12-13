@@ -32,6 +32,8 @@ final class Schema
             new ConfigField('preview.format', 'enum', 'jpg', false, ['jpg', 'png', 'webp'], null, null, null, '预览格式', 'preview'),
             new ConfigField('storage.type', 'enum', 'disk', false, ['disk', 'tmpfs'], null, null, null, '存储类型', 'storage'),
             new ConfigField('storage.maxBytes', 'int', 0, false, null, 0, null, null, '存储配额', 'storage'),
+            // T6-04：雪碧图周期刷新（默认 off；运行期按周期重跑 BATCH，不堆积）。
+            new ConfigField('sprite.refresh', 'string', 'off', false, null, null, null, '/^(off|\d+[smhd])$/', '雪碧图刷新', 'preview'),
             new ConfigField('health.stallTimeout', 'int', 10, false, null, 1, 300, null, 'stall 阈值（秒）', 'resilience'),
         ]);
     }

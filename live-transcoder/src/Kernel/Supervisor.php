@@ -217,8 +217,20 @@ final class Supervisor
 
             // T6-03：批处理任务（multi-pass 第一遍）成功后保持 EXITED_OK，不重复拉起。
             if (($task['state'] ?? '') === 'EXITED_OK') {
-                $stateOut('EXITED_OK');
-                continue;
+                // T6-04：雪碧图周期刷新——到点把批处理重置为 IDLE，让同一个 BATCH 再跑一次；
+                // 只有上一次已成功结束（EXITED_OK）才会重新排队，因此同一频道最多一个在跑。
+                $refreshAt = (int)($task['next_restart_at'] ?? 0);
+                if ($refreshAt > 0 && $refreshAt <= time()) {
+                    $this->store->updateTask($taskId, ['state' => 'IDLE', 'next_restart_at' => null]);
+                    $this->store->addEvent($taskId, $config->name, 'task.batch.refresh', 'EXITED_OK', 'IDLE', $spec->role);
+                    $task = $this->store->getTask($taskId);
+                    if ($task === null) {
+                        continue;
+                    }
+                } else {
+                    $stateOut('EXITED_OK');
+                    continue;
+                }
             }
 
             $nextAttempt = (int)($task['next_attempt_at'] ?? 0);
@@ -326,7 +338,37 @@ final class Supervisor
                 'run_id' => null,
             ]);
         }
+        // T6-02：清掉入口播放列表与切片——空闲期间不能再把过期切片发给播放器；
+        // 之后再被唤醒时，第一个请求要么 404（列表还没生成），要么拿到全新列表。
+        $this->purgeMediaOutputs($name);
         return ['spawned' => 0, 'stopped' => $stopped, 'status' => 'IDLE'];
+    }
+
+    /**
+     * 删除该频道 HLS/DASH 输出目录根下的入口播放列表与切片（不递归，preview/ 等子目录不动）。
+     * 幂等：没有文件时只是一次 glob。
+     */
+    private function purgeMediaOutputs(string $channel): int
+    {
+        $removed = 0;
+        foreach ($this->store->listTasks($channel) as $task) {
+            $kind = (string)($task['output_kind'] ?? '');
+            $target = (string)($task['output_target'] ?? '');
+            if (!in_array($kind, ['hls', 'dash'], true) || $target === '' || !is_dir($target)) {
+                continue;
+            }
+            $patterns = $kind === 'dash'
+                ? ['*.mpd', '*.m4s', '*.mp4', '*.m3u8']
+                : ['*.m3u8', '*.ts', '*.m4s', '*.mp4'];
+            foreach ($patterns as $pattern) {
+                foreach (glob(rtrim($target, '/\\') . '/' . $pattern) ?: [] as $file) {
+                    if ((is_file($file) || is_link($file)) && @unlink($file)) {
+                        $removed++;
+                    }
+                }
+            }
+        }
+        return $removed;
     }
 
     /**
@@ -503,11 +545,14 @@ final class Supervisor
         $isBatchTask = $role === 'pass1' || ((int)($task['batch'] ?? 0)) === 1;
         if ($isBatchTask) {
             if ((int)($exit['exit_code'] ?? 1) === 0) {
+                // T6-04：批次带 batchRefresh 时约定下一次刷新时间（epoch 秒，复用 next_restart_at）。
+                $refresh = (int)($spec?->labels['batchRefresh'] ?? 0);
                 $this->store->updateTask($taskId, [
                     'state' => 'EXITED_OK',
                     'pid' => null,
                     'pgid' => null,
                     'run_id' => null,
+                    'next_restart_at' => $refresh > 0 ? time() + $refresh : null,
                 ]);
                 $this->store->addEvent($taskId, $channel, 'task.batch.done', 'RUNNING', 'EXITED_OK', $role);
                 return;

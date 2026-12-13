@@ -4718,6 +4718,171 @@ TV;
         $w52SkipAt !== false && $w52RollbackAt !== false && $w52SkipAt < $w52RollbackAt,
         'w52 health skip happens before the rollback decision'
     );
+
+    // W55（0.6.1）：multi-pass 稳定性 —— pass1 必须与 pass2 用同一套输出流，
+    // 否则音频/视频起始时间不同（TS/RTMP 采集常见）时两遍 CFR 帧数会差 1-2 帧，
+    // x264 在末帧读 mbtree 统计越界（Incomplete MB-tree stats file，退出码 187）。
+    $w55MpBase = "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+        . "#inputs.0.test.audio sine\n#encode.multiPass on\n"
+        . "#outputs.0.name file\n#outputs.0.type file\n#outputs.0.profile h264-360\n"
+        . "#outputs.0.path {$tmp}/w55-out.mp4\n";
+    $w55MpPlan = $planner->plan($loader->loadString($w55MpBase, 'w55mp'), $context);
+    $w55Pass1 = null;
+    $w55Pass2 = null;
+    foreach ($w55MpPlan->processes as $w55P) {
+        if ($w55P->role === 'pass1') {
+            $w55Pass1 = $w55P;
+        }
+        if ($w55P->role === 'main') {
+            $w55Pass2 = $w55P;
+        }
+    }
+    check($w55Pass1 !== null && $w55Pass2 !== null, 'w55 multi-pass has two passes');
+    if ($w55Pass1 !== null && $w55Pass2 !== null) {
+        check(
+            !in_array('-an', $w55Pass1->argv, true),
+            'w55 pass1 keeps audio stream (no -an)',
+            implode(' ', $w55Pass1->argv)
+        );
+        check(
+            in_array('-c:a', $w55Pass1->argv, true) && in_array('-c:a', $w55Pass2->argv, true),
+            'w55 both passes encode audio'
+        );
+        $w55Maps = static function (array $argv): array {
+            $maps = [];
+            foreach ($argv as $i => $v) {
+                if ($v === '-map') {
+                    $maps[] = (string)($argv[$i + 1] ?? '');
+                }
+            }
+            return $maps;
+        };
+        check($w55Maps($w55Pass1->argv) === $w55Maps($w55Pass2->argv), 'w55 both passes map the same streams');
+        check(
+            in_array('-pass', $w55Pass1->argv, true) && in_array('null', $w55Pass1->argv, true),
+            'w55 pass1 still writes null output'
+        );
+    }
+    // 默认（multiPass off）仍然只有一个 main 进程、argv 不含 -pass。
+    $w55NoMp = $planner->plan(
+        $loader->loadString(str_replace("#encode.multiPass on\n", '', $w55MpBase), 'w55mp2'),
+        $context
+    );
+    check(
+        count($w55NoMp->processes) === 1 && !in_array('-pass', $w55NoMp->processes[0]->argv, true),
+        'w55 multi-pass off keeps single process'
+    );
+
+    // W55：雪碧图周期刷新（sprite.refresh，默认 off）。
+    $w55SpriteBase = "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+        . "#outputs.0.type hls\n#outputs.0.profile h264-360\n#outputs.0.path {$tmp}/w55-sprite\n"
+        . "#preview.enabled true\n#thumbnail.enabled true\n#sprite.enabled true\n";
+    $w55SpriteDef = null;
+    foreach ($planner->plan($loader->loadString($w55SpriteBase, 'w55sp'), $context)->processes as $w55P) {
+        if ($w55P->role === 'sprite') {
+            $w55SpriteDef = $w55P;
+        }
+    }
+    check(
+        $w55SpriteDef !== null && !isset($w55SpriteDef->labels['batchRefresh']),
+        'w55 sprite refresh off by default'
+    );
+    $w55SpriteOn = null;
+    foreach ($planner->plan($loader->loadString($w55SpriteBase . "#sprite.refresh 60s\n", 'w55sp2'), $context)->processes as $w55P) {
+        if ($w55P->role === 'sprite') {
+            $w55SpriteOn = $w55P;
+        }
+    }
+    check(
+        ($w55SpriteOn?->labels['batchRefresh'] ?? '') === '60',
+        'w55 sprite refresh label carries seconds',
+        (string)($w55SpriteOn?->labels['batchRefresh'] ?? '')
+    );
+    $w55SchemaFields = array_column(
+        \Streaming\Plugin\Transcode\Schema::build()->validate(['type' => 'transcode', 'sprite' => ['refresh' => 'soon']]),
+        'field'
+    );
+    check(in_array('sprite.refresh', $w55SchemaFields, true), 'w55 invalid sprite refresh rejected');
+
+    if (DIRECTORY_SEPARATOR === '/') {
+        // 周期刷新：成功后写下次时间；未到点不重跑；到点重置为 IDLE 再跑一次，且不堆积。
+        $w55Store = StateStore::open($tmp . '/w55-refresh.sqlite');
+        $w55Sup = new Supervisor($w55Store, new ProcessBackend($tmp . '/w55-logs', $tmp . '/w55-media'));
+        $w55Store->upsertChannel('sr', 'transcode', 'd', true);
+        $w55Cfg = new ChannelConfig('sr', 'transcode', '', '', [], 'digest');
+        $w55MainSpec = new ProcessSpec(role: 'main', binary: '/bin/sh', argv: ['/bin/sh', '-c', 'sleep 30'], labels: ['restartInterval' => 'off']);
+        $w55SpriteSpec = new ProcessSpec(
+            role: 'sprite',
+            binary: '/bin/sh',
+            argv: ['/bin/sh', '-c', 'exit 0'],
+            dependsOn: ['main'],
+            labels: ['batch' => '1', 'batchRefresh' => '60', 'outputKind' => '']
+        );
+        $w55RefreshPlan = new TaskPlan('service', [$w55MainSpec, $w55SpriteSpec]);
+        $w55Budget = 3;
+        $w55Sup->reconcileChannel($w55Store->getChannel('sr'), $w55Cfg, $w55RefreshPlan, $w55Budget);
+        usleep(600000);
+        $w55Budget = 3;
+        $w55Sup->reconcileChannel($w55Store->getChannel('sr'), $w55Cfg, $w55RefreshPlan, $w55Budget);
+        $w55Task = $w55Store->getTask('sr:sprite');
+        check(($w55Task['state'] ?? '') === 'EXITED_OK', 'w55 sprite batch exits ok', (string)($w55Task['state'] ?? '?'));
+        check(
+            (int)($w55Task['next_restart_at'] ?? 0) > time() - 5,
+            'w55 sprite schedules next refresh',
+            'next=' . (string)($w55Task['next_restart_at'] ?? 0)
+        );
+        $w55Budget = 3;
+        $w55Sup->reconcileChannel($w55Store->getChannel('sr'), $w55Cfg, $w55RefreshPlan, $w55Budget);
+        check(
+            (string)($w55Store->getTask('sr:sprite')['state'] ?? '') === 'EXITED_OK',
+            'w55 sprite not refreshed before due'
+        );
+        $w55Store->updateTask('sr:sprite', ['next_restart_at' => time() - 1]);
+        $w55Budget = 3;
+        $w55Sup->reconcileChannel($w55Store->getChannel('sr'), $w55Cfg, $w55RefreshPlan, $w55Budget);
+        $w55Task = $w55Store->getTask('sr:sprite');
+        check(
+            in_array((string)($w55Task['state'] ?? ''), ['RUNNING', 'EXITED_OK'], true),
+            'w55 sprite refreshes when due',
+            (string)($w55Task['state'] ?? '?')
+        );
+        check(
+            count(array_filter(
+                $w55Store->listTasks('sr'),
+                static fn (array $t): bool => (string)($t['role'] ?? '') === 'sprite'
+            )) === 1,
+            'w55 sprite refresh does not stack'
+        );
+        check(
+            in_array('task.batch.refresh', array_column($w55Store->listEvents('sr', 50), 'kind'), true),
+            'w55 sprite refresh event recorded'
+        );
+        $w55Sup->stopChannel('sr');
+
+        // 按需空闲：清掉入口播放列表与切片，保留 preview/；普通停止（desired off）不清空。
+        $w55Dir = $tmp . '/w55-idle/publish';
+        @mkdir($w55Dir . '/preview', 0700, true);
+        file_put_contents($w55Dir . '/playlist.m3u8', "#EXTM3U\n");
+        file_put_contents($w55Dir . '/master.m3u8', "#EXTM3U\n");
+        file_put_contents($w55Dir . '/000001.ts', 'x');
+        file_put_contents($w55Dir . '/000002.ts', 'x');
+        file_put_contents($w55Dir . '/preview/000001.jpg', 'jpg');
+        $w55PurgeStore = StateStore::open($tmp . '/w55-purge.sqlite');
+        $w55PurgeSup = new Supervisor($w55PurgeStore, new ProcessBackend($tmp . '/w55-plogs', $tmp . '/w55-pmedia'));
+        $w55PurgeStore->upsertChannel('pd', 'transcode', 'd', true);
+        $w55PurgeStore->upsertTask('pd:main', 'pd', 'main', 'on', 'h');
+        $w55PurgeStore->updateTask('pd:main', ['state' => 'IDLE', 'output_kind' => 'hls', 'output_target' => $w55Dir]);
+        $w55PurgeSup->idleChannel('pd');
+        check(
+            !is_file($w55Dir . '/playlist.m3u8') && !is_file($w55Dir . '/master.m3u8')
+                && !is_file($w55Dir . '/000001.ts') && !is_file($w55Dir . '/000002.ts'),
+            'w55 idle purges stale playlist and segments'
+        );
+        check(is_file($w55Dir . '/preview/000001.jpg'), 'w55 idle keeps preview artifacts');
+        file_put_contents($w55Dir . '/playlist.m3u8', "#EXTM3U\n");
+        $w55PurgeSup->stopChannel('pd');
+        check(is_file($w55Dir . '/playlist.m3u8'), 'w55 plain stop does not purge output');
+    }
 } catch (\Throwable $e) {
     $fail++;
     echo 'FAIL  exception: ' . $e->getMessage() . "\n";
