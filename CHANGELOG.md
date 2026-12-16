@@ -4,6 +4,76 @@ All notable changes to TVATA Live Transcoder are documented here.
 Version status, verification results and known limitations live in this file and in
 release notes — not in the README.
 
+## [0.6.2] — unreleased
+
+Installation defaults, HLS segment lifecycle, cleanup and tmpfs storage protection.
+Package name, size, entries, checksum, tag and tests are filled in at release.
+
+### Changed
+
+- **Install no longer installs a systemd unit by default (`0dcda6e`).** `install.sh --supervisor`
+  now defaults to `none`: no unit is written and no service is started; the installer points at
+  `bin/start.sh` / `bin/stop.sh` / `bin/status.sh`. Passing `--supervisor systemd|systemd-user|auto`
+  installs a unit explicitly. In `none` mode the smoke health check is non-strict (health WARN).
+  The installer records the PHP path in `var/state/php-path` and `start.sh` prefers it; `start.sh`
+  checks `var/run` before starting; `stop.sh` / `status.sh` print a hint when a unit exists.
+  `upgrade.sh` starts/stops via `start.sh` / `stop.sh` when there is no unit. The `INSTALL.md`
+  template now reads install → `start.sh`, with systemd as an optional final step.
+- **Default output target for new channels follows `paths.media` (`fe53b04`).** The creation
+  wizard defaults to `<paths.media>/hls/<channel name>` (`<prefix>/var/media/...`) instead of a
+  hard-coded `/data/streaming`; the target remains editable in the console.
+
+### Fixed
+
+- **Expired HLS segments are deleted automatically (`fe53b04`).** HLS parameters always add
+  `delete_segments` plus `-hls_delete_threshold`; new `outputs[].deleteThreshold` (range 1–100,
+  default 3; 0 is rejected because FFmpeg requires ≥1). The retention window is roughly
+  `list + threshold`. Measured: a running channel keeps about `list + threshold` segments and
+  older ones are removed; after a stream outage restart about `threshold` extra segments remain
+  and are handled by the periodic sweep.
+- **Preview and sprite retention is enforced (`b08145b`).** `preview.retention` (default 6h,
+  `off`/0 disables) actually deletes expired images by mtime; non-images, subdirectories and
+  symlinks are untouched; one newest sprite file per extension is always kept. It runs inside
+  the `cleanup.segments` periodic job with per-job error isolation; `segment_sweep_seconds=0`
+  disables only the segment fallback while previews still run every 300 s; event
+  `storage.preview_sweep`; the `todo.preview_retention` item is removed.
+
+### Added
+
+- **Startup fast start `hls.initTime` (`5879e57`).** New per-channel key, default `1s`, `off`/0
+  disables, range 0–60 s, effective only when 0 < initTime < segment. When effective it adds
+  `-hls_init_time` and aligns keyframes with a `-force_key_frames` piecewise expression (first
+  `list` segments at init, later ones at segment). Measured with segment=6, list=3: 18.65 s to
+  collect 3 segments when off, 3.91 s when on. **Trade-off:** FFmpeg 8.0.1's `append_list` cannot
+  be combined with `hls_init_time`, so `append_list` is dropped while initTime is effective (the
+  playlist is rewritten with epoch numbering after a restart); setting `hls.initTime off` restores
+  the previous behavior. An explicit `video.gop` is kept; with `copy` only `init_time` is added.
+- **Periodic fallback sweep for expired segments (`a2cbeef`).** New runtime setting
+  `segment_sweep_seconds` (default 300 s, `0`/`off` disables); the daemon runs `cleanup.segments`
+  periodically and once at startup. Only `hls`/`dash` outputs are scanned; anything referenced by
+  a playlist/manifest is never deleted; unreferenced files are deleted only when older than the
+  window; `init.mp4` is never deleted; expired entries of stopped channels are cleared too; live
+  playlists are not deleted; event `storage.sweep`. Window =
+  `max(60, (list_size + delete_threshold) × segment_duration)` seconds.
+- **tmpfs storage quota and protection (T4-46, `9396244`).** `storage.type=disk|tmpfs`; tmpfs
+  requires `storage.maxBytes>0` (else 422); new `storage.root` (default derives
+  `<media>/<channelId>`) and `storage.maxAge` (`off`, default 0). A 5 s hot check warns at ≥80%
+  (`storage.warn`), cleans unreferenced old segments across channels down to 88% at ≥90%
+  (`storage.high` / `storage.cleaned`), and at ≥95% pauses low-priority channels in ascending
+  priority (`PAUSED`, `storage.pause` / `storage.emergency`), resuming them automatically
+  (`storage.resume`) once usage drops. Playlist-referenced or newest segments, files written
+  within 5 s, `init.mp4` and sprites are never deleted. Admission: capacity =
+  `floor(mount total × 90% / this channel's maxBytes)`; creation returns 422, start goes `PAUSED`
+  with `storage.admission_denied`. The system page gains a tmpfs card; the wizard gains storage
+  fields; `tasks` adds `storage_max_age` / `priority`, `channels` adds
+  `storage_paused` / `storage_paused_at`.
+
+### Known limitations
+
+- tmpfs checks do not include inode usage; `/proc/mounts` makes it Linux-only; the 95% pause
+  estimate is based on the configured `maxBytes`; protection recognizes task rows only; enabling
+  `hls.initTime` drops `append_list` as described above.
+
 ## [0.6.1] — 2026-12-13
 
 Fixes for the three limitations listed under 0.6.0 plus two issues found during release

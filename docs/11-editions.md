@@ -1,6 +1,6 @@
 # 11 版本与许可：标准版 + 商用插件
 
-> 状态：**0.6.1 已发布（2026-12-13，tag `v0.6.1`）**——标准版 `live-transcoder-0.6.1-linux-x86_64.tar.gz`，`285,403 字节 / 133 条目 / sha256 f32262631668309cc7d4df0d8de5f0438aade015696c93c983b7a0af1f9bf251`；`MANIFEST` `edition: standard`、`files: 111`；发版验收 core **832**（24/24 项）。上一版 0.6.0（tag `v0.6.0`，277,071 字节/131 条目/core 794）已由 0.6.1 取代；`0.5.3` 及更早包/tag 冻结。**未实现**：LL-HLS（ffmpeg 8.0.1 无低延迟参数）、按客户端能力选档（依赖多档输出，ABR 属商用插件，一期不做）。**0.6.1 仍保留的限制**：multi-pass 默认关闭且仅文件型单输出、雪碧图 `sprite.refresh` 无间隔下限、按需首请求 404、`systemd-user` 未真机。**版本状态与测试数以 `CHANGELOG.md` 和发布说明为准**。
+> 状态：**0.6.1 已发布（2026-12-13，tag `v0.6.1`）**——标准版 `live-transcoder-0.6.1-linux-x86_64.tar.gz`，`285,403 字节 / 133 条目 / sha256 f32262631668309cc7d4df0d8de5f0438aade015696c93c983b7a0af1f9bf251`；`MANIFEST` `edition: standard`、`files: 111`；发版验收 core **832**（24/24 项）。上一版 0.6.0（tag `v0.6.0`，277,071 字节/131 条目/core 794）已由 0.6.1 取代；`0.5.3` 及更早包/tag 冻结。**未实现**：LL-HLS（ffmpeg 8.0.1 无低延迟参数）、按客户端能力选档（依赖多档输出，ABR 属商用插件，一期不做）。**0.6.1 仍保留的限制**：multi-pass 默认关闭且仅文件型单输出、雪碧图 `sprite.refresh` 无间隔下限、按需首请求 404、`systemd-user` 未真机。**0.6.2 未发版**（安装默认不装 systemd `0dcda6e`、HLS 过期切片删除与默认输出路径 `fe53b04`、周期兜底清理 `a2cbeef`、预览/雪碧图保留期 `b08145b`、启动快速起播 `5879e57`、tmpfs 存储配额与保护 T4-46 `9396244`；core **944**，root 947）。**版本状态与测试数以 `CHANGELOG.md` 和发布说明为准**。
 > **分发形态**：公开仓只发**标准版**；商用能力与授权由私有仓的**商用插件**另行分发（安装包、版本与校验值不在公开文档）。标准版不含授权门禁，装完即用。
 > 许可模式：**社区版（标准版）Apache License 2.0，可商用** + **商用版闭源插件，按单独商业协议分发**。
 > 本文件是**版本差异的唯一准据**；其它文档只引用，不重复细节。
@@ -77,7 +77,7 @@
 | `/health`、`/metrics`、`/alert/check` | T5-04、T4-68（`bf457de`） | 已实现（不含授权字段；该字段属商用插件） |
 | 基础质量显示（质量列/健康卡） | T4-27（`793f952`） | 已实现 |
 | 主机资源采集 | `HostSampler` 进 `/metrics` | 部分实现：无历史采样/图表（`shared/monitor` 未引入） |
-| 安装/升级/回滚/`doctor`/`verify` | T4-08/09/73（0.3.1 `8964c7d`）；0.6.1 起 `LICENSE`/`NOTICE` 随包并由安装器部署（`e7455e4`） | 已实现 |
+| 安装/升级/回滚/`doctor`/`verify` | T4-08/09/73（0.3.1 `8964c7d`）；0.6.1 起 `LICENSE`/`NOTICE` 随包并由安装器部署（`e7455e4`）；**0.6.2 未发版：`install.sh --supervisor` 默认 `none`（`0dcda6e`）** | 已实现 |
 | 数据保留 | T4-60（`43ae6a2`）；T6-07 `d28feb9` | 已实现：标准版事件 7 天；质量样本 7 天；健康样本 3 天（原设计） |
 | 频道数 | 不设上限 | 已实现（标准版无频道上限，不限频道） |
 | 并发 | 不单独限制，跟随频道数 | 已实现（无独立并发限制） |
@@ -137,6 +137,7 @@
 - **升级**：标准版与商用插件独立升级；插件声明所需标准版最低版本，不匹配拒绝安装；升级插件不改变标准版 `VERSION`；`upgrade.sh` 的代码目录含 `plugins`，回滚时备份/旧目录无 `plugins` 则移除升级装入的插件（`a212fdb`）。
 - **兼容**：`config/`、`var/`、发布目录与状态库在标准版↔商用插件之间保持兼容。
 - **0.6.0 安装简化（已发布；`7c3593f`/`4af6d25`/`d092269`/`42a8ebe`）**：`shared/install/install.sh` **零参数即可标准安装**（`sudo ./install/install.sh`；subsystem 从包目录推断，prefix/端口/PHP 自动），串起环境检查→初始化→运行时→服务→站点→健康检查；完整安装默认仍用 root（系统目录、systemd、站点重载），非 root 只允许 `--check`，`--dry-run` 无副作用。**不强制 systemd**：`--supervisor auto|systemd|systemd-user|none`；`bin/start.sh`/`stop.sh`/`status.sh` 直接启停（不要求 root，要求前缀与 `var/` 可写），`install-service.sh`/`uninstall-service.sh` 作为可选服务安装/删除；**unit 开机自启**（`WantedBy=` 修复）与**停机后立即可重启**（同主机原 pid 已退出时租约立即接管）已真跑验证。**`--no-site` 安装/升级不再被健康检查误判为失败并自动回滚**（`42a8ebe`：健康步骤 SKIP，不自动回滚）。`systemd-user` 缺真机环境、服务收 TERM 偶发 SEGV（无碍重启，租约接管兜底）列待验证。
+- **0.6.2 安装默认（未发版，`0dcda6e`）**：`install.sh --supervisor` 默认 `none`——不写 unit、不启服务，结束提示 `bin/start.sh|stop.sh|status.sh`；显式 `systemd|systemd-user|auto` 才装；`none` 模式冒烟非 strict（health WARN）；PHP 路径记 `var/state/php-path` 供 `start.sh` 优先使用；`upgrade.sh` 无 unit 时用脚本启停；INSTALL 模板 install → `start.sh`。另见 02 的 0.6.2 小节（HLS 过期切片删除/默认输出路径/`hls.initTime`、周期清理、tmpfs 保护 T4-46）。
 - **0.6.0 验证状态（Chief 实跑）**：全新安装（含站点）`PASS=8 WARN=0 FAIL=0`；0.5.3 → 0.6.0 升级 `PASS=21 WARN=3 FAIL=0`，回滚 `PASS=10 FAIL=0`；`--no-site` 安装升级 `PASS=17 WARN=4 FAIL=0`；公开树 core **794 passed / 0 failed**（WSL）。
 - **0.5.3 验证状态**：`verify.sh` 非 root 执行时目录检查改 WARN/SKIP（不再误判 FAIL）、站点片段注释按是否启用访问控制区分；`v0.5.3` → `62214da`，标准版 224,650/118/sha `68bab7f6…a6176769`；公开树 core 538（合并 0.5.2 后未变）。
 - **0.5.2 验证状态（服务器复验 + 公开树测试）**：0.5.1 在社区服务器复验六项全过、升级 PASS=17 WARN=3 FAIL=0；0.5.2 修 `/admin` 与频道详情 404、`install-service.sh` enable 后 `systemctl start`、`install-site.sh --manage-allow/--access-rules-file`（非白名单 `/admin*` 403）、`verify.sh` 非 root 降级 WARN、favicon data URI；`upgrade.sh` 升级/回滚同步替换 `install/`；公开树 core **538 passed / 0 failed**。
@@ -171,7 +172,7 @@ tva-live-transcoder/
 - 授权专有文档（10-license）与商用插件自身文档；
 - 本地运行数据、验证产物、打包产物。
 
-**边界规则**：公开树 core 测试 0.6.0 发版基线 **794 passed / 0 failed**，0.6.1 发版验收 **832 passed / 0 failed**（2026-12-13，Chief 通报的 WSL 实跑）；从公开树可构建标准包，包内无插件/密钥；许可文本见仓库 `LICENSE`，版权与第三方组件声明见 `NOTICE`，版权方为**北京雅视互动科技有限公司**。
+**边界规则**：公开树 core 测试 0.6.0 发版基线 **794 passed / 0 failed**，0.6.1 发版验收 **832 passed / 0 failed**（2026-12-13，Chief 通报的 WSL 实跑）；**0.6.2 未发版：944（root 947）**；从公开树可构建标准包，包内无插件/密钥；许可文本见仓库 `LICENSE`，版权与第三方组件声明见 `NOTICE`，版权方为**北京雅视互动科技有限公司**。
 
 ## 4. 标准版限制的声明口径
 
@@ -235,7 +236,7 @@ tva-live-transcoder/
 | T6-14 | **多插件冲突规则与依赖声明（后续）**：路由/控制动作/能力键注册冲突拒绝；插件依赖声明与安装顺序校验；缺依赖/冲突时拒绝安装并给明确错误 | T6-09 | 未实现 |
 | T6-15 | **共享授权基础插件（后续）**：多个商用插件复用同一授权基础能力 | T6-14、T6-12 | 未实现 |
 | T6-16 | **一键安装脚本**（**已实现**，`7c3593f` + `d092269`)：`install.sh` 零参数标准安装、`--check/--dry-run`、非 root 打印 sudo、INSTALL.md 一条命令 + 手动备选 | T4-08、T4-09、T4-73 | 已完成（WSL 干净前缀）：零参数 rc=0、`PASS=8 FAIL=0`、service active/enabled、`/health` 200；`--no-site` 不假 FAIL；`--supervisor none --run-as` 非 root 启停正常 |
-| T6-17 | **可选托管与直接启停**（**已实现**，`4af6d25` + `d092269`)：`bin/start.sh|stop.sh|status.sh`、`install-service.sh --supervisor systemd\|systemd-user\|none`、独立 `uninstall-service.sh`、`install.sh --supervisor auto` 与 `--run-as` | T6-16、T4-08 | 已完成（真跑）：`none` 直接启停、unit 开机自启、停机后立即可重启（租约接管）；`systemd-user` 缺真机环境 |
+| T6-17 | **可选托管与直接启停**（**已实现**，`4af6d25` + `d092269`)：`bin/start.sh|stop.sh|status.sh`、`install-service.sh --supervisor systemd\|systemd-user\|none`、独立 `uninstall-service.sh`、`install.sh --supervisor auto` 与 `--run-as`（**0.6.2 未发版：`install.sh --supervisor` 默认 `none`**，`0dcda6e`） | T6-16、T4-08 | 已完成（真跑）：`none` 直接启停、unit 开机自启、停机后立即可重启（租约接管）；`systemd-user` 缺真机环境 |
 | T6-10 | **Phase 1.5 前端置灰细化**（**已实现**，`d28feb9`）：`app.js` 读取 `data-caps`，GPU 厂商/编码器按 locked 输出 `disabled +（商用版）`，图片水印按钮禁用，频道编辑页追加 ABR/多输入禁用卡片；点击提示一次，`title` 一行说明 | T6-05、T6-06 | 已完成（代码核对）：置灰控件与卡片带「商用版」标签与 `disabled`；点击只出一次 2.6s 轻提示；未在浏览器逐项走查 |
 | T6-11 | **商用插件测试套件独立**（**已实现**，`81a11df`）：商用断言拆到私有仓插件测试；标准版 `tests/run.php` 在无插件时独立全绿 | T6-05 | 已完成：标准版测试可独立运行，不依赖商用插件 |
 

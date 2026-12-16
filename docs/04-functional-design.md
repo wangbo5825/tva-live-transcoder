@@ -104,14 +104,15 @@
 - 多输出：`outputs[]`，每路独立类型、容器、目标、编码参数、滤镜、复用器选项、HLS 参数。
 - **输出命名**：自动生成 `main`、`second`…，可改为 `hls`/`dash` 等；名称只用于显示与标签，不进 URL。
 - 参数选择：每路输出通过**下拉选择**已有 `profile`（可新建）；不再手填 `name@N`。相同参数的多路输出自动合并编码。
-- **目标与协议**：HLS/DASH 默认用服务访问路径（可自定义但提示访问风险）；推流填 URL；文件填路径；图片序列填目录/模板。输出形式以 ffmpeg 能力清单为准。
+- **目标与协议**：HLS/DASH 默认目标为 `<paths.media>/hls/<频道名>`（0.6.2 未发版起落在 `<prefix>/var/media/...` 下，不再写死 `/data/streaming`；可自定义但提示访问风险）；推流填 URL；文件填路径；图片序列填目录/模板。输出形式以 ffmpeg 能力清单为准。
+- **HLS 过期切片与快速起播（0.6.2，未发版）**：HLS 输出统一带 `delete_segments` 与 `-hls_delete_threshold`，`outputs[].deleteThreshold` 取 1–100（默认 3，0 不允许），保留窗口约 `list + threshold`；断流重启会多留约 `threshold` 个切片，由周期兜底清理。`hls.initTime` 默认 `1s`（`off`/0 关闭，0–60 秒，仅 `0 < initTime < segment` 生效）——开启后从启动到集齐播放列表切片更快（实测 segment=6/list=3：关 18.65 秒 → 开 3.91 秒）；**代价是生效期间去掉 `append_list`**，重启后 playlist 以 epoch 序号重写，`hls.initTime off` 恢复旧行为。显式 `video.gop` 保留，`copy` 输出只加 `init_time`。
 - ABR：`abr.ladder[]` 定义档位；用 `master=true` 主输出 + `rendition=<name>` 子档形成“主输出+子档”关系；生成 master playlist。**当前实现（`53ed74b`）**用 `abr.enabled` + `abr.renditions.M.profile` 的单进程 `-var_stream_map` 形式生成 `master.m3u8`，`outputs[].master/rendition` 尚未实现。
 - 执行模式：`encode-unit`（默认，按参数合并）、`per-output`、`single-process`、`auto`；不兼容时明确报错，不静默合并。
 - 流映射：`map` 选择输入/流类型/索引，支持多音轨、多字幕、数据流。
 - 转封装：`copy` 视频/音频，支持 HLS/DASH/FLV/RTMP/SRT/UDP-TS/文件。
 - 预览：为 HLS 输出生成预览 URL；无输出时说明原因。
 - **图片序列/预览图**：在编码参数里定义图片系列（尺寸/格式/质量/间隔），在输出中添加 `kind=image2` 输出；`preview.*` 作为便捷开关映射到同一输出；不参与编码合并。UI 输出步骤可见该类型。
-- HLS 连续性：强制 `append_list + omit_endlist + epoch`；重启/切源不清理目录；切片文件名避免同秒撞名；预览显示 MEDIA-SEQUENCE 与 ENDLIST 状态。
+- HLS 连续性：默认强制 `append_list + omit_endlist + epoch`（**0.6.2 起 `hls.initTime` 生效时去掉 `append_list`**）；重启/切源不清理目录；切片文件名避免同秒撞名；预览显示 MEDIA-SEQUENCE 与 ENDLIST 状态。
 - 发布：HLS/DASH 输出可配置服务访问（frampp 子路径/独立端口）与 IP/CIDR 访问控制。
 
 ### 3.6 服务访问与发布
@@ -142,7 +143,7 @@
 ### 3.7 任务运行时
 
 - reconcile：配置 → 计划 → 与期望/观测状态对比 → 启动/停止/重启。
-- 状态机：PENDING/STARTING/RUNNING/DEGRADED/FAILED/BACKOFF/QUARANTINED/STOPPED/ORPHANED。
+- 状态机：PENDING/STARTING/RUNNING/DEGRADED/FAILED/BACKOFF/QUARANTINED/STOPPED/ORPHANED，**0.6.2 增 `PAUSED`**（存储/内存盘紧急暂停，原因可见，资源回落自动恢复）。
 - 启动：argv 数组 + setsid 进程组；记录身份三元组；准备目录与锁。
 - 停止：TERM 进程组 → 宽限 → KILL；幂等。
 - 重启：只重启变化角色；不默认清理产物。
@@ -193,10 +194,12 @@
 - 转码能力：版本、协议、解复用器、复用器、编码器、滤镜、硬件加速；可刷新。
 - **工具路径**：ffmpeg、ffprobe、tcpdump、tshark、ip 可配置并可检测（存在/可执行/版本）；ffmpeg/ffprobe 缺失阻断核心功能，其余缺失只禁用对应工具。
 - **GPU 检测**：探测 NVIDIA/AMD/Intel/Apple/None（nvidia-smi/rocm-smi/vainfo/lspci + ffmpeg 交叉验证），输编码器与三态；结果缓存可重检；编码参数厂商下拉据此过滤。
-- 运行设置：路径、端口、日志保留、采样间隔、并发上限、Token 轮换。
+- 运行设置：路径、端口、日志保留、采样间隔、并发上限、Token 轮换；**0.6.2 增 `segment_sweep_seconds`（默认 300 秒，0 关闭）与预览/雪碧图保留期（默认 6h，off/0 关闭）**。
 - 诊断：supervisor 状态、SQLite 完整性/大小、孤儿进程、`doctor` 结果、诊断包导出。
+- **服务托管与启停（0.6.2 未发版）**：安装默认不装系统服务（`--supervisor none`），装完用包内 `bin/start.sh`/`stop.sh`/`status.sh` 启停，结束提示这三个脚本；需要开机自启时安装时显式指定 `--supervisor systemd`（或 `systemd-user`/`auto`）。`start.sh` 优先使用安装时记录的 PHP 路径（`var/state/php-path`），启动前检查运行目录；存在服务单元时 `stop.sh`/`status.sh` 提示用服务命令；`upgrade.sh` 在没有服务单元时改用 `start.sh`/`stop.sh` 启停。
+- **内存盘（0.6.2 未发版）**：系统页显示挂载点、容量、使用率与保护状态（正常/预警/清理/暂停）。
 - 升级/回滚：`shared/install/upgrade.sh` 完成 `VACUUM INTO` 快照、配置/旧代码/manifest 备份、只替换 `bin/src/public/shared`（0.4.0 起含 `plugins`，回滚时备份/旧目录无 `plugins` 则移除，`a212fdb`）、迁移、冒烟、起服务与失败自动回滚；支持 `--rollback`/`--restore-channel`/`--check`/`--list-backups`；单频道可回滚。
-- 版本号：`VERSION` 采用 SemVer（当前 **0.6.0**；0.1.0 首版、0.2.0 无授权版、0.3.0 授权版由 0.3.1 安装修复版取代、0.4.0 社区/商用双版本、0.5.0 标准版 + 插件包、0.5.1/0.5.2 安装与访问控制修复、0.5.3 verify 与站点注释修复、0.6.0 安装简化/系统页/P2 能力），升级只允许递增，回滚按完整版本号恢复。
+- 版本号：`VERSION` 采用 SemVer（当前 **0.6.2 未发版**；0.1.0 首版、0.2.0 无授权版、0.3.0 授权版由 0.3.1 安装修复版取代、0.4.0 社区/商用双版本、0.5.0 标准版 + 插件包、0.5.1/0.5.2 安装与访问控制修复、0.5.3 verify 与站点注释修复、0.6.0 安装简化/系统页/P2 能力、0.6.1 三项限制与隔离恢复/发布语义/许可随包、0.6.2 安装默认不装 systemd/HLS 过期切片与快速起播/周期清理/tmpfs 保护），升级只允许递增，回滚按完整版本号恢复。
 - **版本形态与分发**：**社区版（标准版）采用 Apache License 2.0，允许商业与非商业使用、修改、分发**；**商用版为闭源插件、按单独商业协议分发**；功能矩阵、构建产物、许可与分发口径以 [11-editions.md](11-editions.md) 为准；**0.6.0 已发布（2026-12-13，tag `v0.6.0`）**：社区版装完即用；商用插件包由私有仓另行分发、需激活后使用商用能力；`install-site.sh` 可选 `--manage-allow`/`--access-rules-file` 注入 `/admin*` 访问控制；同源升级/回滚同步刷新 `install/`；**0.5.3 及更早的已发布包仍按当时的 PolyForm Noncommercial 1.0.0 分发（不回溯）**；商用能力置灰已落地（`d28feb9`）。
 
 ### 3.12 兼容
@@ -207,12 +210,16 @@
 
 ### 3.13 资源清理与临时存储
 
-- 存储类型：`disk` 或 `tmpfs`；tmpfs 必须设置 `maxBytes`/`maxAge`。
-- 监控：`StorageGuard` 每 5s 检查使用率、inode、输出目录大小；阈值 80/90/95%。
+> **0.6.2 未发版**：本节涉及的 `storage.root`/`maxAge`、80/90/95 保护与暂停、落周期兜底/保留期清理规则为 0.6.2 未发版行为，发布前对外按 0.6.1 口径。
+
+- 存储类型（0.6.2 未发版）：`disk` 或 `tmpfs`；tmpfs 必须设置 `storage.maxBytes>0`（否则保存 422）；新增 `storage.root`（默认派生 `<media>/<频道ID>`）与 `storage.maxAge`（off 默认 0）。
+- 监控：`StorageGuard` 每 5s 检查使用率（**不检查 inode**），阈值 80/90/95%：≥80% 预警、≥90% 跨频道清理未引用旧切片到 88%、≥95% 按优先级暂停低优先级频道，回落后自动恢复；保护 playlist 引用的切片、最新切片、5s 内写入、`init.mp4`、雪碧图。
 - 清理顺序：旧预览图 → 过期切片（不删当前 playlist 与最新切片）→ 旧日志/临时文件。
-- critical 仍不足：告警并按策略暂停低优先级频道；禁止写满内存盘。
+- **过期切片周期兜底（0.6.2 未发版）**：`segment_sweep_seconds` 默认 300 秒（0 关闭），启动先跑一次；只扫 HLS/DASH 输出；被 playlist/manifest 引用永不删；未引用且超过窗口才删；`init.mp4` 永不删；已停止频道的过期清单一并清；运行中不删清单；窗口 = `max(60, (list_size + delete_threshold) × segment_duration)` 秒。
+- **预览与雪碧图保留期（0.6.2 未发版）**：`preview.retention` 默认 6h（off/0 关闭），只删过期图片（按 mtime），非图片/子目录/软链不动；雪碧图每个扩展名永远保留最新一份；并入同一周期任务、各自异常隔离。
+- critical 仍不足：告警并按策略暂停低优先级频道；禁止写满内存盘。**准入**：可创建频道数 = `floor(挂载总量×90% / 单频道 maxBytes)`，创建超限 422，启动时暂停并说明原因。
 - 日志：按大小轮转、按年龄清理；与转码重启解耦，清理失败写事件。
-- 预览图/质量样本同样纳入配额与过期清理。
+- 限制：不检查 inode；`/proc/mounts` 依赖 Linux；95% 暂停按 `maxBytes` 估算；保护只识别任务行。
 
 ### 3.14 兼容模式（旧版绿色界面，迁移用）
 
@@ -300,10 +307,11 @@
 
 ### 4.7 存储与日志清理
 
-1. `StorageGuard` 每 5s 检查磁盘/tmpfs 使用率与 inode。
-2. 80% 预警、90% 触发热清理、95% 告警并暂停低优先级频道。
-3. 清理顺序：旧预览图 → 过期切片（保留当前 playlist 和最新切片）→ 旧日志/临时文件。
-4. 日志按大小轮转、按 7 天/500MB 清理；预览图按保留期清理；失败写事件。
+1. `StorageGuard` 每 5s 检查磁盘/tmpfs 使用率（**不检查 inode**）。
+2. 80% 预警、90% 跨频道清理未引用旧切片到 88%、95% 优先按优先级暂停低优先级频道，回落后自动恢复。
+3. 清理顺序：旧预览图 → 过期切片（保留当前 playlist 引用与最新切片、5s 内写入、`init.mp4`、雪碧图）→ 旧日志/临时文件。
+4. 日志按大小轮转、按 7 天/500MB 清理；预览图按保留期（默认 6h）清理、雪碧图每扩展名保留最新一份；失败写事件。
+5. 周期兜底：`cleanup.segments` 默认 300 秒一次（启动先跑一次），清理未被引用的过期切片与过期预览图；`segment_sweep_seconds=0` 只关切片兜底。
 
 ## 5. 功能与接口映射
 
