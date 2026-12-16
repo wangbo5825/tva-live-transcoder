@@ -551,17 +551,19 @@
     let inputs = [];
     let outputs = [];
     let profiles = [];
+    let mediaRoot = "";
     try {
       const init = initEl ? JSON.parse(initEl.textContent || "{}") : {};
       inputs = Array.isArray(init.inputs) && init.inputs.length ? init.inputs : [emptyInput()];
-      outputs = Array.isArray(init.outputs) && init.outputs.length ? init.outputs : [{ name: "hls", type: "hls", profile: "", target: "", segment: "2", list: "6" }];
+      outputs = Array.isArray(init.outputs) && init.outputs.length ? init.outputs : [{ name: "hls", type: "hls", profile: "", target: "", segment: "2", list: "6", deleteThreshold: "3" }];
       profiles = Array.isArray(init.profiles) ? init.profiles : [];
+      mediaRoot = String(init.media || "").replace(/\/+$/, "");
     } catch (e) {
       inputs = [emptyInput()];
-      outputs = [{ name: "hls", type: "hls", profile: "", target: "", segment: "2", list: "6" }];
+      outputs = [{ name: "hls", type: "hls", profile: "", target: "", segment: "2", list: "6", deleteThreshold: "3" }];
     }
     const INPUT_KEYS = ["kind", "url", "loop", "proto", "priority", "role", "format", "rtspTransport", "bufferSize", "timeout", "pattern", "size", "rate", "duration", "audio", "frequency", "timecode", "font"];
-    const OUTPUT_KEYS = ["name", "type", "profile", "target", "segment", "list"];
+    const OUTPUT_KEYS = ["name", "type", "profile", "target", "segment", "list", "deleteThreshold"];
     const typeOptions = (selected) => ["hls", "dash", "rtmp", "udp", "image2"]
       .map((t) => '<option value="' + t + '"' + (t === selected ? " selected" : "") + ">" + t + "</option>").join("");
     const inputTypeOptions = (selected) => [["url", "网络流 / 本地文件"], ["test", "测试信号"]]
@@ -640,6 +642,8 @@
         '<input type="number" data-field="segment" value="' + escapeHtml(row.segment || "2") + '"></div>' +
         '<div class="field"><label>列表长度</label>' +
         '<input type="number" data-field="list" value="' + escapeHtml(row.list || "6") + '"></div>' +
+        '<div class="field"><label>过期删除余量</label>' +
+        '<input type="number" data-field="deleteThreshold" min="0" max="100" value="' + escapeHtml(row.deleteThreshold === undefined || row.deleteThreshold === "" ? "3" : row.deleteThreshold) + '" title="列表之外再多保留几个切片后删除（默认 3）"></div>' +
         '</div>' +
         (outputs.length > 1 ? '<button type="button" class="btn btn-sm btn-danger" data-wiz-remove="output" data-index="' + i + '">移除</button>' : "") +
         "</div>")).join("");
@@ -703,6 +707,7 @@
         }
         if (row.segment) lines.push("#outputs." + i + ".segment " + row.segment);
         if (row.list) lines.push("#outputs." + i + ".list " + row.list);
+        if (row.deleteThreshold !== undefined && row.deleteThreshold !== "") lines.push("#outputs." + i + ".deleteThreshold " + row.deleteThreshold);
       });
       if (raw) raw.value = lines.join("\n") + "\n";
     };
@@ -760,10 +765,34 @@
     bindRowEvents(inputsBox, inputs, INPUT_KEYS);
     bindRowEvents(outputsBox, outputs, OUTPUT_KEYS);
 
+    // W65：新建频道时默认输出路径跟随频道名（<媒体根目录>/hls/<频道名>）；用户手改过 target 后不再覆盖。
+    let autoTargetName = "new-channel";
+    const autoTargetFor = (name) => (mediaRoot ? mediaRoot + "/hls/" + (name || "new-channel") : "");
+    const syncAutoTarget = (name) => {
+      if (!mediaRoot || !wizardNameInput || wizardNameInput.readOnly) return;
+      const prev = autoTargetFor(autoTargetName);
+      const next = autoTargetFor(name);
+      let changed = false;
+      outputs.forEach((o, i) => {
+        const cur = String(o.target || "");
+        if (cur === "" || cur === prev) {
+          o.target = next;
+          const input = outputsBox ? outputsBox.querySelector('[data-output-row="' + i + '"] [data-field="target"]') : null;
+          if (input) input.value = next;
+          changed = true;
+        }
+      });
+      autoTargetName = name || "new-channel";
+      if (changed) buildRaw();
+    };
+    if (wizardNameInput && !wizardNameInput.readOnly) {
+      wizardNameInput.addEventListener("input", () => syncAutoTarget(String(wizardNameInput.value || "").trim()));
+    }
+
     // 增删行。
     const addRow = (kind) => {
       if (kind === "input") inputs.push(emptyInput());
-      else outputs.push({ name: "hls", type: "hls", profile: "", target: "", segment: "2", list: "6" });
+      else outputs.push({ name: "hls", type: "hls", profile: "", target: "", segment: "2", list: "6", deleteThreshold: "3" });
       refresh();
     };
     const removeRow = (kind, index) => {

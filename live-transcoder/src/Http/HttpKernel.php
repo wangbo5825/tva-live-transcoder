@@ -345,7 +345,12 @@ final class HttpKernel
 
         if ($path === '/legacy/add') {
             if ($method === 'GET') {
-                $template = "#type transcode\n#enabled false\n#inputs.0.url rtsp://127.0.0.1/live/new-channel\n#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /data/streaming/live-transcoder/new-channel\n";
+                // W65：新建模板的默认输出目录跟随配置的媒体根目录（paths.media）。
+                $media = rtrim((string)($this->config['paths']['media'] ?? ''), '/\\');
+                $defaultTarget = $media !== '' ? $media . '/hls/new-channel' : '';
+                $template = "#type transcode\n#enabled false\n#inputs.0.url rtsp://127.0.0.1/live/new-channel\n"
+                    . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+                    . ($defaultTarget !== '' ? "#outputs.0.path {$defaultTarget}\n" : '');
                 $this->htmlResponse(LegacyView::addForm('', '', $template, $ctx));
                 return;
             }
@@ -2723,6 +2728,7 @@ final class HttpKernel
             'online' => $this->daemonOnline(),
             'crumb' => '',
             'sub' => '',
+            'media' => (string)($this->config['paths']['media'] ?? ''),
             'profiles' => $profiles,
             'navItems' => $this->extensions?->navItems() ?? [],
             'caps' => $this->extensions?->capabilityStates() ?? \Streaming\Kernel\CapabilityCatalog::states(),

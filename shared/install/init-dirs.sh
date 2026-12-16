@@ -11,7 +11,7 @@
 #
 # 用法：
 #   ./init-dirs.sh --subsystem live-transcoder --prefix /opt/streaming2026/live-transcoder
-#   ./init-dirs.sh --subsystem live-transcoder --prefix ... --data-dir /data/streaming/live-transcoder
+#   ./init-dirs.sh --subsystem live-transcoder --prefix ... --data-dir <独立数据盘上的目录>
 #   ./init-dirs.sh --subsystem live-transcoder --prefix ... --check
 #
 # 退出码：0 成功/满足；1 失败或不满足；2 参数错误

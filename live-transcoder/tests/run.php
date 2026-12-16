@@ -331,7 +331,14 @@ try {
     check(count($plan->processes) === 1, 'plan process count');
     $argv = $plan->processes[0]->argv;
     check(in_array('-f', $argv, true) && in_array('hls', $argv, true), 'plan hls args');
-    check(in_array('append_list+omit_endlist', $argv, true), 'plan hls continuity');
+    check(in_array('append_list+omit_endlist+delete_segments', $argv, true), 'plan hls continuity');
+    // W65：过期切片自动删除（默认开启），列表之外多留 deleteThreshold（默认 3）个片段。
+    $delThresholdAt = array_search('-hls_delete_threshold', $argv, true);
+    check(
+        $delThresholdAt !== false && (string)($argv[$delThresholdAt + 1] ?? '') === '3',
+        'w65 hls delete threshold default 3',
+        $delThresholdAt === false ? 'missing' : (string)($argv[$delThresholdAt + 1] ?? '')
+    );
     $hasSegmentPattern = false;
     foreach ($argv as $arg) {
         if (is_string($arg) && str_contains($arg, '%06d.ts')) {
@@ -3365,11 +3372,12 @@ TV;
     check(
         $hlsTail === [
             '-f', 'hls', '-hls_time', '2', '-hls_list_size', '6',
-            '-hls_flags', 'append_list+omit_endlist',
+            '-hls_flags', 'append_list+omit_endlist+delete_segments',
+            '-hls_delete_threshold', '3',
             '-hls_start_number_source', 'epoch',
             '-hls_segment_filename', $tmp . '/w38-hls/%06d.ts', $tmp . '/w38-hls/playlist.m3u8',
         ],
-        'w38 default hls argv byte-identical',
+        'w65 default hls argv has delete_segments and threshold',
         implode(' ', $hlsTail)
     );
 
@@ -3380,12 +3388,13 @@ TV;
     check(
         $fmp4Tail === [
             '-f', 'hls', '-hls_time', '2', '-hls_list_size', '6',
-            '-hls_flags', 'append_list+omit_endlist',
+            '-hls_flags', 'append_list+omit_endlist+delete_segments',
+            '-hls_delete_threshold', '3',
             '-hls_start_number_source', 'epoch',
             '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', 'init.mp4',
             '-hls_segment_filename', $tmp . '/w38-hls/%06d.m4s', $tmp . '/w38-hls/playlist.m3u8',
         ],
-        'w38 fmp4 hls argv',
+        'w65 fmp4 hls argv has delete_segments',
         implode(' ', $fmp4Tail)
     );
 
@@ -5015,6 +5024,127 @@ TV;
         );
         @exec('bash ' . escapeshellarg($w64Prefix . '/bin/status.sh') . ' 2>&1', $w64StOut2, $w64StRc2);
         check($w64StRc2 !== 0, 'w64 status.sh reports stopped after stop');
+    }
+
+    // W65：HLS 过期切片删除（delete_segments + outputs[].deleteThreshold）与默认输出目录跟随 paths.media。
+    $w65Base = "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+        . "#inputs.0.test.timecode false\n#outputs.0.name hls\n#outputs.0.type hls\n"
+        . "#outputs.0.profile h264-360\n#outputs.0.path {$tmp}/w65-hls\n#outputs.0.segment 2\n#outputs.0.list 6\n";
+    $w65Argv = $planner->plan($loader->loadString($w65Base, 'w65a'), $context)->processes[0]->argv;
+    $w65FlagsAt = array_search('-hls_flags', $w65Argv, true);
+    check(
+        $w65FlagsAt !== false && (string)($w65Argv[$w65FlagsAt + 1] ?? '') === 'append_list+omit_endlist+delete_segments',
+        'w65 hls flags include delete_segments'
+    );
+    $w65ThAt = array_search('-hls_delete_threshold', $w65Argv, true);
+    check(
+        $w65ThAt !== false && (string)($w65Argv[$w65ThAt + 1] ?? '') === '3',
+        'w65 hls delete threshold default is 3',
+        $w65ThAt === false ? 'missing' : (string)($w65Argv[$w65ThAt + 1] ?? '')
+    );
+    $w65CustomArgv = $planner->plan(
+        $loader->loadString($w65Base . "#outputs.0.deleteThreshold 7\n", 'w65b'),
+        $context
+    )->processes[0]->argv;
+    $w65CustomAt = array_search('-hls_delete_threshold', $w65CustomArgv, true);
+    check(
+        $w65CustomAt !== false && (string)($w65CustomArgv[$w65CustomAt + 1] ?? '') === '7',
+        'w65 hls delete threshold configurable'
+    );
+    $w65BadError = '';
+    try {
+        $planner->plan($loader->loadString($w65Base . "#outputs.0.deleteThreshold 200\n", 'w65bad'), $context);
+    } catch (\Throwable $e) {
+        $w65BadError = $e->getMessage();
+    }
+    check(str_contains($w65BadError, 'deleteThreshold'), 'w65 invalid deleteThreshold rejected', $w65BadError);
+    // ABR 分支同样带 delete_segments/threshold。
+    $w65AbrRaw = $w65Base
+        . "#outputs.0.abr.enabled true\n#outputs.0.abr.renditions.0.profile h264-720\n"
+        . "#outputs.0.abr.renditions.1.profile h264-360\n";
+    $w65AbrArgv = $planner->plan($loader->loadString($w65AbrRaw, 'w65abr'), $context)->processes[0]->argv;
+    $w65AbrFlags = array_search('-hls_flags', $w65AbrArgv, true);
+    $w65AbrTh = array_search('-hls_delete_threshold', $w65AbrArgv, true);
+    check(
+        $w65AbrFlags !== false && (string)($w65AbrArgv[$w65AbrFlags + 1] ?? '') === 'append_list+omit_endlist+delete_segments'
+            && $w65AbrTh !== false && (string)($w65AbrArgv[$w65AbrTh + 1] ?? '') === '3',
+        'w65 abr hls flags include delete_segments'
+    );
+    // 默认输出目录跟随配置的媒体根目录（paths.media），不再写死 /data/streaming。
+    $w65Config = require $root . '/config/app.php';
+    check(
+        ($w65Config['paths']['media'] ?? '') === $root . '/var/media',
+        'w65 default media path is under prefix',
+        (string)($w65Config['paths']['media'] ?? '')
+    );
+    $w65Media = $tmp . '/media-root';
+    $w65NewHtml = \Streaming\Http\View::newChannel(['csrf' => 'c', 'user' => 'admin', 'online' => true, 'media' => $w65Media]);
+    check(
+        str_contains($w65NewHtml, $w65Media . '/hls/new-channel'),
+        'w65 new channel default output follows paths.media'
+    );
+    check(!str_contains($w65NewHtml, '/data/streaming'), 'w65 new channel default has no /data/streaming');
+    check(
+        str_contains(
+            $w65NewHtml,
+            '"media":' . (string)json_encode($w65Media, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP)
+        ),
+        'w65 wizard init carries media root'
+    );
+    $w65NoMediaHtml = \Streaming\Http\View::newChannel(['csrf' => 'c', 'user' => 'admin', 'online' => true]);
+    check(!str_contains($w65NoMediaHtml, '/data/streaming'), 'w65 new channel without media has no /data/streaming');
+    $w65HttpSrc = (string)@file_get_contents($root . '/src/Http/HttpKernel.php');
+    $w65ViewSrc = (string)@file_get_contents($root . '/src/Http/View.php');
+    check(
+        !str_contains($w65HttpSrc, '/data/streaming') && !str_contains($w65ViewSrc, '/data/streaming'),
+        'w65 no hardcoded /data/streaming in kernel/view'
+    );
+    check(
+        str_contains($w65HttpSrc, "paths']['media']") && str_contains($w65ViewSrc, "media"),
+        'w65 default output derives from configured media path'
+    );
+    // 用户自定义输出目录仍然生效（不被默认值覆盖）。
+    $w65CustomPath = $tmp . '/w65-custom-out';
+    $w65CustomPathArgv = $planner->plan(
+        $loader->loadString(
+            preg_replace('~^#outputs\.0\.path .*$~m', '#outputs.0.path ' . $w65CustomPath, $w65Base) ?: $w65Base,
+            'w65c'
+        ),
+        $context
+    )->processes[0]->argv;
+    check(
+        in_array($w65CustomPath . '/playlist.m3u8', $w65CustomPathArgv, true)
+            && in_array($w65CustomPath . '/%06d.ts', $w65CustomPathArgv, true),
+        'w65 custom output path still honored'
+    );
+    if (DIRECTORY_SEPARATOR === '/' && is_executable('/usr/bin/ffmpeg')) {
+        // 真跑：list_size=3、deleteThreshold=2 → 磁盘上应稳定在 5 个切片附近，playlist 只引用现存切片。
+        $w65Dir = $tmp . '/w65-real';
+        @mkdir($w65Dir, 0700, true);
+        $w65Cmd = '/usr/bin/ffmpeg -hide_banner -loglevel error -y -re -f lavfi -i testsrc2=size=320x180:rate=25 '
+            . '-c:v libx264 -preset ultrafast -g 25 -pix_fmt yuv420p '
+            . '-f hls -hls_time 1 -hls_list_size 3 -hls_flags append_list+omit_endlist+delete_segments '
+            . '-hls_delete_threshold 2 -hls_start_number_source epoch '
+            . '-hls_segment_filename ' . escapeshellarg($w65Dir . '/%06d.ts') . ' '
+            . escapeshellarg($w65Dir . '/playlist.m3u8');
+        @exec('bash -c ' . escapeshellarg($w65Cmd . ' >/dev/null 2>&1 & pid=$!; sleep 9; kill -TERM $pid 2>/dev/null; wait $pid 2>/dev/null'));
+        $w65Files = glob($w65Dir . '/*.ts') ?: [];
+        $w65Count = count($w65Files);
+        check($w65Count >= 3 && $w65Count <= 6, 'w65 real hls deletes expired segments', 'count=' . $w65Count);
+        $w65Playlist = (string)@file_get_contents($w65Dir . '/playlist.m3u8');
+        preg_match_all('/[0-9]+\.ts/', $w65Playlist, $w65Refs);
+        $w65Missing = [];
+        foreach ($w65Refs[0] ?? [] as $w65Seg) {
+            if (!is_file($w65Dir . '/' . $w65Seg)) {
+                $w65Missing[] = $w65Seg;
+            }
+        }
+        check(count($w65Refs[0] ?? []) >= 1 && $w65Missing === [], 'w65 playlist segments exist after cleanup', implode(',', $w65Missing));
+        $w65Probe = trim((string)@shell_exec(
+            '/usr/bin/ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height -of csv=p=0 '
+            . escapeshellarg($w65Dir . '/playlist.m3u8') . ' 2>/dev/null'
+        ));
+        check(str_starts_with($w65Probe, 'h264'), 'w65 playlist ffprobe parses after cleanup', $w65Probe);
     }
 
     // W55（0.6.1）：multi-pass 稳定性 —— pass1 必须与 pass2 用同一套输出流，

@@ -772,7 +772,7 @@ final class Plugin implements PluginInterface
                 continue;
             }
             $this->rejectUnknownKeys($item, [
-                'name', 'type', 'profile', 'path', 'url', 'target', 'segment', 'list', 'map', 'abr',
+                'name', 'type', 'profile', 'path', 'url', 'target', 'segment', 'list', 'map', 'abr', 'deleteThreshold',
             ], "outputs.{$index}", $errors);
             $type = strtolower((string)($item['type'] ?? ''));
             if (!in_array($type, $allowed, true)) {
@@ -801,6 +801,18 @@ final class Plugin implements PluginInterface
             }
             $segment = max(1, (int)($item['segment'] ?? 2));
             $list = max(1, (int)($item['list'] ?? 6));
+            // W65：HLS 过期切片删除余量（-hls_delete_threshold）：列表之外再多留几个片段，
+            // 避免播放端正在拉的段被提前删掉。保留窗口 ≈ list + deleteThreshold。
+            $deleteThreshold = 3;
+            $rawDeleteThreshold = $item['deleteThreshold'] ?? null;
+            if ($rawDeleteThreshold !== null && $rawDeleteThreshold !== '') {
+                $deleteText = is_int($rawDeleteThreshold) ? (string)$rawDeleteThreshold : trim((string)$rawDeleteThreshold);
+                if (ctype_digit($deleteText) !== true || (int)$deleteText > 100) {
+                    $errors[] = "outputs.{$index}.deleteThreshold 需为 0-100 的整数（默认 3）";
+                } else {
+                    $deleteThreshold = (int)$deleteText;
+                }
+            }
             $outputs[] = [
                 'name' => $name,
                 'type' => $type,
@@ -810,6 +822,7 @@ final class Plugin implements PluginInterface
                 'target' => $target,
                 'segment' => $segment,
                 'list' => $list,
+                'deleteThreshold' => $deleteThreshold,
                 'map' => trim((string)($item['map'] ?? '')),
                 'options' => is_array($item['options'] ?? null) ? $item['options'] : [],
                 'abr' => $abr,
@@ -916,7 +929,10 @@ final class Plugin implements PluginInterface
         $argv[] = '-hls_list_size';
         $argv[] = (string)$output['list'];
         $argv[] = '-hls_flags';
-        $argv[] = 'append_list+omit_endlist';
+        // W65：过期切片自动删除；列表之外多留 deleteThreshold 个，避免播放端正在拉的段被删。
+        $argv[] = 'append_list+omit_endlist+delete_segments';
+        $argv[] = '-hls_delete_threshold';
+        $argv[] = (string)max(0, (int)($output['deleteThreshold'] ?? 3));
         $argv[] = '-hls_start_number_source';
         $argv[] = 'epoch';
         $fmp4 = strtolower((string)($output['segmentType'] ?? 'mpegts')) === 'fmp4';
@@ -1542,7 +1558,10 @@ final class Plugin implements PluginInterface
         $argv[] = '-hls_list_size';
         $argv[] = (string)$output['list'];
         $argv[] = '-hls_flags';
-        $argv[] = 'append_list+omit_endlist';
+        // W65：ABR 与单路一致的过期切片删除策略。
+        $argv[] = 'append_list+omit_endlist+delete_segments';
+        $argv[] = '-hls_delete_threshold';
+        $argv[] = (string)max(0, (int)($output['deleteThreshold'] ?? 3));
         $argv[] = '-hls_start_number_source';
         $argv[] = 'epoch';
         if ($fmp4) {
@@ -1736,7 +1755,9 @@ final class Plugin implements PluginInterface
                 'f=hls',
                 'hls_time=' . (int)$output['segment'],
                 'hls_list_size=' . (int)$output['list'],
-                'hls_flags=append_list+omit_endlist',
+                // W65：tee 分支同样删除过期切片；tee 选项用冒号分隔，整数选项直接内联。
+                'hls_flags=append_list+omit_endlist+delete_segments',
+                'hls_delete_threshold=' . max(0, (int)($output['deleteThreshold'] ?? 3)),
                 'hls_start_number_source=epoch',
                 'hls_segment_filename=' . $dir . '/%06d.ts',
             ];

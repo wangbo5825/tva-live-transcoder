@@ -427,14 +427,19 @@ final class View
      */
     public static function newChannel(array $ctx): string
     {
+        // W65：默认输出目录从配置的媒体根目录（paths.media）派生，不再写死固定盘路径。
+        $media = rtrim((string)($ctx['media'] ?? ''), '/\\');
+        $defaultTarget = $media !== '' ? $media . '/hls/new-channel' : '';
         $values = [
             'channel' => '', 'type' => 'transcode', 'enabled' => 'false', 'desc' => '',
             'channel_id' => '',
             'inputs' => [['url' => 'rtsp://127.0.0.1/live/new-channel', 'proto' => 'auto', 'priority' => '10']],
             'outputs' => [['name' => 'hls', 'type' => 'hls', 'profile' => 'h264-720',
-                'target' => '/data/streaming/live-transcoder/new-channel', 'segment' => '2', 'list' => '6']],
+                'target' => $defaultTarget, 'segment' => '2', 'list' => '6', 'deleteThreshold' => '3']],
         ];
-        $template = "#type transcode\n#enabled false\n#inputs.0.url rtsp://127.0.0.1/live/new-channel\n#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.path /data/streaming/live-transcoder/new-channel\n";
+        $template = "#type transcode\n#enabled false\n#inputs.0.url rtsp://127.0.0.1/live/new-channel\n"
+            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+            . ($defaultTarget !== '' ? "#outputs.0.path {$defaultTarget}\n" : '');
         return self::layout('新建频道', 'channels', self::wizard('new', $values, $template, '', $ctx),
             $ctx + ['crumb' => '频道 / 新建', 'sub' => '新建与预检']);
     }
@@ -546,6 +551,7 @@ final class View
                 'target' => (string)($row['path'] ?? ($row['url'] ?? '')),
                 'segment' => (string)($row['segment'] ?? '2'),
                 'list' => (string)($row['list'] ?? '6'),
+                'deleteThreshold' => (string)($row['deleteThreshold'] ?? '3'),
             ];
         }
         if ($inList === []) {
@@ -556,7 +562,7 @@ final class View
             ];
         }
         if ($outList === []) {
-            $outList[] = ['name' => 'hls', 'type' => 'hls', 'profile' => '', 'target' => '', 'segment' => '2', 'list' => '6'];
+            $outList[] = ['name' => 'hls', 'type' => 'hls', 'profile' => '', 'target' => '', 'segment' => '2', 'list' => '6', 'deleteThreshold' => '3'];
         }
 
         $enabled = $map['enabled'] ?? 'false';
@@ -592,10 +598,11 @@ final class View
                 $profiles[] = ['name' => (string)$profile['name'], 'latest' => (int)($profile['latest'] ?? 0)];
             }
         }
+        $media = rtrim((string)($ctx['media'] ?? ''), '/\\');
         $init = json_encode(
-            ['inputs' => $v['inputs'], 'outputs' => $v['outputs'], 'profiles' => $profiles],
+            ['inputs' => $v['inputs'], 'outputs' => $v['outputs'], 'profiles' => $profiles, 'media' => $media],
             JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP
-        ) ?: '{"inputs":[],"outputs":[],"profiles":[]}';
+        ) ?: '{"inputs":[],"outputs":[],"profiles":[],"media":""}';
 
         return '
 <div class="page-head">

@@ -50,7 +50,7 @@
 - 升级备份固定落在 `var/backup/upgrade-<YYYYmmdd-HHMMSS>/`：状态库快照、`config.tar.gz`、`code.tar.gz`、`manifest.json`。
 - 升级只替换 `bin/`、`src/`、`public/`、`shared/`；`config/` 与 `var/` 原地不动，包内 `config/` 只补新增文件，绝不覆盖已有用户配置。
 
-- 媒体输出目录由子系统配置指向独立数据盘（如 `/data/streaming/<subsystem>`）。
+- 媒体输出目录默认在 `<prefix>/var/media`；频道输出里可改到独立数据盘上的目录。
 - 子系统之间不共享 `config/`、`var/`、SQLite。
 - 目录默认 `root:root`：`config/`、`var/` 为 `0700`，`bin/`、`src/` 为 `0755`，`htdocs/` 按站点需要 `0755`。
 - `init-dirs.sh` 负责创建目录并设置上述归属与权限，不以非 root 用户运行。
