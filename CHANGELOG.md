@@ -73,7 +73,7 @@ verification. No other feature changes.
 
 ### Package
 
-- `live-transcoder-0.6.1-linux-x86_64.tar.gz` — 285,246 bytes, 133 entries,
+- `live-transcoder-0.6.1-linux-x86_64.tar.gz` — 285,403 bytes, 133 entries,
   sha256 `f32262631668309cc7d4df0d8de5f0438aade015696c93c983b7a0af1f9bf251`, tag `v0.6.1`.
   `MANIFEST` reports `edition: standard`, `files: 111`.
 - The package includes `LICENSE` (Apache License 2.0) and `NOTICE`, and the installer deploys
