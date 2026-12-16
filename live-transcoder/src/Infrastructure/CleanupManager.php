@@ -36,41 +36,153 @@ final class CleanupManager
         return $seconds > 0 ? $seconds : 0;
     }
 
+    /** W67：预览/缩略图定期清理只处理的图片扩展名（其它文件一律不动）。 */
+    public const PREVIEW_IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'];
+
     /**
-     * @return array{deleted:int,bytes:int}
+     * 兼容旧入口：等价于 sweepPreviews()（W67 起按图片白名单清理，并保护雪碧图最新一份）。
+     *
+     * @return array{checked:int,deleted:int,bytes:int,channels:list<string>}
      */
     public function cleanupPreviews(?int $now = null): array
     {
+        return $this->sweepPreviews($now);
+    }
+
+    /**
+     * W67：预览/缩略图与雪碧图定期清理（与 W66 的过期切片兜底清理同一个周期任务调用）。
+     *
+     * 规则：
+     * - 目录：output_kind=preview 的 output_target，以及 hls/dash 输出目录下的 preview/ 子目录（同目录去重）；
+     * - 保留期：任务的 preview_retention（秒，来自 preview.retention；0/off 关闭该频道清理），同目录取最大非零值；
+     * - 只删 preview 目录顶层的图片文件（jpg/jpeg/png/webp/bmp/gif），且 mtime < now - retention；
+     *   非图片文件、子目录、符号链接不动；不递归到 preview 之外；
+     * - 雪碧图产物（文件名以 sprite 开头）：每个扩展名永远保留最新一份（UI/API 引用的当前产物，可能正被刷新写入），
+     *   只有同一扩展名存在多份时才按 retention 清掉较旧的份；
+     * - 实际删除才写 storage.preview_sweep 事件（频道 + deleted/bytes/retention）。
+     *
+     * @return array{checked:int,deleted:int,bytes:int,channels:list<string>}
+     */
+    public function sweepPreviews(?int $now = null): array
+    {
         $now ??= time();
+        $checked = 0;
         $deleted = 0;
         $bytes = 0;
+        $channels = [];
 
+        // 汇总预览目录：dir => ['retention' => 秒, 'channel' => 频道, 'task' => 任务 id]
+        $dirs = [];
         foreach ($this->store->listTasks() as $task) {
-            if ((string)($task['output_kind'] ?? '') !== 'preview') {
+            $kind = strtolower((string)($task['output_kind'] ?? ''));
+            $target = rtrim((string)($task['output_target'] ?? ''), '/\\');
+            if ($target === '') {
                 continue;
             }
-            $dir = (string)($task['output_target'] ?? '');
-            $retention = (int)($task['preview_retention'] ?? 0);
-            if ($dir === '' || $retention <= 0 || !is_dir($dir)) {
+            if ($kind === 'preview') {
+                $dir = $target;
+            } elseif (in_array($kind, ['hls', 'dash'], true)) {
+                $dir = $target . DIRECTORY_SEPARATOR . 'preview';
+            } else {
                 continue;
             }
-            $cutoff = $now - $retention;
-            foreach (glob(rtrim($dir, '/\\') . '/*') ?: [] as $file) {
-                if (!is_file($file)) {
-                    continue;
-                }
-                $mtime = @filemtime($file) ?: 0;
-                if ($mtime > 0 && $mtime < $cutoff) {
-                    $size = @filesize($file) ?: 0;
-                    if (@unlink($file)) {
-                        $deleted++;
-                        $bytes += $size;
-                    }
-                }
+            if (!is_dir($dir)) {
+                continue;
+            }
+            $retention = max(0, (int)($task['preview_retention'] ?? 0));
+            if (!isset($dirs[$dir])) {
+                $dirs[$dir] = [
+                    'retention' => $retention,
+                    'channel' => (string)($task['channel'] ?? ''),
+                    'task' => (string)($task['id'] ?? ''),
+                ];
+            } elseif ($retention > $dirs[$dir]['retention']) {
+                $dirs[$dir]['retention'] = $retention;
             }
         }
 
-        return ['deleted' => $deleted, 'bytes' => $bytes];
+        foreach ($dirs as $dir => $meta) {
+            $checked++;
+            $retention = (int)$meta['retention'];
+            if ($retention <= 0) {
+                continue; // preview.retention=off/0：不清理该频道
+            }
+            $cutoff = $now - $retention;
+            $images = [];
+            $sprites = [];
+            foreach (glob(rtrim($dir, '/\\') . '/*') ?: [] as $file) {
+                if (!is_file($file) || is_link($file)) {
+                    continue;
+                }
+                $base = basename($file);
+                if (preg_match('/^sprite[^\/\\\\]*$/i', $base) === 1) {
+                    $sprites[] = $file;
+                    continue;
+                }
+                $ext = strtolower((string)pathinfo($base, PATHINFO_EXTENSION));
+                if (in_array($ext, self::PREVIEW_IMAGE_EXTENSIONS, true)) {
+                    $images[] = $file;
+                }
+            }
+
+            $removed = 0;
+            $removedBytes = 0;
+            // 雪碧图：每个扩展名保留最新一份（不删），仅清理同扩展名的较旧份（且超过 retention）。
+            $newestSprite = [];
+            foreach ($sprites as $file) {
+                $ext = strtolower((string)pathinfo($file, PATHINFO_EXTENSION));
+                $mtime = @filemtime($file) ?: 0;
+                if (!isset($newestSprite[$ext]) || $mtime > $newestSprite[$ext]['mtime']) {
+                    $newestSprite[$ext] = ['file' => $file, 'mtime' => $mtime];
+                }
+            }
+            foreach ($sprites as $file) {
+                $ext = strtolower((string)pathinfo($file, PATHINFO_EXTENSION));
+                if (($newestSprite[$ext]['file'] ?? '') === $file) {
+                    continue;
+                }
+                $mtime = @filemtime($file) ?: 0;
+                if ($mtime > $cutoff) {
+                    continue;
+                }
+                $size = @filesize($file) ?: 0;
+                if (@unlink($file)) {
+                    $removed++;
+                    $removedBytes += $size;
+                }
+            }
+            foreach ($images as $file) {
+                $mtime = @filemtime($file) ?: 0;
+                if ($mtime === false || $mtime > $cutoff) {
+                    continue;
+                }
+                $size = @filesize($file) ?: 0;
+                if (@unlink($file)) {
+                    $removed++;
+                    $removedBytes += $size;
+                }
+            }
+            if ($removed === 0) {
+                continue;
+            }
+            $deleted += $removed;
+            $bytes += $removedBytes;
+            $channel = (string)$meta['channel'];
+            if ($channel !== '' && !in_array($channel, $channels, true)) {
+                $channels[] = $channel;
+            }
+            $this->store->addEvent(
+                (string)$meta['task'],
+                $channel,
+                'storage.preview_sweep',
+                null,
+                null,
+                'preview_sweep',
+                sprintf('deleted=%d bytes=%d retention=%ds', $removed, $removedBytes, $retention)
+            );
+        }
+
+        return ['checked' => $checked, 'deleted' => $deleted, 'bytes' => $bytes, 'channels' => $channels];
     }
 
     /**

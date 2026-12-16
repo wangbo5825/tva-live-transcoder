@@ -27,7 +27,7 @@ final class Schema
             new ConfigField('quality.interval', 'string', '300s', false, null, null, null, '/^\d+[smhd]$/', '质量检查间隔', 'quality'),
             new ConfigField('preview.enabled', 'bool', false, false, null, null, null, null, '预览图', 'preview'),
             new ConfigField('preview.interval', 'string', '60s', false, null, null, null, '/^\d+[smhd]$/', '预览间隔', 'preview'),
-            new ConfigField('preview.retention', 'string', '6h', false, null, null, null, '/^\d+[smhd]$/', '预览保留', 'preview'),
+            new ConfigField('preview.retention', 'string', '6h', false, null, null, null, '/^(off|0|\d+[smhd])$/', '预览保留', 'preview'),
             new ConfigField('preview.size', 'string', '320x180', false, null, null, null, '/^\d+x\d+$/', '预览尺寸', 'preview'),
             new ConfigField('preview.format', 'enum', 'jpg', false, ['jpg', 'png', 'webp'], null, null, null, '预览格式', 'preview'),
             new ConfigField('storage.type', 'enum', 'disk', false, ['disk', 'tmpfs'], null, null, null, '存储类型', 'storage'),

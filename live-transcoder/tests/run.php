@@ -5346,6 +5346,170 @@ TV;
         'w66 hls plan carries list/threshold labels for sweep window'
     );
 
+    // W67：预览/缩略图/雪碧图定期清理（CleanupManager::sweepPreviews，与 W66 同一周期任务）。
+    $w67Base = "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+        . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n"
+        . "#outputs.0.path {$tmp}/w67-hls\n#preview.enabled true\n";
+    $w67Plan = $planner->plan($loader->loadString($w67Base, 'w67a'), $context);
+    $w67Preview = null;
+    foreach ($w67Plan->processes as $w67P) {
+        if ($w67P->role === 'preview') {
+            $w67Preview = $w67P;
+        }
+    }
+    check(
+        ($w67Preview?->labels['previewRetention'] ?? '') === '21600'
+            && ($w67Plan->processes[0]->labels['previewRetention'] ?? '') === '21600',
+        'w67 preview retention default 6h on preview and main labels'
+    );
+    check(
+        $w67Plan->todos() === [] || !in_array('todo.preview_retention', array_column($w67Plan->todos(), 'code'), true),
+        'w67 preview retention todo removed from plan'
+    );
+    $w67Plugin = (string)@file_get_contents($root . '/src/Plugin/Transcode/Plugin.php');
+    check(!str_contains($w67Plugin, 'todo.preview_retention'), 'w67 todo.preview_retention removed from source');
+    $w67OffPlan = $planner->plan($loader->loadString($w67Base . "#preview.retention off\n", 'w67b'), $context);
+    $w67OffLocal = null;
+    foreach ($w67OffPlan->processes as $w67P) {
+        if ($w67P->role === 'preview') {
+            $w67OffLocal = $w67P;
+        }
+    }
+    check(
+        ($w67OffLocal?->labels['previewRetention'] ?? '') === '0'
+            && ($w67OffPlan->processes[0]->labels['previewRetention'] ?? '') === '0',
+        'w67 preview.retention off disables cleanup (label 0)'
+    );
+    $w67ShortPlan = $planner->plan($loader->loadString($w67Base . "#preview.retention 30s\n", 'w67c'), $context);
+    $w67ShortLocal = null;
+    foreach ($w67ShortPlan->processes as $w67P) {
+        if ($w67P->role === 'preview') {
+            $w67ShortLocal = $w67P;
+        }
+    }
+    check(($w67ShortLocal?->labels['previewRetention'] ?? '') === '30', 'w67 preview retention 30s parsed');
+
+    $w67Store = StateStore::open($tmp . '/w67.sqlite');
+    $w67Cleanup = new \Streaming\Infrastructure\CleanupManager($w67Store);
+    $w67Dir = $tmp . '/w67-preview';
+    @mkdir($w67Dir . '/sub', 0700, true);
+    $w67OldNames = ['20260101000001.jpg', '20260101000002.jpg', '20260101000003.jpg', '20260101000004.jpg', '20260101000005.jpg'];
+    foreach ($w67OldNames as $w67Name) {
+        file_put_contents($w67Dir . '/' . $w67Name, str_repeat('o', 100));
+        @touch($w67Dir . '/' . $w67Name, time() - 7200);
+    }
+    file_put_contents($w67Dir . '/20260101010001.jpg', str_repeat('n', 100));
+    file_put_contents($w67Dir . '/20260101010002.png', str_repeat('n', 100));
+    file_put_contents($w67Dir . '/sprite.jpg', 'sprite-img');
+    @touch($w67Dir . '/sprite.jpg', time() - 7200);
+    file_put_contents($w67Dir . '/sprite.json', 'sprite-json');
+    @touch($w67Dir . '/sprite.json', time() - 7200);
+    file_put_contents($w67Dir . '/notes.txt', 'keep');
+    @touch($w67Dir . '/notes.txt', time() - 7200);
+    file_put_contents($w67Dir . '/sub/old.jpg', 'sub');
+    @touch($w67Dir . '/sub/old.jpg', time() - 7200);
+    $w67Store->upsertTask('w67:preview', 'w67', 'preview', 'on', 'h');
+    $w67Store->updateTask('w67:preview', [
+        'state' => 'RUNNING', 'output_kind' => 'preview', 'output_target' => $w67Dir, 'preview_retention' => 3600,
+    ]);
+    $w67Swept = $w67Cleanup->sweepPreviews();
+    $w67Left = [];
+    foreach ($w67OldNames as $w67Name) {
+        if (is_file($w67Dir . '/' . $w67Name)) {
+            $w67Left[] = $w67Name;
+        }
+    }
+    check(
+        $w67Swept['deleted'] === 5 && $w67Left === [],
+        'w67 preview sweep deletes expired images only',
+        'deleted=' . $w67Swept['deleted'] . ' left=' . implode(',', $w67Left)
+    );
+    check(
+        is_file($w67Dir . '/20260101010001.jpg') && is_file($w67Dir . '/20260101010002.png'),
+        'w67 preview sweep keeps fresh images'
+    );
+    check(
+        is_file($w67Dir . '/sprite.jpg') && is_file($w67Dir . '/sprite.json'),
+        'w67 preview sweep keeps current sprite pair even when old'
+    );
+    check(
+        is_file($w67Dir . '/notes.txt') && is_file($w67Dir . '/sub/old.jpg'),
+        'w67 preview sweep keeps non-images and subdirs'
+    );
+    $w67Events = array_values(array_filter(
+        $w67Store->listEvents('w67', 50),
+        static fn (array $e): bool => (string)($e['kind'] ?? '') === 'storage.preview_sweep'
+    ));
+    check(
+        count($w67Events) === 1
+            && str_contains((string)($w67Events[0]['detail'] ?? ''), 'deleted=5')
+            && str_contains((string)($w67Events[0]['detail'] ?? ''), 'retention=3600s'),
+        'w67 storage.preview_sweep event recorded',
+        (string)($w67Events[0]['detail'] ?? '')
+    );
+    check($w67Cleanup->sweepPreviews()['deleted'] === 0, 'w67 preview sweep is idempotent');
+
+    // 同一扩展名有多份 sprite（旧命名兼容）：只删较旧份，永远保留最新一份。
+    file_put_contents($w67Dir . '/sprite.jpg', 'newest-sprite');
+    @touch($w67Dir . '/sprite.jpg', time() - 10);
+    file_put_contents($w67Dir . '/sprite_old.jpg', 'old-sprite');
+    @touch($w67Dir . '/sprite_old.jpg', time() - 7200);
+    $w67SpriteSwept = $w67Cleanup->sweepPreviews();
+    check(
+        $w67SpriteSwept['deleted'] === 1 && is_file($w67Dir . '/sprite.jpg') && !is_file($w67Dir . '/sprite_old.jpg'),
+        'w67 sprite keeps newest file and removes older duplicates',
+        'deleted=' . $w67SpriteSwept['deleted']
+    );
+
+    // preview.retention=off/0：不清。
+    $w67OffDir = $tmp . '/w67-off';
+    @mkdir($w67OffDir, 0700, true);
+    file_put_contents($w67OffDir . '/old.jpg', 'x');
+    @touch($w67OffDir . '/old.jpg', time() - 7200);
+    $w67Store->upsertTask('w67off:preview', 'w67off', 'preview', 'on', 'h');
+    $w67Store->updateTask('w67off:preview', [
+        'state' => 'RUNNING', 'output_kind' => 'preview', 'output_target' => $w67OffDir, 'preview_retention' => 0,
+    ]);
+    $w67OffSwept = $w67Cleanup->sweepPreviews();
+    check(
+        $w67OffSwept['deleted'] === 0 && is_file($w67OffDir . '/old.jpg'),
+        'w67 preview retention off leaves files untouched'
+    );
+
+    // 频道停止后遗留的预览图也能清；只有 hls 主任务（无 preview 任务）时也能按主任务的 retention 清。
+    $w67StoppedDir = $tmp . '/w67-stopped';
+    @mkdir($w67StoppedDir, 0700, true);
+    file_put_contents($w67StoppedDir . '/old.jpg', 'x');
+    @touch($w67StoppedDir . '/old.jpg', time() - 7200);
+    $w67Store->upsertTask('w67s:preview', 'w67s', 'preview', 'on', 'h');
+    $w67Store->updateTask('w67s:preview', [
+        'state' => 'STOPPED', 'output_kind' => 'preview', 'output_target' => $w67StoppedDir, 'preview_retention' => 3600,
+    ]);
+    $w67HlsDir = $tmp . '/w67-hls';
+    @mkdir($w67HlsDir . '/preview', 0700, true);
+    file_put_contents($w67HlsDir . '/preview/old.jpg', 'x');
+    @touch($w67HlsDir . '/preview/old.jpg', time() - 7200);
+    $w67Store->upsertTask('w67h:main', 'w67h', 'main', 'on', 'h');
+    $w67Store->updateTask('w67h:main', [
+        'state' => 'RUNNING', 'output_kind' => 'hls', 'output_target' => $w67HlsDir, 'preview_retention' => 30,
+    ]);
+    $w67Mixed = $w67Cleanup->sweepPreviews();
+    check(
+        $w67Mixed['deleted'] === 2 && !is_file($w67StoppedDir . '/old.jpg') && !is_file($w67HlsDir . '/preview/old.jpg'),
+        'w67 sweep handles stopped channel and hls-only preview dir',
+        'deleted=' . $w67Mixed['deleted']
+    );
+
+    // 周期任务里一起调用 preview sweep；旧 cleanup.preview 任务移除。
+    $w67Daemon = (string)@file_get_contents($root . '/bin/transcoderd');
+    check(
+        str_contains($w67Daemon, 'sweepPreviews()') && !str_contains($w67Daemon, "'cleanup.preview'")
+            && str_contains($w67Daemon, 'cleanup.segments'),
+        'w67 daemon runs preview sweep in the shared cleanup job'
+    );
+    $w67Scheduler = (string)@file_get_contents($root . '/src/Kernel/Scheduler.php');
+    check(str_contains($w67Scheduler, 'catch (\\Throwable $e)'), 'w67 scheduler isolates cleanup failures');
+
     // W55（0.6.1）：multi-pass 稳定性 —— pass1 必须与 pass2 用同一套输出流，
     // 否则音频/视频起始时间不同（TS/RTMP 采集常见）时两遍 CFR 帧数会差 1-2 帧，
     // x264 在末帧读 mbtree 统计越界（Incomplete MB-tree stats file，退出码 187）。

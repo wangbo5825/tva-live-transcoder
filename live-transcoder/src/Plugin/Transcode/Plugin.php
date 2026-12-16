@@ -1277,6 +1277,8 @@ final class Plugin implements PluginInterface
                 // W66：兜底清理过期切片时据此计算保留窗口 = max(60, (list+threshold)×segment)。
                 'hlsListSize' => (string)($outputs[0]['list'] ?? 6),
                 'hlsDeleteThreshold' => (string)($outputs[0]['deleteThreshold'] ?? 3),
+                // W67：预览/缩略图保留秒数（0=不清理）；主任务也带，只有缩略图/雪碧图批处理的频道也能被清。
+                'previewRetention' => (string)$this->previewRetentionSeconds($config),
                 'stallTimeout' => (string)$config->get('health.stallTimeout', 10),
                 'storageType' => (string)$config->get('storage.type', 'disk'),
                 'storageMaxBytes' => (string)$config->get('storage.maxBytes', 0),
@@ -2668,8 +2670,6 @@ final class Plugin implements PluginInterface
             $pattern,
         ];
 
-        $todos[] = ['code' => 'todo.preview_retention', 'field' => 'preview.retention', 'message' => '预览图保留清理将在 Scheduler 中实现'];
-
         return new ProcessSpec(
             role: 'preview',
             binary: $context->ffmpeg,
@@ -2693,7 +2693,7 @@ final class Plugin implements PluginInterface
                 'outputKind' => 'preview',
                 'outputTarget' => $dir,
                 'previewInterval' => (string)$interval,
-                'previewRetention' => (string)$this->durationToSeconds((string)$config->get('preview.retention', '6h')),
+                'previewRetention' => (string)$this->previewRetentionSeconds($config),
                 'storageType' => (string)$config->get('storage.type', 'disk'),
                 'storageMaxBytes' => (string)$config->get('storage.maxBytes', 0),
                 // 预览读取的是 HLS 入口；主任务还没切出切片就启动会立即失败（exit 254）。
@@ -2769,5 +2769,21 @@ final class Plugin implements PluginInterface
             'd' => $n * 86400,
             default => 60,
         };
+    }
+
+    /**
+     * W67：预览/缩略图保留秒数（preview.retention，默认 6h）。
+     * off/0 表示不做定时清理（返回 0）；无法解析时回落 6h。
+     */
+    private function previewRetentionSeconds(ChannelConfig $config): int
+    {
+        $raw = strtolower(trim((string)$config->get('preview.retention', '6h')));
+        if ($raw === '' || in_array($raw, ['off', '0', 'false', 'no', 'disabled'], true)) {
+            return 0;
+        }
+        if (preg_match('/^(\d+)([smhd])$/', $raw, $m) === 1) {
+            return $this->durationToSeconds($raw);
+        }
+        return 21600;
     }
 }

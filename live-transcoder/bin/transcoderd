@@ -96,24 +96,29 @@ $maxLogBytes = (int)($config['runtime']['log_max_bytes_per_channel'] ?? 52428800
 $scheduler->every('health.stall', 1, static fn () => $health->sample());
 $scheduler->every('quality.check', 30, static fn () => $quality->checkAll());
 $scheduler->every('cleanup.logs', 3600, static fn () => $logCleaner->cleanup($config['paths']['logs'], $keepDays, $maxLogBytes), true);
-$scheduler->every('cleanup.preview', 300, static fn () => $cleanup->cleanupPreviews(), true);
 $scheduler->every('cleanup.health', 3600, static fn () => $store->pruneHealthSamples(259200), true);
 $scheduler->every('cleanup.quality', 3600, static fn () => $store->pruneQualitySamples(\Streaming\Kernel\Edition::qualityRetentionSeconds()), true);
 $scheduler->every('cleanup.events', 3600, static fn () => $store->pruneEvents(\Streaming\Kernel\Edition::eventRetentionSeconds(), 5000), true);
 $scheduler->every('cleanup.aggregates', 3600, static fn () => $store->pruneHealthAggregates(7776000), true);
 $scheduler->every('cleanup.incidents', 3600, static fn () => $store->pruneIncidents(2592000, 50), true);
 $scheduler->every('storage.hot', 5, static fn () => $cleanup->enforceQuota(), true);
-// W66：过期切片兜底清理（正常由 HLS 复用器 delete_segments 删；崩溃/强杀/断电后残留由这里补删）。
-// 间隔 runtime.segment_sweep_seconds（默认 300s；0/off 关闭）。启动后先跑一次，再按间隔周期跑。
+// W66/W67：周期清理——过期切片兜底清理 + 预览/缩略图/雪碧图定期清理（同一个周期任务）。
+// 间隔 runtime.segment_sweep_seconds（默认 300s；0/off 关闭切片兜底，预览清理仍按同一周期跑，
+// 各频道是否清理由 preview.retention 决定，off/0 不清理）。启动后先跑一次，再按间隔周期跑。
 $sweepSeconds = \Streaming\Infrastructure\CleanupManager::sweepIntervalSeconds($config);
-if ($sweepSeconds > 0) {
-    $scheduler->every('cleanup.segments', $sweepSeconds, static function () use ($cleanup, $log): void {
+$cleanupInterval = $sweepSeconds > 0 ? $sweepSeconds : 300;
+$scheduler->every('cleanup.segments', $cleanupInterval, static function () use ($cleanup, $log, $sweepSeconds): void {
+    if ($sweepSeconds > 0) {
         $result = $cleanup->sweepSegments();
         if (((int)($result['deleted'] ?? 0)) > 0) {
             $log('info', 'storage.sweep ' . (string)json_encode($result, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
         }
-    }, true);
-}
+    }
+    $previews = $cleanup->sweepPreviews();
+    if (((int)($previews['deleted'] ?? 0)) > 0) {
+        $log('info', 'storage.preview_sweep ' . (string)json_encode($previews, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+    }
+}, true);
 // T3-02/T3-06：源池体检——非当前源在预算内探测，状态变化写事件（不切换，切换由 reconcile 决策）。
 $sourceLoader = new \Streaming\Kernel\ConfigLoader();
 $scheduler->every('source.probe', 30, static function () use ($store, $config, $sourceLoader, $log): void {
