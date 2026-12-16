@@ -552,12 +552,14 @@
     let outputs = [];
     let profiles = [];
     let mediaRoot = "";
+    let storage = { type: "disk", root: "", maxBytes: "", maxAge: "0" };
     try {
       const init = initEl ? JSON.parse(initEl.textContent || "{}") : {};
       inputs = Array.isArray(init.inputs) && init.inputs.length ? init.inputs : [emptyInput()];
       outputs = Array.isArray(init.outputs) && init.outputs.length ? init.outputs : [{ name: "hls", type: "hls", profile: "", target: "", segment: "2", list: "6", deleteThreshold: "3" }];
       profiles = Array.isArray(init.profiles) ? init.profiles : [];
       mediaRoot = String(init.media || "").replace(/\/+$/, "");
+      storage = Object.assign({ type: "disk", root: "", maxBytes: "", maxAge: "0" }, init.storage || {});
     } catch (e) {
       inputs = [emptyInput()];
       outputs = [{ name: "hls", type: "hls", profile: "", target: "", segment: "2", list: "6", deleteThreshold: "3" }];
@@ -709,6 +711,11 @@
         if (row.list) lines.push("#outputs." + i + ".list " + row.list);
         if (row.deleteThreshold !== undefined && row.deleteThreshold !== "") lines.push("#outputs." + i + ".deleteThreshold " + row.deleteThreshold);
       });
+      // W70/T4-46：存储类型/根目录/配额/保留期。
+      if (storage.type === "tmpfs") lines.push("#storage.type tmpfs");
+      if (storage.root) lines.push("#storage.root " + storage.root);
+      if (storage.maxBytes !== undefined && storage.maxBytes !== null && String(storage.maxBytes).trim() !== "") lines.push("#storage.maxBytes " + String(storage.maxBytes).trim());
+      if (storage.maxAge && String(storage.maxAge).trim() !== "" && String(storage.maxAge).trim() !== "0") lines.push("#storage.maxAge " + String(storage.maxAge).trim());
       if (raw) raw.value = lines.join("\n") + "\n";
     };
 
@@ -764,6 +771,32 @@
     };
     bindRowEvents(inputsBox, inputs, INPUT_KEYS);
     bindRowEvents(outputsBox, outputs, OUTPUT_KEYS);
+
+    // W70/T4-46：存储保护字段（磁盘/内存盘、根目录、容量上限、保留期）。
+    const storageTypeEl = document.getElementById("wiz-storage-type");
+    const storageRootEl = document.getElementById("wiz-storage-root");
+    const storageMaxBytesEl = document.getElementById("wiz-storage-max-bytes");
+    const storageMaxAgeEl = document.getElementById("wiz-storage-max-age");
+    const syncStorageFields = () => {
+      if (storageTypeEl) storageTypeEl.value = storage.type === "tmpfs" ? "tmpfs" : "disk";
+      if (storageRootEl) storageRootEl.value = storage.root || "";
+      if (storageMaxBytesEl) storageMaxBytesEl.value = storage.maxBytes === undefined || storage.maxBytes === null ? "" : storage.maxBytes;
+      if (storageMaxAgeEl) storageMaxAgeEl.value = storage.maxAge === undefined || storage.maxAge === null ? "0" : storage.maxAge;
+    };
+    const readStorageFields = () => {
+      storage = {
+        type: storageTypeEl ? storageTypeEl.value : "disk",
+        root: storageRootEl ? storageRootEl.value.trim() : "",
+        maxBytes: storageMaxBytesEl ? storageMaxBytesEl.value.trim() : "",
+        maxAge: storageMaxAgeEl ? storageMaxAgeEl.value.trim() : "0",
+      };
+    };
+    [storageTypeEl, storageRootEl, storageMaxBytesEl, storageMaxAgeEl].forEach((el) => {
+      if (!el) return;
+      el.addEventListener("input", () => { readStorageFields(); buildRaw(); });
+      el.addEventListener("change", () => { readStorageFields(); buildRaw(); });
+    });
+    syncStorageFields();
 
     // W65：新建频道时默认输出路径跟随频道名（<媒体根目录>/hls/<频道名>）；用户手改过 target 后不再覆盖。
     let autoTargetName = "new-channel";

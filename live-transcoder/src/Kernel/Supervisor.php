@@ -465,6 +465,9 @@ final class Supervisor
                 'preview_retention' => (int)($spec->labels['previewRetention'] ?? 0),
                 'storage_type' => (string)($spec->labels['storageType'] ?? 'disk'),
                 'storage_max_bytes' => (int)($spec->labels['storageMaxBytes'] ?? 0),
+                // W70/T4-46：tmpfs 保留期与频道优先级（95% 保护时先暂停低优先级频道）。
+                'storage_max_age' => (int)($spec->labels['storageMaxAge'] ?? 0),
+                'priority' => (int)($spec->labels['priority'] ?? 0),
                 // T3-02：记录本次实际使用的源，供源池/切源统计。
                 'active_source_id' => ((int)($spec->labels['sourceId'] ?? 0)) > 0
                     ? (int)$spec->labels['sourceId'] : null,

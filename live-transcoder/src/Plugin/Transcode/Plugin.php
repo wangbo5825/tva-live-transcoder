@@ -104,19 +104,23 @@ final class Plugin implements PluginInterface
             $errors[] = '至少需要一个输出（#outputs.0.type hls 等）';
         }
 
-        // T4-35：文件型输出默认落到发布根目录，目录名用频道 ID；T4-36 极简模式补默认切片参数。
+        // T4-46/W70：存储类型（disk/tmpfs）、根目录、配额与保留期；tmpfs 必须设置 maxBytes>0。
+        $storage = $this->normalizeStorageOptions($config, $context, $errors, $warnings);
+
+        // T4-35：文件型输出默认落到发布根目录（tmpfs 时优先 storage.root），目录名用频道 ID；T4-36 极简模式补默认切片参数。
         $mediaRoot = rtrim((string)($context->paths['media'] ?? ''), '/\\');
-        $defaultId = $mediaRoot !== ''
+        $pathBase = $storage['root'] !== '' ? rtrim((string)$storage['root'], '/\\') : $mediaRoot;
+        $defaultId = $pathBase !== ''
             ? \Streaming\Kernel\ChannelId::derive($config->name, static fn (string $c): bool => false)
             : '';
         $simple = filter_var($config->get('hls.simple', false), FILTER_VALIDATE_BOOLEAN);
         foreach ($outputs as $index => $output) {
             if (in_array($output['type'], ['hls', 'dash', 'image2'], true) && (string)$output['path'] === '') {
-                if ($mediaRoot === '') {
-                    $errors[] = "outputs.{$index}.path 不能为空（未配置媒体根目录）";
+                if ($pathBase === '') {
+                    $errors[] = "outputs.{$index}.path 不能为空（未配置媒体根目录或 storage.root）";
                     continue;
                 }
-                $outputs[$index]['path'] = $mediaRoot . '/' . $defaultId;
+                $outputs[$index]['path'] = $pathBase . '/' . $defaultId;
                 $outputs[$index]['target'] = $outputs[$index]['path'];
             }
             if ($simple && $output['type'] === 'hls') {
@@ -126,6 +130,39 @@ final class Plugin implements PluginInterface
                 if ((string)($output['list'] ?? '') === '') {
                     $outputs[$index]['list'] = 6;
                 }
+            }
+        }
+
+        // T4-46：tmpfs 存储校验——输出目录必须可写；非 tmpfs 挂载但配置为 tmpfs 时给出明确提示。
+        if ($storage['type'] === 'tmpfs') {
+            $fsTypePaths = [];
+            if ($storage['root'] !== '') {
+                $fsTypePaths[] = (string)$storage['root'];
+            }
+            foreach ($outputs as $index => $output) {
+                if (!in_array($output['type'], ['hls', 'dash', 'image2'], true) || (string)$output['path'] === '') {
+                    continue;
+                }
+                $dir = (string)$output['path'];
+                $fsTypePaths[] = $dir;
+                if (!$this->dirWritable($dir)) {
+                    $errors[] = "outputs.{$index}.path 目录不可写（storage.type=tmpfs 必须可写）: {$dir}";
+                }
+            }
+            $nonTmpfs = [];
+            foreach (array_values(array_unique($fsTypePaths)) as $path) {
+                $fsType = \Streaming\Infrastructure\StorageGuard::fsType($path);
+                if ($fsType !== null && $fsType !== 'tmpfs') {
+                    $nonTmpfs[] = $path . '（' . $fsType . '）';
+                }
+            }
+            if ($nonTmpfs !== []) {
+                $warnings[] = [
+                    'code' => 'storage.not_tmpfs',
+                    'field' => 'storage.type',
+                    'message' => 'storage.type=tmpfs，但存储目录不在内存文件系统（tmpfs）上：'
+                        . implode('、', $nonTmpfs) . '；配额、保留期与 80/90/95% 保护仍按 tmpfs 规则生效',
+                ];
             }
         }
         if ($simple && count($outputs) > 1) {
@@ -456,6 +493,12 @@ final class Plugin implements PluginInterface
                 'todos' => $todos,
                 'hooks' => $hooks,
                 'input_probe' => $inputProbe,
+                'storage' => [
+                    'type' => (string)$storage['type'],
+                    'root' => (string)$storage['root'],
+                    'maxBytes' => (int)$storage['maxBytes'],
+                    'maxAge' => (int)$storage['maxAge'],
+                ],
             ],
         );
     }
@@ -807,8 +850,8 @@ final class Plugin implements PluginInterface
             $rawDeleteThreshold = $item['deleteThreshold'] ?? null;
             if ($rawDeleteThreshold !== null && $rawDeleteThreshold !== '') {
                 $deleteText = is_int($rawDeleteThreshold) ? (string)$rawDeleteThreshold : trim((string)$rawDeleteThreshold);
-                if (ctype_digit($deleteText) !== true || (int)$deleteText > 100) {
-                    $errors[] = "outputs.{$index}.deleteThreshold 需为 0-100 的整数（默认 3）";
+                if (ctype_digit($deleteText) !== true || (int)$deleteText < 1 || (int)$deleteText > 100) {
+                    $errors[] = "outputs.{$index}.deleteThreshold 需为 1-100 的整数（默认 3）";
                 } else {
                     $deleteThreshold = (int)$deleteText;
                 }
@@ -1319,8 +1362,12 @@ final class Plugin implements PluginInterface
                 // W67：预览/缩略图保留秒数（0=不清理）；主任务也带，只有缩略图/雪碧图批处理的频道也能被清。
                 'previewRetention' => (string)$this->previewRetentionSeconds($config),
                 'stallTimeout' => (string)$config->get('health.stallTimeout', 10),
-                'storageType' => (string)$config->get('storage.type', 'disk'),
-                'storageMaxBytes' => (string)$config->get('storage.maxBytes', 0),
+                'storageType' => strtolower(trim((string)$config->get('storage.type', 'disk'))) === 'tmpfs' ? 'tmpfs' : 'disk',
+                'storageMaxBytes' => (string)$this->storageMaxBytesInt($config),
+                'storageMaxAge' => (string)$this->storageMaxAgeSeconds($config),
+                'storageRoot' => trim((string)$config->get('storage.root', '')),
+                // T4-46：低优先级频道在 tmpfs 95% 保护时先暂停（输入优先级越高数值越大）。
+                'priority' => (string)(int)($input['priority'] ?? 10),
             ] + $extraLabels,
         );
     }
@@ -2653,6 +2700,10 @@ final class Plugin implements PluginInterface
                 'outputTarget' => $dir,
                 'thumbnailCount' => (string)$count,
                 'thumbnailInterval' => (string)$interval,
+                'storageType' => strtolower(trim((string)$config->get('storage.type', 'disk'))) === 'tmpfs' ? 'tmpfs' : 'disk',
+                'storageMaxBytes' => (string)$this->storageMaxBytesInt($config),
+                'storageMaxAge' => (string)$this->storageMaxAgeSeconds($config),
+                'storageRoot' => trim((string)$config->get('storage.root', '')),
                 'awaitPlaylist' => $playlist,
             ],
         );
@@ -2723,6 +2774,10 @@ final class Plugin implements PluginInterface
             'spriteCols' => (string)$cols,
             'spriteRows' => (string)$rows,
             'spriteTile' => $tile,
+            'storageType' => strtolower(trim((string)$config->get('storage.type', 'disk'))) === 'tmpfs' ? 'tmpfs' : 'disk',
+            'storageMaxBytes' => (string)$this->storageMaxBytesInt($config),
+            'storageMaxAge' => (string)$this->storageMaxAgeSeconds($config),
+            'storageRoot' => trim((string)$config->get('storage.root', '')),
         ];
         if ($thumbnailOn) {
             $labels['afterBatch'] = 'thumbnail';
@@ -2813,8 +2868,10 @@ final class Plugin implements PluginInterface
                 'outputTarget' => $dir,
                 'previewInterval' => (string)$interval,
                 'previewRetention' => (string)$this->previewRetentionSeconds($config),
-                'storageType' => (string)$config->get('storage.type', 'disk'),
-                'storageMaxBytes' => (string)$config->get('storage.maxBytes', 0),
+                'storageType' => strtolower(trim((string)$config->get('storage.type', 'disk'))) === 'tmpfs' ? 'tmpfs' : 'disk',
+                'storageMaxBytes' => (string)$this->storageMaxBytesInt($config),
+                'storageMaxAge' => (string)$this->storageMaxAgeSeconds($config),
+                'storageRoot' => trim((string)$config->get('storage.root', '')),
                 // 预览读取的是 HLS 入口；主任务还没切出切片就启动会立即失败（exit 254）。
                 'awaitPlaylist' => $playlist,
             ],
@@ -2904,5 +2961,120 @@ final class Plugin implements PluginInterface
             return $this->durationToSeconds($raw);
         }
         return 21600;
+    }
+
+    /**
+     * T4-46/W70：存储配置归一与校验（storage.type/root/maxBytes/maxAge）。
+     *
+     * - storage.type=tmpfs 时必须 storage.maxBytes>0（字段级错误，保存/计划阶段 422）；
+     * - storage.root 若设置必须是绝对路径、不含 ..，tmpfs 时目录必须存在且可写（允许符号链接到内存盘）；
+     * - storage.maxAge 支持 off/0 或 30s/10m/1h/1d，默认 0（不限）。
+     *
+     * @return array{type:string,root:string,maxBytes:int,maxAge:int}
+     */
+    private function normalizeStorageOptions(ChannelConfig $config, RuntimeContext $context, array &$errors, array &$warnings): array
+    {
+        $type = strtolower(trim((string)$config->get('storage.type', 'disk')));
+        if (!in_array($type, ['disk', 'tmpfs'], true)) {
+            $errors[] = 'storage.type 只能是 disk/tmpfs';
+            $type = 'disk';
+        }
+        $rawMax = $config->get('storage.maxBytes', 0);
+        $maxBytes = 0;
+        if (is_bool($rawMax) || $rawMax === null) {
+            $maxBytes = 0;
+        } elseif (is_int($rawMax) || is_float($rawMax)) {
+            $maxBytes = (int)$rawMax;
+        } else {
+            $text = trim((string)$rawMax);
+            if ($text !== '') {
+                if (preg_match('/^\d+$/', $text) === 1) {
+                    $maxBytes = (int)$text;
+                } else {
+                    $errors[] = 'storage.maxBytes 必须是非负整数（字节）';
+                }
+            }
+        }
+        if ($maxBytes < 0) {
+            $errors[] = 'storage.maxBytes 不能为负数';
+            $maxBytes = 0;
+        }
+        if ($type === 'tmpfs' && $maxBytes <= 0) {
+            $errors[] = 'storage.maxBytes 必须大于 0（storage.type=tmpfs 时必填，用于配额与准入）';
+        }
+        $rawAge = $config->get('storage.maxAge', '0');
+        $maxAge = 0;
+        if (is_bool($rawAge) || $rawAge === null) {
+            $maxAge = 0;
+        } elseif (is_int($rawAge) || is_float($rawAge)) {
+            $maxAge = max(0, (int)$rawAge);
+        } else {
+            $ageText = strtolower(trim((string)$rawAge));
+            if ($ageText === '' || in_array($ageText, ['off', '0', 'false', 'no', 'disabled'], true)) {
+                $maxAge = 0;
+            } elseif (preg_match('/^(\d+)([smhd])$/', $ageText) === 1) {
+                $maxAge = $this->durationToSeconds($ageText);
+            } else {
+                $errors[] = 'storage.maxAge 只能是 off、0 或时长（如 30s/10m/1h/1d）';
+            }
+        }
+        $root = trim((string)$config->get('storage.root', ''));
+        if ($root !== '') {
+            if (preg_match('#^(/|[A-Za-z]:[\\\\/])#', $root) !== 1) {
+                $errors[] = 'storage.root 必须是绝对路径（例如 /dev/shm/live）';
+            } elseif (preg_match('#(^|[\\\\/])\.\.([\\\\/]|$)#', $root) === 1) {
+                $errors[] = 'storage.root 不能包含 ..';
+            } elseif ($type === 'tmpfs') {
+                if (!is_dir($root)) {
+                    $errors[] = "storage.root 目录不存在: {$root}";
+                } elseif (!is_writable($root)) {
+                    $errors[] = "storage.root 目录不可写: {$root}";
+                }
+            }
+        }
+        return ['type' => $type, 'root' => $root, 'maxBytes' => $maxBytes, 'maxAge' => $maxAge];
+    }
+
+    private function storageMaxBytesInt(ChannelConfig $config): int
+    {
+        $raw = $config->get('storage.maxBytes', 0);
+        if (is_int($raw) || is_float($raw)) {
+            return max(0, (int)$raw);
+        }
+        $text = trim((string)$raw);
+        return preg_match('/^\d+$/', $text) === 1 ? (int)$text : 0;
+    }
+
+    private function storageMaxAgeSeconds(ChannelConfig $config): int
+    {
+        $raw = $config->get('storage.maxAge', '0');
+        if (is_bool($raw) || $raw === null) {
+            return 0;
+        }
+        if (is_int($raw) || is_float($raw)) {
+            return max(0, (int)$raw);
+        }
+        $text = strtolower(trim((string)$raw));
+        if ($text === '' || in_array($text, ['off', '0', 'false', 'no', 'disabled'], true)) {
+            return 0;
+        }
+        return preg_match('/^(\d+)([smhd])$/', $text) === 1 ? $this->durationToSeconds($text) : 0;
+    }
+
+    /** 目录（或最近的已存在祖先）是否可写；与 PreflightRunner 的 dir-writable 口径一致。 */
+    private function dirWritable(string $dir): bool
+    {
+        $current = $dir;
+        while ($current !== '' && $current !== '.' && $current !== DIRECTORY_SEPARATOR) {
+            if (is_dir($current)) {
+                return is_writable($current);
+            }
+            $parent = dirname($current);
+            if ($parent === $current) {
+                break;
+            }
+            $current = $parent;
+        }
+        return false;
     }
 }

@@ -101,7 +101,23 @@ $scheduler->every('cleanup.quality', 3600, static fn () => $store->pruneQualityS
 $scheduler->every('cleanup.events', 3600, static fn () => $store->pruneEvents(\Streaming\Kernel\Edition::eventRetentionSeconds(), 5000), true);
 $scheduler->every('cleanup.aggregates', 3600, static fn () => $store->pruneHealthAggregates(7776000), true);
 $scheduler->every('cleanup.incidents', 3600, static fn () => $store->pruneIncidents(2592000, 50), true);
-$scheduler->every('storage.hot', 5, static fn () => $cleanup->enforceQuota(), true);
+// T3-05/T3-11/W70：存储热检查——每频道配额清理（enforceQuota）+ tmpfs 挂载点 80/90/95% 保护（guardTmpfs）。
+$scheduler->every('storage.hot', 5, static function () use ($cleanup, $supervisor, $store, $log): void {
+    $cleanup->enforceQuota();
+    $guard = $cleanup->guardTmpfs();
+    foreach ((array)($guard['paused'] ?? []) as $channel) {
+        try {
+            $supervisor->stopChannel((string)$channel);
+            $store->setObservedState((string)$channel, 'PAUSED');
+            $log('warn', 'storage.pause ' . (string)$channel . ' ' . (string)json_encode($guard['mounts'] ?? [], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        } catch (\Throwable $e) {
+            $log('warn', 'storage.pause failed ' . (string)$channel . ': ' . $e->getMessage());
+        }
+    }
+    if (((int)($guard['cleaned'] ?? 0)) > 0 || ((int)($guard['warned'] ?? 0)) > 0 || ($guard['paused'] ?? []) !== [] || ($guard['resumed'] ?? []) !== []) {
+        $log('info', 'storage.guard ' . (string)json_encode($guard, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+    }
+}, true);
 // W66/W67：周期清理——过期切片兜底清理 + 预览/缩略图/雪碧图定期清理（同一个周期任务）。
 // 间隔 runtime.segment_sweep_seconds（默认 300s；0/off 关闭切片兜底，预览清理仍按同一周期跑，
 // 各频道是否清理由 preview.retention 决定，off/0 不清理）。启动后先跑一次，再按间隔周期跑。

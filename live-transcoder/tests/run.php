@@ -5064,6 +5064,13 @@ TV;
         $w65BadError = $e->getMessage();
     }
     check(str_contains($w65BadError, 'deleteThreshold'), 'w65 invalid deleteThreshold rejected', $w65BadError);
+    $w65ZeroError = '';
+    try {
+        $planner->plan($loader->loadString($w65Base . "#outputs.0.deleteThreshold 0\n", 'w65zero'), $context);
+    } catch (\Throwable $e) {
+        $w65ZeroError = $e->getMessage();
+    }
+    check(str_contains($w65ZeroError, 'deleteThreshold'), 'w65 deleteThreshold 0 rejected (ffmpeg needs >=1)', $w65ZeroError);
     // ABR 分支同样带 delete_segments/threshold。
     $w65AbrRaw = $w65Base
         . "#outputs.0.abr.enabled true\n#outputs.0.abr.renditions.0.profile h264-720\n"
@@ -5680,6 +5687,472 @@ TV;
             && !in_array('-force_key_frames', $w68CopyArgv, true),
         'w68 video copy cannot force keyframes'
     );
+
+    // W70/T4-46：tmpfs 存储保护——配置校验、阈值动作、暂停/恢复、准入、界面与真实 tmpfs。
+    $w70Base = "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+        . "#inputs.0.test.timecode false\n#inputs.0.priority 10\n#outputs.0.name hls\n#outputs.0.type hls\n"
+        . "#outputs.0.profile h264-360\n#outputs.0.path {$tmp}/w70-hls\n";
+    $w70ErrorText = static function (\Throwable $e): string {
+        if ($e instanceof \Streaming\Kernel\ConfigException) {
+            return implode('; ', array_map(
+                static fn ($err): string => (string)($err->field ?? '') . ': ' . (string)($err->message ?? ''),
+                (array)$e->errors
+            ));
+        }
+        return $e->getMessage();
+    };
+    $w70Err = '';
+    try {
+        $planner->plan($loader->loadString($w70Base . "#storage.type tmpfs\n", 'w70bad'), $context);
+    } catch (\Throwable $e) {
+        $w70Err = $w70ErrorText($e);
+    }
+    check(str_contains($w70Err, 'storage.maxBytes'), 'w70 tmpfs requires maxBytes', $w70Err);
+    $w70BadAge = '';
+    try {
+        $planner->plan($loader->loadString($w70Base . "#storage.type tmpfs\n#storage.maxBytes 1048576\n#storage.maxAge 5x\n", 'w70age'), $context);
+    } catch (\Throwable $e) {
+        $w70BadAge = $w70ErrorText($e);
+    }
+    check(str_contains($w70BadAge, 'storage.maxAge'), 'w70 invalid maxAge rejected', $w70BadAge);
+    $w70RelRoot = '';
+    try {
+        $planner->plan($loader->loadString($w70Base . "#storage.type tmpfs\n#storage.maxBytes 1048576\n#storage.root relative/path\n", 'w70rel'), $context);
+    } catch (\Throwable $e) {
+        $w70RelRoot = $w70ErrorText($e);
+    }
+    check(str_contains($w70RelRoot, 'storage.root'), 'w70 relative storage.root rejected', $w70RelRoot);
+    $w70MissingRoot = '';
+    try {
+        $planner->plan($loader->loadString($w70Base . "#storage.type tmpfs\n#storage.maxBytes 1048576\n#storage.root {$tmp}/w70-missing-root\n", 'w70miss'), $context);
+    } catch (\Throwable $e) {
+        $w70MissingRoot = $w70ErrorText($e);
+    }
+    check(str_contains($w70MissingRoot, 'storage.root 目录不存在'), 'w70 missing storage.root rejected', $w70MissingRoot);
+
+    @mkdir($tmp . '/w70-root', 0700, true);
+    $w70Plan = $planner->plan($loader->loadString(
+        $w70Base . "#storage.type tmpfs\n#storage.root {$tmp}/w70-root\n#storage.maxBytes 1048576\n#storage.maxAge 10m\n",
+        'w70ok'
+    ), $context);
+    $w70Labels = $w70Plan->processes[0]->labels;
+    check(
+        ($w70Labels['storageType'] ?? '') === 'tmpfs'
+            && ($w70Labels['storageMaxBytes'] ?? '') === '1048576'
+            && ($w70Labels['storageMaxAge'] ?? '') === '600'
+            && ($w70Labels['storageRoot'] ?? '') === $tmp . '/w70-root'
+            && ($w70Labels['priority'] ?? '') === '10'
+            && ($w70Plan->meta['storage']['type'] ?? '') === 'tmpfs'
+            && (int)($w70Plan->meta['storage']['maxAge'] ?? 0) === 600,
+        'w70 storage labels and plan meta'
+    );
+    $w70OffPlan = $planner->plan($loader->loadString($w70Base . "#storage.maxAge off\n", 'w70off'), $context);
+    check(
+        ($w70OffPlan->processes[0]->labels['storageMaxAge'] ?? '') === '0'
+            && ($w70OffPlan->processes[0]->labels['storageType'] ?? '') === 'disk'
+            && (int)($w70OffPlan->processes[0]->labels['storageMaxBytes'] ?? -1) === 0,
+        'w70 default disk and maxAge off'
+    );
+    $w70DefArgv = $planner->plan($loader->loadString(
+        "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n"
+            . "#storage.type tmpfs\n#storage.root {$tmp}/w70-root\n#storage.maxBytes 1048576\n",
+        'w70defpath'
+    ), $context)->processes[0]->argv;
+    $w70DefUnderRoot = false;
+    foreach ($w70DefArgv as $arg) {
+        if (is_string($arg) && str_starts_with($arg, $tmp . '/w70-root/')) {
+            $w70DefUnderRoot = true;
+            break;
+        }
+    }
+    check($w70DefUnderRoot, 'w70 default output path under storage.root');
+    $w70Fs = \Streaming\Infrastructure\StorageGuard::fsType($tmp);
+    if ($w70Fs !== null && $w70Fs !== 'tmpfs') {
+        $w70WarnCodes = array_column((array)($w70Plan->meta['warnings'] ?? []), 'code');
+        check(in_array('storage.not_tmpfs', $w70WarnCodes, true), 'w70 non-tmpfs mount warning', implode(',', $w70WarnCodes));
+    } else {
+        check(true, 'w70 non-tmpfs mount warning (linux /proc/mounts only)');
+    }
+    // 容量估算与准入公式：capacity = floor(总量 × 90% / 每频道配额)。
+    check(
+        \Streaming\Infrastructure\StorageGuard::capacity(32 * 1024 * 1024, 20 * 1024 * 1024) === 1
+            && \Streaming\Infrastructure\StorageGuard::capacity(1000, 100) === 9
+            && \Streaming\Infrastructure\StorageGuard::capacity(1000, 0) === 0
+            && \Streaming\Infrastructure\StorageGuard::level(0.79) === 'ok'
+            && \Streaming\Infrastructure\StorageGuard::level(0.80) === 'warn'
+            && \Streaming\Infrastructure\StorageGuard::level(0.90) === 'high'
+            && \Streaming\Infrastructure\StorageGuard::level(0.95) === 'emergency',
+        'w70 capacity formula and 80/90/95 levels'
+    );
+    $w70AdmitOk = \Streaming\Infrastructure\StorageGuard::admit(1000, 100, 200, 3);
+    $w70AdmitFull = \Streaming\Infrastructure\StorageGuard::admit(1000, 100, 200, 4);
+    $w70AdmitHot = \Streaming\Infrastructure\StorageGuard::admit(1000, 960, 200, 0);
+    check(
+        $w70AdmitOk['ok'] === true && $w70AdmitFull['ok'] === false
+            && str_contains($w70AdmitFull['reason'], '容量不足'),
+        'w70 admission capacity limit'
+    );
+    check(
+        $w70AdmitHot['ok'] === false && str_contains($w70AdmitHot['reason'], '95%'),
+        'w70 admission emergency threshold'
+    );
+
+    // 阈值动作（注入假 statvfs 探针，跨平台可测）：80 预警 / 90 清理 / 95 暂停 / 回落恢复。
+    $w70Store = StateStore::open($tmp . '/w70.sqlite');
+    $w70FsDir = $tmp . '/w70-fs';
+    @mkdir($w70FsDir . '/ch1/preview', 0700, true);
+    @mkdir($w70FsDir . '/ch2', 0700, true);
+    file_put_contents($w70FsDir . '/ch1/playlist.m3u8', "#EXTM3U\n#EXTINF:2,\nseg3.ts\n");
+    foreach (['seg1', 'seg2', 'seg3'] as $w70Seg) {
+        file_put_contents($w70FsDir . '/ch1/' . $w70Seg . '.ts', str_repeat('a', 100));
+        @touch($w70FsDir . '/ch1/' . $w70Seg . '.ts', time() - 120);
+    }
+    file_put_contents($w70FsDir . '/ch1/seg4.ts', str_repeat('b', 100)); // 最新切片
+    @touch($w70FsDir . '/ch1/seg4.ts', time() - 100);
+    file_put_contents($w70FsDir . '/ch1/preview/old.jpg', 'jpg');
+    @touch($w70FsDir . '/ch1/preview/old.jpg', time() - 7200);
+    file_put_contents($w70FsDir . '/ch1/preview/sprite.jpg', 'sprite');
+    @touch($w70FsDir . '/ch1/preview/sprite.jpg', time() - 7200);
+    file_put_contents($w70FsDir . '/ch2/playlist.m3u8', "#EXTM3U\n#EXTINF:2,\nseg1.ts\n");
+    file_put_contents($w70FsDir . '/ch2/seg1.ts', str_repeat('c', 100));
+    @touch($w70FsDir . '/ch2/seg1.ts', time() - 120);
+    $w70State = ['ratio' => 0.82];
+    $w70UsageProbe = static function (string $dir) use (&$w70State): array {
+        $total = 1000000;
+        $used = (int)round($total * $w70State['ratio']);
+        return ['total' => $total, 'used' => $used, 'free' => $total - $used, 'ratio' => $used / $total, 'mount' => '/dev/shm/w70test'];
+    };
+    $w70FsProbe = static fn (string $dir): string => 'tmpfs';
+    $w70Cleanup = new \Streaming\Infrastructure\CleanupManager($w70Store, $w70UsageProbe, $w70FsProbe);
+    $w70Store->upsertChannel('ch1', 'transcode', 'd', false);
+    $w70Store->upsertChannel('ch2', 'transcode', 'd', false);
+    $w70Store->upsertTask('ch1:main', 'ch1', 'main', 'on', 'h');
+    $w70Store->updateTask('ch1:main', [
+        'state' => 'RUNNING', 'output_kind' => 'hls', 'output_target' => $w70FsDir . '/ch1',
+        'storage_type' => 'tmpfs', 'storage_max_bytes' => 500000, 'storage_max_age' => 3600, 'priority' => 20,
+    ]);
+    $w70Store->upsertTask('ch2:main', 'ch2', 'main', 'on', 'h');
+    $w70Store->updateTask('ch2:main', [
+        'state' => 'RUNNING', 'output_kind' => 'hls', 'output_target' => $w70FsDir . '/ch2',
+        'storage_type' => 'tmpfs', 'storage_max_bytes' => 500000, 'storage_max_age' => 0, 'priority' => 5,
+    ]);
+    $w70Guard80 = $w70Cleanup->guardTmpfs();
+    $w70Kinds = static fn (): array => array_column($w70Store->listEvents(null, 300), 'kind');
+    check(
+        $w70Guard80['warned'] >= 2 && in_array('storage.warn', $w70Kinds(), true)
+            && $w70Guard80['cleaned'] === 0 && is_file($w70FsDir . '/ch1/seg1.ts'),
+        'w70 80% warns without deleting',
+        (string)json_encode($w70Guard80)
+    );
+    $w70State['ratio'] = 0.91;
+    $w70Guard90 = $w70Cleanup->guardTmpfs();
+    check(
+        $w70Guard90['cleaned'] === 3 && !is_file($w70FsDir . '/ch1/seg1.ts')
+            && !is_file($w70FsDir . '/ch1/seg2.ts') && !is_file($w70FsDir . '/ch1/preview/old.jpg'),
+        'w70 90% cleans unreferenced old files',
+        (string)json_encode($w70Guard90)
+    );
+    check(
+        is_file($w70FsDir . '/ch1/seg3.ts') && is_file($w70FsDir . '/ch1/seg4.ts')
+            && is_file($w70FsDir . '/ch1/playlist.m3u8') && is_file($w70FsDir . '/ch1/preview/sprite.jpg')
+            && is_file($w70FsDir . '/ch2/seg1.ts') && is_file($w70FsDir . '/ch2/playlist.m3u8'),
+        'w70 90% keeps playlist, referenced, newest, sprite and other channels'
+    );
+    check(
+        in_array('storage.cleaned', $w70Kinds(), true) && in_array('storage.high', $w70Kinds(), true)
+            && $w70Guard90['paused'] === [],
+        'w70 90% emits cleaned and high events'
+    );
+    $w70State['ratio'] = 0.96;
+    $w70Guard95 = $w70Cleanup->guardTmpfs();
+    $w70PausedCh2 = $w70Store->getChannel('ch2');
+    $w70PausedCh1 = $w70Store->getChannel('ch1');
+    check(
+        $w70Guard95['paused'] === ['ch2'] && (int)($w70PausedCh2['storage_paused'] ?? 0) === 1
+            && (int)($w70PausedCh1['storage_paused'] ?? 0) === 0
+            && in_array('storage.emergency', $w70Kinds(), true) && in_array('storage.pause', $w70Kinds(), true),
+        'w70 95% pauses lowest priority channel with emergency event',
+        (string)json_encode($w70Guard95['paused'])
+    );
+    $w70State['ratio'] = 0.85;
+    $w70GuardRecover = $w70Cleanup->guardTmpfs();
+    $w70RecoveredCh2 = $w70Store->getChannel('ch2');
+    check(
+        $w70GuardRecover['resumed'] === ['ch2'] && (int)($w70RecoveredCh2['storage_paused'] ?? 1) === 0
+            && in_array('storage.resume', $w70Kinds(), true),
+        'w70 recovery below 90% resumes paused channel'
+    );
+    $w70GuardAgain = $w70Cleanup->guardTmpfs();
+    check($w70GuardAgain['resumed'] === [] && $w70GuardAgain['paused'] === [], 'w70 guard idempotent after recovery');
+
+    // 配置保存校验与准入（真实控制面 + 独立 tvlist 目录）。
+    $w70RecDir = $tmp . '/w70rec';
+    @mkdir($w70RecDir . '/tvlist', 0700, true);
+    @mkdir($w70RecDir . '/media', 0700, true);
+    @mkdir($w70RecDir . '/logs', 0700, true);
+    $w70RecStore = StateStore::open($w70RecDir . '/state.sqlite');
+    $w70RecCtx = new RuntimeContext(
+        root: $root,
+        paths: [
+            'config' => $root . '/config',
+            'encoding_params' => $root . '/config/encoding-params',
+            'tvlist' => $w70RecDir . '/tvlist',
+            'logs' => $w70RecDir . '/logs',
+            'media' => $w70RecDir . '/media',
+            'state' => $w70RecDir . '/state.sqlite',
+            'socket' => '',
+        ],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: null,
+    );
+    $w70RecSup = new Supervisor($w70RecStore, new ProcessBackend($w70RecDir . '/logs', $w70RecDir . '/media'));
+    $w70RecEngine = new \Streaming\Kernel\ReconcileEngine(
+        store: $w70RecStore,
+        loader: new ConfigLoader(),
+        planner: $planner,
+        preflight: new PreflightRunner(),
+        supervisor: $w70RecSup,
+        context: $w70RecCtx,
+        tvlistDir: $w70RecDir . '/tvlist',
+        skipPreflight: true,
+    );
+    $w70RecConfig = [
+        'paths' => [
+            'root' => $root,
+            'config' => $root . '/config',
+            'encoding_params' => $root . '/config/encoding-params',
+            'tvlist' => $w70RecDir . '/tvlist',
+            'logs' => $w70RecDir . '/logs',
+            'media' => $w70RecDir . '/media',
+            'state' => $w70RecDir . '/state.sqlite',
+            'socket' => '',
+        ],
+        'ffmpeg' => PHP_BINARY,
+        'ffprobe' => PHP_BINARY,
+        'control' => ['listen' => 'tcp://127.0.0.1:19998'],
+        'runtime' => ['tick_ms' => 1000, 'lease_ttl' => 5, 'max_spawn_per_cycle' => 0],
+    ];
+    $w70RecServer = new \Streaming\Control\ControlServer(
+        'tcp://127.0.0.1:19998',
+        $w70RecStore,
+        $w70RecEngine,
+        $w70RecSup,
+        $w70RecCtx,
+        $w70RecConfig,
+        null,
+        null,
+    );
+    $w70Save = static function (string $requestId, string $channel, string $raw) use ($w70RecServer): array {
+        return $w70RecServer->handle([
+            'request_id' => $requestId,
+            'actor' => 'test',
+            'action' => 'config.save',
+            'payload' => ['channel' => $channel, 'raw' => $raw, 'if_digest' => '', 'channel_id' => ''],
+        ]);
+    };
+    $w70Head = "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+        . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n";
+    $w70SaveNoMax = $w70Save('w70-nomax', 'w70nomax', $w70Head . "#outputs.0.path {$w70RecDir}/media/b\n#storage.type tmpfs\n");
+    check(
+        ($w70SaveNoMax['ok'] ?? true) === false && ($w70SaveNoMax['code'] ?? '') === 'config.invalid'
+            && ($w70SaveNoMax['status'] ?? 0) === 422
+            && str_contains((string)($w70SaveNoMax['message'] ?? ''), 'storage.maxBytes')
+            && !is_file($w70RecDir . '/tvlist/w70nomax.tvlist'),
+        'w70 save tmpfs without maxBytes rejected 422',
+        (string)($w70SaveNoMax['message'] ?? '')
+    );
+    $w70TmpfsRaw = $w70Head . "#outputs.0.path {$w70RecDir}/media/a\n#storage.type tmpfs\n"
+        . "#storage.maxBytes 1048576\n#storage.root {$tmp}/w70-root\n";
+    $w70SaveOk = $w70Save('w70-ok', 'w70ok1', $w70TmpfsRaw);
+    check(
+        ($w70SaveOk['ok'] ?? false) === true && is_file($w70RecDir . '/tvlist/w70ok1.tvlist'),
+        'w70 save tmpfs with quota accepted',
+        (string)($w70SaveOk['message'] ?? '')
+    );
+    $w70HugeRaw = $w70Head . "#outputs.0.path {$w70RecDir}/media/c\n#storage.type tmpfs\n"
+        . "#storage.root {$tmp}/w70-root\n#storage.maxBytes 1000000000000000\n";
+    $w70SaveFull = $w70Save('w70-full', 'w70full', $w70HugeRaw);
+    check(
+        ($w70SaveFull['ok'] ?? true) === false && ($w70SaveFull['code'] ?? '') === 'config.invalid'
+            && str_contains((string)($w70SaveFull['message'] ?? ''), '容量不足')
+            && !is_file($w70RecDir . '/tvlist/w70full.tvlist'),
+        'w70 create rejected when tmpfs capacity admission fails',
+        (string)($w70SaveFull['message'] ?? '')
+    );
+    $w70SaveEdit = $w70Save('w70-edit', 'w70ok1', $w70HugeRaw);
+    check(
+        ($w70SaveEdit['ok'] ?? false) === true,
+        'w70 existing channel edit not blocked by admission',
+        (string)($w70SaveEdit['message'] ?? '')
+    );
+
+    // 已暂停频道：reconcile 不拉起，状态保持 PAUSED。
+    $w70PauseRaw = "#type transcode\n#enabled true\n#inputs.0.kind test\n#inputs.0.test.pattern color\n#inputs.0.test.timecode false\n"
+        . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n#outputs.0.path {$w70RecDir}/media/p\n";
+    $w70PauseDigest = (new ConfigLoader())->loadString($w70PauseRaw, 'w70p')->digest;
+    file_put_contents($w70RecDir . '/tvlist/w70p.tvlist', $w70PauseRaw);
+    $w70RecStore->upsertChannel('w70p', 'transcode', $w70PauseDigest, true);
+    $w70RecStore->setStoragePaused('w70p', true);
+    $w70PauseSummary = $w70RecEngine->reconcileOnce(1);
+    $w70PauseRow = $w70RecStore->getChannel('w70p');
+    check(
+        ($w70PauseRow['observed_state'] ?? '') === 'PAUSED' && $w70RecStore->getTask('w70p:main') === null,
+        'w70 paused channel not spawned by reconcile',
+        (string)json_encode($w70PauseSummary)
+    );
+
+    // 系统页内存盘卡片与向导存储字段。
+    $w70SysHtml = \Streaming\Http\View::system([
+        'state' => ['channels' => 0, 'tasks' => 0, 'integrity' => 'ok', 'lease' => null],
+        'capabilities' => ['available' => false],
+        'listen' => 'tcp://127.0.0.1:18199',
+        'paths' => ['root' => '/x'],
+        'runtime' => ['tick_ms' => 1000],
+        'storage' => [[
+            'mount' => '/dev/shm/live', 'fstype' => 'tmpfs', 'total' => 33554432, 'used' => 17179869,
+            'free' => 16374563, 'ratio' => 0.512, 'level' => 'ok', 'channels' => 1, 'capacity' => 2,
+            'maxBytes' => 16777216, 'paused_channels' => 0,
+        ]],
+    ], ['csrf' => 'c', 'user' => 'admin', 'online' => true]);
+    check(
+        str_contains($w70SysHtml, '内存盘存储保护') && str_contains($w70SysHtml, '/dev/shm/live')
+            && str_contains($w70SysHtml, '51.2%') && str_contains($w70SysHtml, '1 / 2'),
+        'w70 system page storage card'
+    );
+    $w70NewHtml = \Streaming\Http\View::newChannel(['csrf' => 'c', 'user' => 'admin', 'online' => true, 'media' => $tmp . '/media-root']);
+    check(
+        str_contains($w70NewHtml, 'wiz-storage-type') && str_contains($w70NewHtml, 'wiz-storage-max-bytes')
+            && str_contains($w70NewHtml, 'wiz-storage-max-age') && str_contains($w70NewHtml, 'wiz-storage-root')
+            && str_contains($w70NewHtml, '"storage"'),
+        'w70 wizard storage fields'
+    );
+    $w70EditHtml = \Streaming\Http\View::editChannel('w70edit', [
+        'raw' => "#type transcode\n#storage.type tmpfs\n#storage.root /dev/shm/live\n#storage.maxBytes 1048576\n#storage.maxAge 10m\n",
+        'digest' => 'd',
+        'channel_id' => 'w70edit',
+    ], ['csrf' => 'c', 'user' => 'admin', 'online' => true]);
+    check(str_contains($w70EditHtml, '"type":"tmpfs"') && str_contains($w70EditHtml, '"maxAge":"10m"'), 'w70 wizard edit fills storage');
+    $w70AppJs = (string)@file_get_contents($root . '/public/assets/app.js');
+    check(str_contains($w70AppJs, 'wiz-storage-type') && str_contains($w70AppJs, '#storage.maxBytes'), 'w70 wizard js emits storage keys');
+    check(
+        (string)(new \ReflectionMethod(\Streaming\Infrastructure\CleanupManager::class, 'guardTmpfs'))->getName() === 'guardTmpfs'
+            && str_contains((string)@file_get_contents($root . '/bin/transcoderd'), 'guardTmpfs()'),
+        'w70 storage.hot runs guardTmpfs'
+    );
+
+    // 真实 tmpfs（Linux 专属，root 可挂载时执行）：80/90/95% 阈值、清理、暂停与恢复。
+    if (DIRECTORY_SEPARATOR === '/' && is_dir('/dev/shm') && function_exists('exec')) {
+        $w70Mnt = '/dev/shm/tva-w70-' . getmypid();
+        @mkdir($w70Mnt, 0700, true);
+        $w70MountRc = 1;
+        $w70MountOut = [];
+        @exec('mount -t tmpfs -o size=16M tmpfs ' . escapeshellarg($w70Mnt) . ' 2>/dev/null', $w70MountOut, $w70MountRc);
+        if ($w70MountRc === 0) {
+            try {
+                // 允许符号链接指向内存盘子目录（storage.root 可写/可判断为 tmpfs）。
+                $w70Link = $tmp . '/w70-tmpfs-link';
+                @unlink($w70Link);
+                @symlink($w70Mnt, $w70Link);
+                $w70LinkPlan = null;
+                try {
+                    $w70LinkPlan = $planner->plan($loader->loadString(
+                        "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+                            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n"
+                            . "#storage.type tmpfs\n#storage.root {$w70Link}\n#storage.maxBytes 1048576\n",
+                        'w70link'
+                    ), $context);
+                } catch (\Throwable $e) {
+                    $w70LinkPlan = null;
+                }
+                check(
+                    is_link($w70Link) && $w70LinkPlan !== null
+                        && \Streaming\Infrastructure\StorageGuard::isTmpfs($w70Link) === true
+                        && ($w70LinkPlan->processes[0]->labels['storageRoot'] ?? '') === $w70Link,
+                    'w70 symlink to tmpfs accepted as storage.root'
+                );
+                $w70RealStore = StateStore::open($tmp . '/w70real.sqlite');
+                $w70RealDir = $w70Mnt . '/hls';
+                @mkdir($w70RealDir, 0700, true);
+                $w70RealCleanup = new \Streaming\Infrastructure\CleanupManager($w70RealStore);
+                $w70RealStore->upsertChannel('rt', 'transcode', 'd', false);
+                $w70RealStore->upsertTask('rt:main', 'rt', 'main', 'on', 'h');
+                $w70RealStore->updateTask('rt:main', [
+                    'state' => 'RUNNING', 'output_kind' => 'hls', 'output_target' => $w70RealDir,
+                    'storage_type' => 'tmpfs', 'storage_max_bytes' => 10 * 1024 * 1024, 'priority' => 10,
+                ]);
+                $w70Total = (int)@disk_total_space($w70Mnt);
+                $w70Used = static function () use ($w70Mnt): int {
+                    return (int)@disk_total_space($w70Mnt) - (int)@disk_free_space($w70Mnt);
+                };
+                file_put_contents($w70RealDir . '/playlist.m3u8', "#EXTM3U\n#EXTINF:2,\nnew.ts\n");
+                file_put_contents($w70RealDir . '/new.ts', str_repeat('n', 2 * 1024 * 1024));
+                file_put_contents($w70RealDir . '/old1.ts', str_repeat('o', 2 * 1024 * 1024));
+                @touch($w70RealDir . '/old1.ts', time() - 120);
+                $w70Need80 = (int)floor($w70Total * 0.84) - $w70Used();
+                if ($w70Need80 > 0) {
+                    file_put_contents($w70RealDir . '/filler.dat', str_repeat('f', $w70Need80));
+                    @touch($w70RealDir . '/filler.dat', time() - 30);
+                }
+                $w70Real80 = $w70RealCleanup->guardTmpfs();
+                $w70RealKinds = array_column($w70RealStore->listEvents(null, 300), 'kind');
+                check(
+                    $w70Real80['warned'] >= 1 && in_array('storage.warn', $w70RealKinds, true)
+                        && is_file($w70RealDir . '/filler.dat') && is_file($w70RealDir . '/old1.ts'),
+                    'w70 real tmpfs 80% warns',
+                    sprintf('ratio=%.3f used=%d total=%d warned=%d', $w70Used() / max(1, $w70Total), $w70Used(), $w70Total, (int)$w70Real80['warned'])
+                );
+                $w70Need90 = (int)floor($w70Total * 0.93) - $w70Used();
+                if ($w70Need90 > 0) {
+                    file_put_contents($w70RealDir . '/extra.ts', str_repeat('e', $w70Need90));
+                    @touch($w70RealDir . '/extra.ts', time() - 30);
+                }
+                $w70Real90 = $w70RealCleanup->guardTmpfs();
+                check(
+                    $w70Real90['cleaned'] > 0 && !is_file($w70RealDir . '/old1.ts')
+                        && is_file($w70RealDir . '/new.ts') && is_file($w70RealDir . '/playlist.m3u8')
+                        && ($w70Used() / max(1, $w70Total)) < 0.90,
+                    'w70 real tmpfs 90% cleans old unreferenced files',
+                    sprintf('cleaned=%d ratio=%.3f', (int)$w70Real90['cleaned'], $w70Used() / max(1, $w70Total))
+                );
+                // 受保护数据占满到 ≥95%：清理无候选 → 暂停频道；删掉大文件回落后恢复。
+                @unlink($w70RealDir . '/extra.ts');
+                @unlink($w70RealDir . '/filler.dat');
+                $w70CanFree = (int)@disk_free_space($w70Mnt);
+                $w70BigSize = (int)floor($w70Total * 0.96) - $w70Used();
+                if ($w70BigSize > 0 && $w70BigSize < $w70CanFree) {
+                    file_put_contents($w70RealDir . '/big.ts', str_repeat('b', $w70BigSize));
+                    @touch($w70RealDir . '/big.ts', time() - 120);
+                    file_put_contents($w70RealDir . '/playlist.m3u8', "#EXTM3U\n#EXTINF:2,\nbig.ts\n#EXTINF:2,\nnew.ts\n");
+                }
+                $w70Real95 = $w70RealCleanup->guardTmpfs();
+                $w70RealRow = $w70RealStore->getChannel('rt');
+                check(
+                    $w70Real95['paused'] === ['rt'] && (int)($w70RealRow['storage_paused'] ?? 0) === 1
+                        && in_array('storage.pause', array_column($w70RealStore->listEvents(null, 300), 'kind'), true),
+                    'w70 real tmpfs 95% pauses channel',
+                    sprintf('ratio=%.3f paused=%s', $w70Used() / max(1, $w70Total), implode(',', (array)$w70Real95['paused']))
+                );
+                @unlink($w70RealDir . '/big.ts');
+                $w70RealResume = $w70RealCleanup->guardTmpfs();
+                $w70RealRow2 = $w70RealStore->getChannel('rt');
+                check(
+                    $w70RealResume['resumed'] === ['rt'] && (int)($w70RealRow2['storage_paused'] ?? 1) === 0
+                        && in_array('storage.resume', array_column($w70RealStore->listEvents(null, 300), 'kind'), true),
+                    'w70 real tmpfs recovery resumes channel',
+                    sprintf('ratio=%.3f', $w70Used() / max(1, $w70Total))
+                );
+            } finally {
+                @exec('umount ' . escapeshellarg($w70Mnt) . ' 2>/dev/null');
+                @rmdir($w70Mnt);
+            }
+        } else {
+            check(true, 'w70 real tmpfs tests skipped (tmpfs mount unavailable)');
+        }
+    } else {
+        check(true, 'w70 real tmpfs tests (linux only)');
+    }
 
     // W55（0.6.1）：multi-pass 稳定性 —— pass1 必须与 pass2 用同一套输出流，
     // 否则音频/视频起始时间不同（TS/RTMP 采集常见）时两遍 CFR 帧数会差 1-2 帧，

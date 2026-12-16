@@ -62,6 +62,7 @@ require_once __DIR__ . '/Infrastructure/ProfileRegistry.php';
 require_once __DIR__ . '/Infrastructure/Migrator.php';
 require_once __DIR__ . '/Infrastructure/StateStore.php';
 require_once __DIR__ . '/Infrastructure/LogCleaner.php';
+require_once __DIR__ . '/Infrastructure/StorageGuard.php';
 require_once __DIR__ . '/Infrastructure/CleanupManager.php';
 require_once __DIR__ . '/Infrastructure/ProcessIdentity.php';
 require_once __DIR__ . '/Infrastructure/ProcessHandle.php';

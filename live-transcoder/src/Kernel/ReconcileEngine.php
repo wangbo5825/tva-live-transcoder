@@ -157,10 +157,97 @@ final class ReconcileEngine
     {
         $config = $this->loader->loadString($raw, $name);
         $plan = $this->planner->plan($config, $this->context);
+        // W70/T4-46：新建 tmpfs 频道做容量准入（已有频道编辑不拦；启动时由 reconcile 再判）。
+        if (!is_file($this->channelPath($name))) {
+            $admissionError = $this->tmpfsAdmissionError($config);
+            if ($admissionError !== null) {
+                throw new \RuntimeException($admissionError);
+            }
+        }
         $preflight = $runPreflight
             ? $this->preflight->run($plan, $this->context, $this->skipPreflight)
             : [];
         return ['config' => $config, 'plan' => $plan, 'preflight' => $preflight];
+    }
+
+    private function channelPath(string $name): string
+    {
+        return rtrim($this->tvlistDir, '/\\') . DIRECTORY_SEPARATOR . $name . '.tvlist';
+    }
+
+    /**
+     * W70/T4-46：tmpfs 准入检查（创建/启动时）。
+     *
+     * 公式：可容纳频道数上限 capacity = floor(挂载总量 × 90% / 本频道 storage.maxBytes)；
+     * 同挂载已有 tmpfs 频道数（不含本频道）达到上限、或使用率 ≥95% 时拒绝，返回明确原因。
+     */
+    private function tmpfsAdmissionError(ChannelConfig $config): ?string
+    {
+        $type = strtolower(trim((string)$config->get('storage.type', 'disk')));
+        if ($type !== 'tmpfs') {
+            return null;
+        }
+        $maxBytes = (int)$config->get('storage.maxBytes', 0);
+        if ($maxBytes <= 0) {
+            return null; // 配置校验会给出 storage.maxBytes 字段错误
+        }
+        $dir = $this->storageDirOf($config);
+        if ($dir === null) {
+            return null;
+        }
+        $usage = \Streaming\Infrastructure\StorageGuard::usage($dir);
+        if ($usage === null) {
+            return null;
+        }
+        $mount = \Streaming\Infrastructure\StorageGuard::mountPoint($dir);
+        $existing = 0;
+        foreach (glob(rtrim($this->tvlistDir, '/\\') . '/*.tvlist') ?: [] as $file) {
+            $otherName = basename($file, '.tvlist');
+            if ($otherName === $config->name) {
+                continue;
+            }
+            try {
+                $other = $this->loader->loadFile($file);
+            } catch (\Throwable $e) {
+                continue;
+            }
+            if (strtolower(trim((string)$other->get('storage.type', 'disk'))) !== 'tmpfs') {
+                continue;
+            }
+            $otherDir = $this->storageDirOf($other);
+            if ($otherDir === null) {
+                continue;
+            }
+            if (\Streaming\Infrastructure\StorageGuard::mountPoint($otherDir) === $mount) {
+                $existing++;
+            }
+        }
+        $admission = \Streaming\Infrastructure\StorageGuard::admit($usage['total'], $usage['used'], $maxBytes, $existing);
+        return $admission['ok'] ? null : $admission['reason'];
+    }
+
+    /** 频道存储目录：storage.root 优先，否则第一个 hls/dash/image2 输出路径，最后回落到媒体根目录。 */
+    private function storageDirOf(ChannelConfig $config): ?string
+    {
+        $root = trim((string)$config->get('storage.root', ''));
+        if ($root !== '') {
+            return $root;
+        }
+        foreach ((array)$config->get('outputs', []) as $output) {
+            if (!is_array($output)) {
+                continue;
+            }
+            $type = strtolower((string)($output['type'] ?? ''));
+            if (!in_array($type, ['hls', 'dash', 'image2'], true)) {
+                continue;
+            }
+            $path = trim((string)($output['path'] ?? ''));
+            if ($path !== '') {
+                return $path;
+            }
+        }
+        $media = trim((string)($this->context->paths['media'] ?? ''));
+        return $media !== '' ? $media : null;
     }
 
     /**
@@ -199,6 +286,14 @@ final class ReconcileEngine
                     continue;
                 }
 
+                // W70/T4-46：内存盘 95% 保护暂停的频道——保持停止，等 Guard 在回落后清除标记（storage.resume）再自动拉起。
+                if ((int)($channel['storage_paused'] ?? 0) === 1) {
+                    $this->supervisor->stopChannel($config->name);
+                    $this->store->setObservedState($config->name, 'PAUSED');
+                    $summary['channels'][] = ['name' => $name, 'desired' => 'on', 'observed' => 'PAUSED', 'error' => null];
+                    continue;
+                }
+
                 // T6-02 按需转码：没有请求（且过了预热窗口）就不计划、不起进程，直接置 IDLE。
                 // 优先级：desired=off 的手动停止最高；其次是这里的按需空闲；再往下才是
                 // 依赖门控 / 定期重启 / 退避熔断（都只在“有请求要拉起”时生效）。
@@ -221,6 +316,34 @@ final class ReconcileEngine
                         ];
                         continue;
                     }
+                }
+
+                // W70/T4-46：tmpfs 启动准入（余量不足或使用率 ≥95% 时拒绝拉起，明确记录原因，不静默）。
+                // 已在运行的频道不在这里拦（由 guardTmpfs 在 95% 时按优先级暂停），避免反复写拒绝事件。
+                $hasActiveTask = false;
+                foreach ($this->store->listTasks($config->name) as $existingTask) {
+                    if (in_array(strtoupper((string)($existingTask['state'] ?? '')), ['RUNNING', 'STARTING', 'DEGRADED'], true)) {
+                        $hasActiveTask = true;
+                        break;
+                    }
+                }
+                $admissionError = $hasActiveTask ? null : $this->tmpfsAdmissionError($config);
+                if ($admissionError !== null) {
+                    $previous = (string)($channel['observed_state'] ?? '');
+                    if ($previous !== 'PAUSED') {
+                        $this->store->addEvent(
+                            null,
+                            $config->name,
+                            'storage.admission_denied',
+                            $previous === '' ? null : $previous,
+                            'PAUSED',
+                            'tmpfs',
+                            $admissionError
+                        );
+                    }
+                    $this->store->setObservedState($config->name, 'PAUSED');
+                    $summary['channels'][] = ['name' => $name, 'desired' => 'on', 'observed' => 'PAUSED', 'error' => $admissionError];
+                    continue;
                 }
 
                 $config = $this->withActiveSource($config);

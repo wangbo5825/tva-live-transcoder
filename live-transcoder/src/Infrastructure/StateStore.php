@@ -257,6 +257,31 @@ final class StateStore
         $stmt->execute([':name' => $name]);
     }
 
+    /**
+     * W70/T4-46：内存盘保护暂停/恢复（95% 紧急阈值时暂停低优先级频道，回落后自动恢复）。
+     */
+    public function setStoragePaused(string $name, bool $paused, ?int $at = null): void
+    {
+        $stmt = $this->pdo->prepare(
+            'UPDATE channels SET storage_paused = :paused, storage_paused_at = :at, updated_at = :now WHERE name = :name'
+        );
+        $stmt->execute([
+            ':paused' => $paused ? 1 : 0,
+            ':at' => $paused ? ($at ?? $this->now()) : null,
+            ':now' => $this->now(),
+            ':name' => $name,
+        ]);
+    }
+
+    /**
+     * @return list<array<string,mixed>> 当前处于存储保护暂停状态的频道
+     */
+    public function listStoragePausedChannels(): array
+    {
+        $stmt = $this->pdo->query('SELECT * FROM channels WHERE storage_paused = 1 ORDER BY name');
+        return $stmt->fetchAll();
+    }
+
     public function latestPlanDigest(string $channel): ?string
     {
         $stmt = $this->pdo->prepare('SELECT digest FROM plan_snapshots WHERE channel = :channel ORDER BY id DESC LIMIT 1');
@@ -303,6 +328,7 @@ final class StateStore
             'quality_factor', 'quality_updated_at', 'quality_high', 'quality_low',
             'active_source_id', 'failover_count', 'source_down_since', 'passlog', 'batch',
             'list_size', 'delete_threshold',
+            'storage_max_age', 'priority',
         ];
         $sets = [];
         $params = [':id' => $id, ':now' => $this->now()];

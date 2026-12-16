@@ -9,10 +9,39 @@ final class CleanupManager
     /** W66：过期切片兜底清理的最小保留窗口（秒）。 */
     public const SEGMENT_SWEEP_MIN_WINDOW = 60;
 
-    /** @var array<string,int> channel => 上次告警时间 */
+    /** W70/T4-46：内存盘（tmpfs）阈值——80% 预警、90% 清理、95% 保护；清理到 88% 以下留余量。 */
+    public const TMPFS_WARN_RATIO = 0.80;
+    public const TMPFS_HIGH_RATIO = 0.90;
+    public const TMPFS_EMERGENCY_RATIO = 0.95;
+    public const TMPFS_CLEAN_TARGET = 0.88;
+    public const TMPFS_ALERT_COOLDOWN = 300;
+    /** tmpfs 热清理的写入保护窗口（秒）：最近写入的文件不删。 */
+    public const HOT_GRACE_SECONDS = 5;
+
+    /** @var array<string,int> channel|mount => 上次告警时间 */
     private array $lastStorageAlert = [];
 
-    public function __construct(private readonly StateStore $store) {}
+    /**
+     * @param ?\Closure $usageProbe fn(string $dir): ?array{total:int,free?:int,used?:int,ratio?:float,mount?:string}（测试注入）
+     * @param ?\Closure $fsTypeProbe fn(string $dir): ?string（测试注入）
+     */
+    public function __construct(
+        private readonly StateStore $store,
+        private readonly ?\Closure $usageProbe = null,
+        private readonly ?\Closure $fsTypeProbe = null,
+    ) {}
+
+    private function probeUsage(string $dir): ?array
+    {
+        $usage = $this->usageProbe !== null ? ($this->usageProbe)($dir) : \Streaming\Infrastructure\StorageGuard::usage($dir);
+        return is_array($usage) ? $usage : null;
+    }
+
+    private function probeFsType(string $dir): ?string
+    {
+        $fs = $this->fsTypeProbe !== null ? ($this->fsTypeProbe)($dir) : \Streaming\Infrastructure\StorageGuard::fsType($dir);
+        return is_string($fs) ? $fs : null;
+    }
 
     /**
      * W66：过期切片兜底清理间隔（秒）。
@@ -334,6 +363,7 @@ final class CleanupManager
 
     /**
      * 当前 playlist/manifest 引用的文件、以及清单文件本身，都视为活动文件。
+     * 除切片行外也解析 `URI="..."` 属性（fMP4 的 EXT-X-MAP、HLS 子清单、DASH 的 SegmentURL 等）。
      *
      * @param list<string> $files
      * @return array<string,true>
@@ -347,24 +377,8 @@ final class CleanupManager
                 continue;
             }
             $active[$file] = true;
-            $raw = @file_get_contents($file);
-            if (!is_string($raw)) {
-                continue;
-            }
-            foreach (preg_split('/\R/', $raw) ?: [] as $line) {
-                $line = trim($line);
-                if ($line === '' || str_starts_with($line, '#')) {
-                    continue;
-                }
-                if (preg_match('#^[a-z][a-z0-9+.-]*://#i', $line) === 1) {
-                    continue;
-                }
-                $path = str_starts_with($line, '/') ? $line : $dir . '/' . $line;
-                $real = realpath($path);
-                if ($real !== false) {
-                    $active[$real] = true;
-                }
-                $active[$dir . '/' . basename($line)] = true;
+            foreach ($this->manifestReferences($file) as $ref) {
+                $active[$ref] = true;
             }
         }
         return $active;
@@ -599,5 +613,413 @@ final class CleanupManager
             }
         }
         return $refs;
+    }
+
+    /**
+     * W70/T4-46：内存盘（tmpfs）挂载点热检查（5s 任务 storage.hot 调用，与 enforceQuota 并行）。
+     *
+     * 阈值与动作：
+     * - ≥80%：storage.warn 预警（每频道每级别 300s 冷却）；
+     * - ≥90%：跨频道安全清理（不删 playlist/清单引用、活动文件、最新切片、5s 内写入的文件、sprite 最新产物、
+     *   init.mp4；已暂停/停止频道的过期清单与旧文件可清），清理到总量 88% 以下；写 storage.cleaned；
+     * - 清理后仍 ≥95%：进入保护——按优先级（输入 priority，升序=低优先级先）暂停频道（channels.storage_paused=1），
+     *   写 storage.pause 事件；守护进程随后停止其进程，reconcile 不再拉起；
+     *   挂载使用率回落到 <90% 后自动恢复（storage.resume），下一次 reconcile 自动拉起。
+     *
+     * 返回的 paused 为“本轮新暂停”的频道列表（调用方负责停进程）；resumed 为“本轮恢复”的频道列表。
+     *
+     * @return array{checked:int,warned:int,cleaned:int,bytes:int,paused:list<string>,resumed:list<string>,mounts:list<array<string,mixed>>}
+     */
+    public function guardTmpfs(?int $now = null): array
+    {
+        $now ??= time();
+        $result = [
+            'checked' => 0, 'warned' => 0, 'cleaned' => 0, 'bytes' => 0,
+            'paused' => [], 'resumed' => [], 'mounts' => [],
+        ];
+        $tasks = $this->store->listTasks();
+        $pausedMap = [];
+        foreach ($this->store->listStoragePausedChannels() as $row) {
+            $pausedMap[(string)($row['name'] ?? '')] = true;
+        }
+
+        // 频道信息（来自任务行）：配额、保留期、优先级
+        $channelInfo = [];
+        foreach ($tasks as $task) {
+            $channel = (string)($task['channel'] ?? '');
+            if ($channel === '') {
+                continue;
+            }
+            if (!isset($channelInfo[$channel])) {
+                $channelInfo[$channel] = ['maxBytes' => 0, 'maxAge' => 0, 'priority' => null];
+            }
+            $kind = strtolower((string)($task['output_kind'] ?? ''));
+            $role = (string)($task['role'] ?? '');
+            $isMain = $role === 'main' || str_starts_with($role, 'unit-');
+            if ($isMain && $channelInfo[$channel]['priority'] === null) {
+                $channelInfo[$channel]['priority'] = (int)($task['priority'] ?? 0);
+            }
+            if ($isMain || in_array($kind, ['hls', 'dash', 'preview'], true)) {
+                $channelInfo[$channel]['maxBytes'] = max($channelInfo[$channel]['maxBytes'], (int)($task['storage_max_bytes'] ?? 0));
+                $channelInfo[$channel]['maxAge'] = max($channelInfo[$channel]['maxAge'], (int)($task['storage_max_age'] ?? 0));
+            }
+        }
+
+        // 汇总挂载点：storage_type=tmpfs 的任务，或输出目录落在 tmpfs 挂载上的任务
+        $mounts = [];
+        foreach ($tasks as $task) {
+            $kind = strtolower((string)($task['output_kind'] ?? ''));
+            if (!in_array($kind, ['hls', 'dash', 'preview'], true)) {
+                continue;
+            }
+            $dir = rtrim((string)($task['output_target'] ?? ''), '/\\');
+            if ($dir === '' || !is_dir($dir)) {
+                continue;
+            }
+            $isTmpfsTask = strtolower((string)($task['storage_type'] ?? '')) === 'tmpfs';
+            $fsType = $this->probeFsType($dir);
+            if (!$isTmpfsTask && $fsType !== 'tmpfs') {
+                continue;
+            }
+            $usage = $this->probeUsage($dir);
+            if ($usage === null || (int)($usage['total'] ?? 0) <= 0) {
+                continue;
+            }
+            $mountKey = (string)($usage['mount'] ?? '');
+            if ($mountKey === '') {
+                $mountKey = \Streaming\Infrastructure\StorageGuard::mountPoint($dir);
+            }
+            $channel = (string)($task['channel'] ?? '');
+            if (!isset($mounts[$mountKey])) {
+                $mounts[$mountKey] = [
+                    'mount' => $mountKey, 'fstype' => $fsType, 'probeDir' => $dir,
+                    'total' => 0, 'used' => 0, 'free' => 0, 'ratio' => 0.0,
+                    'channels' => [], 'tasks' => [],
+                ];
+            }
+            $mounts[$mountKey]['fstype'] = $mounts[$mountKey]['fstype'] ?? $fsType;
+            $mounts[$mountKey]['total'] = (int)$usage['total'];
+            $mounts[$mountKey]['used'] = (int)($usage['used'] ?? 0);
+            $mounts[$mountKey]['free'] = (int)($usage['free'] ?? 0);
+            $mounts[$mountKey]['ratio'] = (float)($usage['ratio'] ?? 0);
+            if ($channel !== '' && !in_array($channel, $mounts[$mountKey]['channels'], true)) {
+                $mounts[$mountKey]['channels'][] = $channel;
+            }
+            $mounts[$mountKey]['tasks'][] = $task;
+        }
+
+        foreach ($mounts as $mountKey => $mount) {
+            $result['checked']++;
+            $usage = ['total' => $mount['total'], 'used' => $mount['used'], 'free' => $mount['free'], 'ratio' => $mount['ratio']];
+            $ratio = (float)$mount['ratio'];
+            $channels = $mount['channels'];
+
+            if ($ratio >= self::TMPFS_HIGH_RATIO) {
+                $targetBytes = (int)floor($mount['total'] * self::TMPFS_CLEAN_TARGET);
+                $wantFree = max(0, (int)$usage['used'] - $targetBytes);
+                if ($wantFree > 0) {
+                    $trim = $this->trimMount($mount, $wantFree, $now, $channelInfo);
+                    $result['cleaned'] += $trim['files'];
+                    $result['bytes'] += $trim['bytes'];
+                    $after = $this->probeUsage((string)$mount['probeDir']);
+                    if ($after !== null && (int)($after['total'] ?? 0) > 0) {
+                        $usage = [
+                            'total' => (int)$after['total'],
+                            'used' => (int)($after['used'] ?? 0),
+                            'free' => (int)($after['free'] ?? 0),
+                            'ratio' => (float)($after['ratio'] ?? 0),
+                        ];
+                        $ratio = (float)$usage['ratio'];
+                    }
+                }
+            }
+
+            // 预警/偏高/紧急事件（每频道每级别 300s 冷却）
+            if ($ratio >= self::TMPFS_WARN_RATIO) {
+                $kind = $ratio >= self::TMPFS_EMERGENCY_RATIO
+                    ? 'storage.emergency'
+                    : ($ratio >= self::TMPFS_HIGH_RATIO ? 'storage.high' : 'storage.warn');
+                $result['warned'] += $this->mountAlert($mountKey, $mount, $usage, $kind, $now);
+            }
+
+            // 95% 保护：清理后仍 ≥95% → 暂停低优先级频道（按 priority 升序，估算每个频道约占用其 maxBytes）
+            if ($ratio >= self::TMPFS_EMERGENCY_RATIO) {
+                $needFree = max(0, (int)$usage['used'] - (int)floor($mount['total'] * self::TMPFS_HIGH_RATIO));
+                $candidates = $channels;
+                usort($candidates, static function (string $a, string $b) use ($channelInfo): int {
+                    $pa = $channelInfo[$a]['priority'] ?? 10;
+                    $pb = $channelInfo[$b]['priority'] ?? 10;
+                    return ($pa <=> $pb) ?: strcmp($a, $b);
+                });
+                foreach ($candidates as $channel) {
+                    if ($needFree <= 0) {
+                        break;
+                    }
+                    if (isset($pausedMap[$channel])) {
+                        continue;
+                    }
+                    $this->store->setStoragePaused($channel, true, $now);
+                    $pausedMap[$channel] = true;
+                    $result['paused'][] = $channel;
+                    $maxBytes = max(1, (int)($channelInfo[$channel]['maxBytes'] ?? 0));
+                    $needFree -= min($maxBytes, max(1, (int)$usage['used']));
+                    $this->store->addEvent(
+                        $this->firstTaskId($mount, $channel),
+                        $channel,
+                        'storage.pause',
+                        null,
+                        'PAUSED',
+                        'emergency',
+                        sprintf(
+                            'mount=%s ratio=%.1f%% used=%d total=%d priority=%d',
+                            $mountKey,
+                            $ratio * 100,
+                            (int)$usage['used'],
+                            (int)$mount['total'],
+                            (int)($channelInfo[$channel]['priority'] ?? 0)
+                        )
+                    );
+                }
+            }
+
+            $result['mounts'][] = [
+                'mount' => $mountKey,
+                'fstype' => (string)($mount['fstype'] ?? ''),
+                'total' => (int)$mount['total'],
+                'used' => (int)$usage['used'],
+                'free' => (int)$usage['free'],
+                'ratio' => $ratio,
+                'level' => \Streaming\Infrastructure\StorageGuard::level($ratio),
+                'channels' => $channels,
+                'paused' => array_values(array_intersect($channels, array_keys($pausedMap))),
+            ];
+        }
+
+        // 恢复：已暂停频道所在挂载使用率回落到 <90% → 清除暂停，下一次 reconcile 自动拉起
+        foreach (array_keys($pausedMap) as $channel) {
+            if (in_array($channel, $result['paused'], true)) {
+                continue;
+            }
+            $ratio = null;
+            foreach ($tasks as $task) {
+                if ((string)($task['channel'] ?? '') !== $channel) {
+                    continue;
+                }
+                $kind = strtolower((string)($task['output_kind'] ?? ''));
+                if (!in_array($kind, ['hls', 'dash', 'preview'], true)) {
+                    continue;
+                }
+                $dir = rtrim((string)($task['output_target'] ?? ''), '/\\');
+                if ($dir === '' || !is_dir($dir)) {
+                    continue;
+                }
+                $u = $this->probeUsage($dir);
+                if ($u !== null && (int)($u['total'] ?? 0) > 0) {
+                    $ratio = (float)($u['ratio'] ?? 0);
+                    break;
+                }
+            }
+            if ($ratio === null || $ratio < self::TMPFS_HIGH_RATIO) {
+                $this->store->setStoragePaused($channel, false);
+                $this->store->addEvent(
+                    null,
+                    $channel,
+                    'storage.resume',
+                    'PAUSED',
+                    'STOPPED',
+                    'recovered',
+                    sprintf('ratio=%.1f%%', ($ratio ?? 0) * 100)
+                );
+                $result['resumed'][] = $channel;
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * 挂载级告警事件（每频道每级别冷却 300s）。
+     *
+     * @param array<string,mixed> $mount
+     * @param array<string,mixed> $usage
+     */
+    private function mountAlert(string $mountKey, array $mount, array $usage, string $kind, int $now): int
+    {
+        $written = 0;
+        foreach ((array)($mount['channels'] ?? []) as $channel) {
+            $key = $mountKey . '|' . (string)$channel . '|' . $kind;
+            $last = $this->lastStorageAlert[$key] ?? 0;
+            if ($now - $last < self::TMPFS_ALERT_COOLDOWN) {
+                continue;
+            }
+            $this->lastStorageAlert[$key] = $now;
+            $this->store->addEvent(
+                $this->firstTaskId($mount, (string)$channel),
+                (string)$channel,
+                $kind,
+                null,
+                null,
+                'tmpfs',
+                sprintf(
+                    'mount=%s used=%d total=%d ratio=%.1f%% free=%d',
+                    $mountKey,
+                    (int)($usage['used'] ?? 0),
+                    (int)($mount['total'] ?? 0),
+                    (float)($usage['ratio'] ?? 0) * 100,
+                    (int)($usage['free'] ?? 0)
+                )
+            );
+            $written++;
+        }
+        return $written;
+    }
+
+    /**
+     * @param array<string,mixed> $mount
+     */
+    private function firstTaskId(array $mount, string $channel): ?string
+    {
+        foreach ((array)($mount['tasks'] ?? []) as $task) {
+            if ((string)($task['channel'] ?? '') === $channel) {
+                return (string)($task['id'] ?? '');
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 跨频道清理一个 tmpfs 挂载上的安全可删文件，直到释放 wantFree 字节。
+     *
+     * @param array<string,mixed> $mount
+     * @param array<string,array{maxBytes:int,maxAge:int,priority:?int}> $channelInfo
+     * @return array{files:int,bytes:int}
+     */
+    private function trimMount(array $mount, int $wantFree, int $now, array $channelInfo): array
+    {
+        $freed = 0;
+        $deleted = 0;
+        $bytes = 0;
+        $deletedByChannel = [];
+        $dirs = [];
+        foreach ((array)($mount['tasks'] ?? []) as $task) {
+            $dir = rtrim((string)($task['output_target'] ?? ''), '/\\');
+            if ($dir === '' || !is_dir($dir)) {
+                continue;
+            }
+            $dirs[$dir][] = $task;
+        }
+        foreach ($dirs as $dir => $dirTasks) {
+            if ($freed >= $wantFree) {
+                break;
+            }
+            $channel = (string)($dirTasks[0]['channel'] ?? '');
+            $maxAge = (int)($channelInfo[$channel]['maxAge'] ?? 0);
+            $producing = false;
+            foreach ($dirTasks as $task) {
+                if (in_array(strtoupper((string)($task['state'] ?? '')), ['RUNNING', 'STARTING', 'DEGRADED', 'PENDING'], true)) {
+                    $producing = true;
+                    break;
+                }
+            }
+            foreach ($this->hotCandidates($dir, $now, $producing, $maxAge) as $candidate) {
+                if ($freed >= $wantFree) {
+                    break;
+                }
+                $path = (string)$candidate['path'];
+                if (!is_file($path)) {
+                    continue;
+                }
+                $size = @filesize($path) ?: 0;
+                if (@unlink($path)) {
+                    $freed += $size;
+                    $deleted++;
+                    $bytes += $size;
+                    $deletedByChannel[$channel][0] = ($deletedByChannel[$channel][0] ?? 0) + 1;
+                    $deletedByChannel[$channel][1] = ($deletedByChannel[$channel][1] ?? 0) + $size;
+                }
+            }
+        }
+        foreach ($deletedByChannel as $channel => $stats) {
+            $this->store->addEvent(
+                $this->firstTaskId($mount, (string)$channel),
+                (string)$channel,
+                'storage.cleaned',
+                null,
+                null,
+                'storage.cleaned',
+                sprintf('deleted=%d bytes=%d mount=%s', (int)$stats[0], (int)$stats[1], (string)($mount['mount'] ?? ''))
+            );
+        }
+        return ['files' => $deleted, 'bytes' => $bytes];
+    }
+
+    /**
+     * 热清理候选文件（按最旧优先；超过 maxAge 的排在最前）：
+     * - 运行中的频道：保护清单文件与其引用（含 URI 属性）、每个目录最新文件、5s 内写入、init.mp4、sprite*；
+     * - 已停止/暂停的频道：只保留 5s 内写入的文件，其余（含过期清单）可删。
+     *
+     * @return list<array{path:string,mtime:int,expired:bool}>
+     */
+    private function hotCandidates(string $dir, int $now, bool $producing, int $maxAge): array
+    {
+        $files = [];
+        $iterator = @new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS | \FilesystemIterator::CURRENT_AS_FILEINFO)
+        );
+        foreach ($iterator as $file) {
+            if (!$file instanceof \SplFileInfo || !$file->isFile() || $file->isLink()) {
+                continue;
+            }
+            $base = $file->getFilename();
+            if (preg_match('/^sprite/i', $base) === 1 || strtolower($base) === 'init.mp4') {
+                continue; // W67 雪碧图最新产物 / fMP4 init 段永不删
+            }
+            $path = $file->getPathname();
+            $real = realpath($path);
+            $files[] = $real !== false ? $real : $path;
+        }
+        $grace = $now - self::HOT_GRACE_SECONDS;
+        $active = $producing ? $this->activeFiles($dir, $files) : [];
+        $newestPath = [];
+        foreach ($files as $file) {
+            $parent = dirname($file);
+            // 最新文件保护只针对分片目录：清单本身由 activeFiles 保护，preview 目录按保留期/最旧优先清理。
+            if (strtolower(basename($parent)) === 'preview') {
+                continue;
+            }
+            if (preg_match('/\.(m3u8|mpd)$/i', basename($file)) === 1) {
+                continue;
+            }
+            $mtime = @filemtime($file) ?: 0;
+            if (!isset($newestPath[$parent]) || $mtime > $newestPath[$parent]['mtime']) {
+                $newestPath[$parent] = ['path' => $file, 'mtime' => $mtime];
+            }
+        }
+        $expireCutoff = $maxAge > 0 ? $now - $maxAge : null;
+        $candidates = [];
+        foreach ($files as $file) {
+            if (isset($active[$file])) {
+                continue;
+            }
+            $mtime = @filemtime($file) ?: 0;
+            if ($mtime > $grace) {
+                continue;
+            }
+            if ($producing && ($newestPath[dirname($file)]['path'] ?? '') === $file) {
+                continue;
+            }
+            $candidates[] = [
+                'path' => $file,
+                'mtime' => $mtime,
+                'expired' => $expireCutoff !== null && $mtime < $expireCutoff,
+            ];
+        }
+        usort($candidates, static function (array $a, array $b): int {
+            if ($a['expired'] !== $b['expired']) {
+                return $a['expired'] ? -1 : 1;
+            }
+            return ($a['mtime'] <=> $b['mtime']) ?: strcmp($a['path'], $b['path']);
+        });
+        return $candidates;
     }
 }

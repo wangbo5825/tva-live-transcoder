@@ -188,7 +188,27 @@ SQL);
         $this->ensureChannelId($pdo);
         $this->ensureChannelLifecycleColumns($pdo);
         $this->ensureIncidentColumns($pdo);
+        $this->ensureStorageColumns($pdo);
         $this->ensureQuarantineRetryWindow($pdo);
+    }
+
+    /**
+     * W70/T4-46：tmpfs 存储保护状态（频道暂停标记）与任务级存储标签（保留期、优先级）。
+     */
+    private function ensureStorageColumns(PDO $pdo): void
+    {
+        $existing = [];
+        foreach ($pdo->query('PRAGMA table_info(channels)')->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $existing[(string)$row['name']] = true;
+        }
+        foreach ([
+            'storage_paused' => 'INTEGER NOT NULL DEFAULT 0',
+            'storage_paused_at' => 'INTEGER',
+        ] as $name => $type) {
+            if (!isset($existing[$name])) {
+                $pdo->exec("ALTER TABLE channels ADD COLUMN {$name} {$type}");
+            }
+        }
     }
 
     /**
@@ -376,6 +396,9 @@ SQL);
             // W66：过期切片兜底清理的保留窗口参数（list + deleteThreshold）× segment。
             'list_size' => 'INTEGER',
             'delete_threshold' => 'INTEGER',
+            // W70/T4-46：tmpfs 存储保留期（秒）与频道优先级（低优先级频道在 95% 保护时先暂停）。
+            'storage_max_age' => 'INTEGER',
+            'priority' => 'INTEGER',
         ];
         foreach ($columns as $name => $definition) {
             if (!isset($existing[$name])) {

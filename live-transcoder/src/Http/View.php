@@ -436,6 +436,8 @@ final class View
             'inputs' => [['url' => 'rtsp://127.0.0.1/live/new-channel', 'proto' => 'auto', 'priority' => '10']],
             'outputs' => [['name' => 'hls', 'type' => 'hls', 'profile' => 'h264-720',
                 'target' => $defaultTarget, 'segment' => '2', 'list' => '6', 'deleteThreshold' => '3']],
+            // W70/T4-46：存储类型与内存盘配额/保留期/根目录（默认磁盘，行为不变）。
+            'storage' => ['type' => 'disk', 'root' => '', 'maxBytes' => '', 'maxAge' => '0'],
         ];
         $template = "#type transcode\n#enabled false\n#inputs.0.url rtsp://127.0.0.1/live/new-channel\n"
             . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
@@ -573,6 +575,13 @@ final class View
             'desc' => $desc,
             'inputs' => $inList,
             'outputs' => $outList,
+            // W70/T4-46：存储类型/根目录/配额/保留期回填到向导。
+            'storage' => [
+                'type' => strtolower((string)($map['storage.type'] ?? 'disk')) === 'tmpfs' ? 'tmpfs' : 'disk',
+                'root' => (string)($map['storage.root'] ?? ''),
+                'maxBytes' => (string)($map['storage.maxBytes'] ?? ''),
+                'maxAge' => (string)($map['storage.maxAge'] ?? '0'),
+            ],
         ];
     }
 
@@ -599,10 +608,11 @@ final class View
             }
         }
         $media = rtrim((string)($ctx['media'] ?? ''), '/\\');
+        $storage = is_array($v['storage'] ?? null) ? $v['storage'] : ['type' => 'disk', 'root' => '', 'maxBytes' => '', 'maxAge' => '0'];
         $init = json_encode(
-            ['inputs' => $v['inputs'], 'outputs' => $v['outputs'], 'profiles' => $profiles, 'media' => $media],
+            ['inputs' => $v['inputs'], 'outputs' => $v['outputs'], 'profiles' => $profiles, 'media' => $media, 'storage' => $storage],
             JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP
-        ) ?: '{"inputs":[],"outputs":[],"profiles":[],"media":""}';
+        ) ?: '{"inputs":[],"outputs":[],"profiles":[],"media":"","storage":{"type":"disk","root":"","maxBytes":"","maxAge":"0"}}';
 
         return '
 <div class="page-head">
@@ -656,6 +666,28 @@ final class View
         <div id="wiz-outputs"></div>
         <button type="button" class="btn btn-sm" data-wiz-add="output" style="margin-top:8px">+ 添加输出</button>
         <div id="wiz-merge-preview" class="inline-note" style="margin-top:12px"></div>
+        <div class="card" style="margin-top:14px">
+          <div class="card-hd"><div><h3 class="card-title">存储保护</h3><div class="card-sub">磁盘或内存盘（tmpfs）</div></div></div>
+          <div class="card-bd">
+            <div class="form-grid">
+              <div class="field"><label for="wiz-storage-type">存储位置</label>
+                <select id="wiz-storage-type">
+                  <option value="disk">磁盘</option>
+                  <option value="tmpfs">内存盘（tmpfs，如 /dev/shm/live）</option>
+                </select>
+                <div class="hint">内存盘断电或重启后数据不保留；必须设置容量上限。使用率 80% 预警、90% 自动清理、95% 暂停低优先级频道。</div></div>
+              <div class="field"><label for="wiz-storage-root">存储根目录（可选）</label>
+                <input id="wiz-storage-root" type="text" placeholder="/dev/shm/live">
+                <div class="hint">对应 #storage.root；输出未填目标时默认落到这里（允许符号链接到内存盘）</div></div>
+              <div class="field"><label for="wiz-storage-max-bytes">容量上限（字节）</label>
+                <input id="wiz-storage-max-bytes" type="number" min="0" placeholder="内存盘必填，例如 4294967296">
+                <div class="hint">单频道配额；内存盘必须大于 0。可容纳频道数 = 挂载总量 × 90% ÷ 本值</div></div>
+              <div class="field"><label for="wiz-storage-max-age">保留期</label>
+                <input id="wiz-storage-max-age" type="text" placeholder="0 或 off 不限；如 30s / 10m / 1h / 1d">
+                <div class="hint">超过保留期的旧文件在清理时优先删除</div></div>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="wizard-pane" data-pane="3">
@@ -1117,6 +1149,7 @@ final class View
   </section>
 </div>
 ' . self::gpuCard((array)($data['gpu'] ?? [])) . '
+' . self::storageCard((array)($data['storage'] ?? [])) . '
 <section class="card" style="margin-top:16px">
   <div class="card-hd"><div><h3 class="card-title">运行设置</h3><div class="card-sub">修改后重新启动服务生效</div></div></div>
   <div class="card-bd">
@@ -1165,6 +1198,61 @@ final class View
             . '<p class="hint">GPU 硬件编码、ABR 多码率、多输入故障切换、图片/动态水印、发布模式与访问策略、运行期钩子、质量历史与故障快照、批量操作、兼容模式与权限，均为商用能力；了解商用版请联系维护方。</p></section>';
 
         return self::layout('系统', 'system', $body, $ctx + ['crumb' => '系统', 'sub' => '运行状态与诊断']);
+    }
+
+    /**
+     * W70/T4-46：内存盘（tmpfs）存储保护卡片——使用率、阈值状态、可用频道数估算。
+     *
+     * @param list<array<string,mixed>> $rows
+     */
+    private static function storageCard(array $rows): string
+    {
+        $levelLabels = [
+            'ok' => ['正常', 'ok'],
+            'warn' => ['预警（≥80%）', 'warn'],
+            'high' => ['偏高（≥90%，自动清理）', 'warn'],
+            'emergency' => ['紧急保护（≥95%，暂停低优先级）', 'bad'],
+        ];
+        if ($rows === []) {
+            $html = '<div class="empty">未配置内存盘存储。频道存储位置可选磁盘或内存盘（如 /dev/shm/live）；内存盘必须设置容量上限，使用率 80% 预警、90% 自动清理、95% 暂停低优先级频道。</div>';
+        } else {
+            $body = '';
+            foreach ($rows as $row) {
+                if (!is_array($row)) {
+                    continue;
+                }
+                $ratio = (float)($row['ratio'] ?? 0);
+                $level = (string)($row['level'] ?? 'ok');
+                [$label, $pill] = $levelLabels[$level] ?? [$level, 'idle'];
+                $total = (int)($row['total'] ?? 0);
+                $used = (int)($row['used'] ?? 0);
+                $free = (int)($row['free'] ?? 0);
+                $capacity = (int)($row['capacity'] ?? 0);
+                $maxBytes = (int)($row['maxBytes'] ?? 0);
+                $channels = (int)($row['channels'] ?? 0);
+                $paused = (int)($row['paused_channels'] ?? 0);
+                $body .= '<tr>'
+                    . '<td class="mono">' . self::e((string)($row['mount'] ?? '')) . '</td>'
+                    . '<td>' . self::e((string)($row['fstype'] ?? '') !== '' ? (string)$row['fstype'] : '—') . '</td>'
+                    . '<td>' . self::e(\Streaming\Infrastructure\StorageGuard::formatBytes($total)) . '</td>'
+                    . '<td>' . self::e(\Streaming\Infrastructure\StorageGuard::formatBytes($used))
+                    . '（' . sprintf('%.1f%%', $ratio * 100) . '）</td>'
+                    . '<td>' . self::e(\Streaming\Infrastructure\StorageGuard::formatBytes($free)) . '</td>'
+                    . '<td><span class="pill ' . $pill . '">' . self::e($label) . '</span></td>'
+                    . '<td>' . $channels . ' / ' . ($capacity > 0 ? (string)$capacity : '—') . '</td>'
+                    . '<td>' . ($paused > 0 ? $paused . ' 个暂停' : '—') . '</td>'
+                    . '</tr>';
+            }
+            $html = '<div class="table-wrap"><table><thead><tr>'
+                . '<th>挂载点</th><th>文件系统</th><th>总量</th><th>已用</th><th>可用</th><th>阈值状态</th><th>频道 / 估算上限</th><th>保护暂停</th>'
+                . '</tr></thead><tbody>' . $body . '</tbody></table></div>'
+                . '<div class="hint" style="margin-top:8px">估算上限 = 挂载总量 × 90% ÷ 每频道容量上限（storage.maxBytes）；'
+                . '创建或启动时超过上限或使用率达到 95% 会被拒绝准入并记录原因。</div>';
+        }
+        return '<section class="card" style="margin-top:16px">'
+            . '<div class="card-hd"><div><h3 class="card-title">内存盘存储保护</h3>'
+            . '<div class="card-sub">80% 预警 · 90% 自动清理 · 95% 暂停低优先级频道</div></div></div>'
+            . '<div class="card-bd">' . $html . '</div></section>';
     }
 
     /**
@@ -2024,6 +2112,7 @@ final class View
             $d === 'ON' && $o === 'BACKOFF' => '等待重试',
             $d === 'ON' && $o === 'FAILED' => '启动失败',
             $d === 'ON' && $o === 'QUARANTINED' => '多次失败，已暂停',
+            $o === 'PAUSED' => '存储保护暂停',
             $o === 'IDLE' => '按需待机',
             $o === 'ORPHANED' => '进程异常',
             $o === 'DEGRADED' => '输出异常',
@@ -2067,6 +2156,7 @@ final class View
             'BACKOFF' => '等待重试',
             'STOPPED' => '已停止',
             'IDLE' => '空闲',
+            'PAUSED' => '存储保护暂停',
             default => $state,
         };
     }
@@ -2192,7 +2282,7 @@ final class View
     {
         return match (strtoupper($state)) {
             'RUNNING', 'STARTING' => 'running',
-            'DEGRADED' => 'degraded',
+            'DEGRADED', 'PAUSED' => 'degraded',
             'FAILED', 'QUARANTINED' => 'failed',
             default => 'stopped',
         };

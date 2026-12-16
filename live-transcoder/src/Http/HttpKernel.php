@@ -1405,7 +1405,86 @@ final class HttpKernel
                 \Streaming\Kernel\EncoderCatalog::deviceProbe(true)
             ),
             'api_token' => ['source' => (string)($this->config['api']['token_source'] ?? '')],
+            // W70/T4-46：内存盘（tmpfs）使用率、可用频道数估算与阈值状态。
+            'storage' => $this->storageOverview(),
         ];
+    }
+
+    /**
+     * W70/T4-46：按 tmpfs 挂载汇总频道存储——使用率、阈值状态、按配额估算的可用频道数。
+     *
+     * @return list<array<string,mixed>>
+     */
+    private function storageOverview(): array
+    {
+        $mounts = [];
+        $loader = new \Streaming\Kernel\ConfigLoader();
+        $files = glob(rtrim($this->tvlistDir(), '/\\') . '/*.tvlist') ?: [];
+        sort($files);
+        foreach ($files as $file) {
+            try {
+                $config = $loader->loadFile($file);
+            } catch (\Throwable $e) {
+                continue;
+            }
+            if (strtolower(trim((string)$config->get('storage.type', 'disk'))) !== 'tmpfs') {
+                continue;
+            }
+            $maxBytes = (int)$config->get('storage.maxBytes', 0);
+            $root = trim((string)$config->get('storage.root', ''));
+            if ($root === '') {
+                foreach ((array)$config->get('outputs', []) as $output) {
+                    if (!is_array($output)) {
+                        continue;
+                    }
+                    if (!in_array(strtolower((string)($output['type'] ?? '')), ['hls', 'dash', 'image2'], true)) {
+                        continue;
+                    }
+                    $path = trim((string)($output['path'] ?? ''));
+                    if ($path !== '') {
+                        $root = $path;
+                        break;
+                    }
+                }
+            }
+            if ($root === '') {
+                $root = trim((string)($this->config['paths']['media'] ?? ''));
+            }
+            $usage = \Streaming\Infrastructure\StorageGuard::usage($root);
+            $mountKey = \Streaming\Infrastructure\StorageGuard::mountPoint($root);
+            if (!isset($mounts[$mountKey])) {
+                $mounts[$mountKey] = [
+                    'mount' => $mountKey,
+                    'fstype' => \Streaming\Infrastructure\StorageGuard::fsType($root),
+                    'total' => (int)($usage['total'] ?? 0),
+                    'used' => (int)($usage['used'] ?? 0),
+                    'free' => (int)($usage['free'] ?? 0),
+                    'ratio' => (float)($usage['ratio'] ?? 0.0),
+                    'channels' => 0,
+                    'paused_channels' => 0,
+                    'maxBytes' => $maxBytes,
+                    'capacity' => 0,
+                ];
+            }
+            $mounts[$mountKey]['channels']++;
+            $mounts[$mountKey]['maxBytes'] = max((int)$mounts[$mountKey]['maxBytes'], $maxBytes);
+            if ($maxBytes > 0) {
+                $cap = \Streaming\Infrastructure\StorageGuard::capacity((int)$mounts[$mountKey]['total'], $maxBytes);
+                $mounts[$mountKey]['capacity'] = (int)$mounts[$mountKey]['capacity'] === 0
+                    ? $cap
+                    : min((int)$mounts[$mountKey]['capacity'], $cap);
+            }
+            $row = $this->store->getChannel($config->name);
+            if (is_array($row) && (int)($row['storage_paused'] ?? 0) === 1) {
+                $mounts[$mountKey]['paused_channels']++;
+            }
+        }
+        $result = [];
+        foreach ($mounts as $row) {
+            $row['level'] = \Streaming\Infrastructure\StorageGuard::level((float)$row['ratio']);
+            $result[] = $row;
+        }
+        return $result;
     }
 
     /** 下载诊断包（T4-19）：doctor + 摘要 + 脱敏日志尾部，读后即删临时文件。 */
