@@ -4,10 +4,9 @@ All notable changes to TVATA Live Transcoder are documented here.
 Version status, verification results and known limitations live in this file and in
 release notes — not in the README.
 
-## [0.6.2] — unreleased
+## [0.6.2] — 2026-12-17
 
 Installation defaults, HLS segment lifecycle, cleanup and tmpfs storage protection.
-Package name, size, entries, checksum, tag and tests are filled in at release.
 
 ### Changed
 
@@ -73,6 +72,22 @@ Package name, size, entries, checksum, tag and tests are filled in at release.
 - tmpfs checks do not include inode usage; `/proc/mounts` makes it Linux-only; the 95% pause
   estimate is based on the configured `maxBytes`; protection recognizes task rows only; enabling
   `hls.initTime` drops `append_list` as described above.
+
+### Package
+
+- `live-transcoder-0.6.2-linux-x86_64.tar.gz` — 307,581 bytes, 134 entries,
+  sha256 `5e7ce6e1017e0d57c70549826c12931d971ed1eee88859901ac67c3d87285b18`, tag `v0.6.2`.
+  `MANIFEST` reports `edition: standard`, `files: 112`.
+- The package includes `LICENSE` (Apache License 2.0) and `NOTICE`, and the installer deploys
+  both into the installation prefix. It contains no `plugins/`, no `maintain/`, and no
+  `*.pem` / `*.key` / `*.tpkg` files.
+- Release verification (24/24 checks): default install without systemd (`--supervisor none`)
+  rc=0, `VERSION 0.6.2`, no unit and no daemon, installer points at `start.sh`;
+  `start.sh` → `/health` 200; `stop.sh` → no process (health reports daemon offline after the
+  lease expires); explicit `--supervisor systemd` creates an active unit with `/health` 200;
+  0.6.1 → 0.6.2 upgrade without a unit (via `start.sh`/`stop.sh`) `PASS=18 WARN=3 FAIL=0`;
+  rollback `PASS=10 FAIL=0` back to 0.6.1; `LICENSE`/`NOTICE` present in the install prefix.
+- Tests: core **944 passed / 0 failed**, **947** with the root-only real tmpfs cases.
 
 ## [0.6.1] — 2026-12-13
 

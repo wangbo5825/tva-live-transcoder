@@ -832,7 +832,7 @@ summary: outputs=5, encodeUnits=3, merged=2
 |---|---|---|
 | `preview.enabled` | `false` | 仅对需要的流开启 |
 | `preview.interval` | `60s` | 生成间隔 |
-| `preview.retention` | `6h` | 保存时长；**0.6.2 未发版：按 mtime 真正清理过期图片**（`off`/0 关闭；非图片/子目录/软链不动；雪碧图每扩展名保留最新一份） |
+| `preview.retention` | `6h` | 保存时长；**0.6.2 已发布：按 mtime 真正清理过期图片**（`off`/0 关闭；非图片/子目录/软链不动；雪碧图每扩展名保留最新一份） |
 | `preview.size` | `320x180` | 输出尺寸 |
 | `preview.format` | `jpg` | jpg/png/webp，需编码器支持 |
 | `preview.quality` | `3` | jpg 质量或 webp 质量 |
@@ -1148,14 +1148,14 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 
 ### 3.12 HLS 播放连续性
 
-- HLS 输出默认强制加入 `-hls_flags append_list` 与 `omit_endlist`，不允许 tvlist 覆盖关闭；**例外（0.6.2 未发版）：`hls.initTime` 生效时去掉 `append_list`**——ffmpeg 8.0.1 的 `append_list` 不支持 `hls_init_time`，此时重启后 playlist 以 epoch 序号重写；把 `hls.initTime` 设为 `off` 即恢复原行为与 `append_list`。
+- HLS 输出默认强制加入 `-hls_flags append_list` 与 `omit_endlist`，不允许 tvlist 覆盖关闭；**例外（0.6.2 已发布）：`hls.initTime` 生效时去掉 `append_list`**——ffmpeg 8.0.1 的 `append_list` 不支持 `hls_init_time`，此时重启后 playlist 以 epoch 序号重写；把 `hls.initTime` 设为 `off` 即恢复原行为与 `append_list`。
 - 使用 `-hls_start_number_source epoch`，重启/切源后 `MEDIA-SEQUENCE` 不回退。
 - 默认切片文件名使用 `%06d.ts`，避免 `%H%M%S` 在 1 秒切片下撞名。
 - 重启、切源、adopt 均不得清理输出目录；prepare 只做 `mkdir`/软链/写权限探测。
 - 健康宽限：新实例启动后等待 `max(healthGraceMs, file-mtime maxAge + 500ms)` 再判定，避免旧 playlist 过期误判。
 - 播放入口检查：master playlist 可解析、无 `#EXT-X-ENDLIST`、切片数量与序号连续。
 
-### 3.12.1 启动快速起播与过期切片（0.6.2，未发版）
+### 3.12.1 启动快速起播与过期切片（0.6.2，已发布）
 
 - **`hls.initTime`**（`5879e57`）：频道级键，默认 `1s`，`off`/0 关闭，范围 0–60 秒；**仅当 0 < initTime < segment 时生效**。生效时加 `-hls_init_time`，并用 `-force_key_frames` 的分段表达式对齐关键帧（前 `list` 个切片按 init 间隔，之后按 segment 间隔）。显式 `video.gop` 保留；`copy` 输出只加 `init_time`。实测 segment=6/list=3：关闭时集齐 3 条切片需 **18.65 秒**，开启后 **3.91 秒**。
 - **取舍**：ffmpeg 8.0.1 的 `append_list` 不支持 `hls_init_time`，所以 initTime 生效时去掉 `append_list`（重启后 playlist 以 epoch 序号重写）；`hls.initTime off` 恢复原行为。
@@ -1226,14 +1226,14 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 | `storage.hot` | 5s | tmpfs/输出目录配额检查与热清理 |
 | `log.rotate` | 1h 或按大小 | 日志轮转与过期清理 |
 | `cleanup.cold` | 1h | 过期切片、预览图、临时文件 |
-| `cleanup.segments` | 300s（`segment_sweep_seconds`，0/off 关闭；**启动先跑一次**） | **0.6.2 未发版：过期切片周期兜底**（`a2cbeef`）：只扫 `hls`/`dash` 输出；被 playlist/manifest 引用的**永不删**；未引用且 mtime 超窗才删；`init.mp4` 永不删；已停止频道的过期清单一并清；运行中不删清单；事件 `storage.sweep`。保留窗口 = `max(60, (list_size + delete_threshold) × segment_duration)` 秒 |
-| 预览/雪碧图保留期清理 | 同 `cleanup.segments`（各自异常隔离） | **0.6.2 未发版**（`b08145b`）：`preview.retention`（默认 6h，off/0 关闭）生效；只删过期图片（按 mtime），非图片/子目录/软链不动；雪碧图**每个扩展名永远保留最新一份**；事件 `storage.preview_sweep`；`segment_sweep_seconds=0` 只关切片兜底、预览仍按 300s；`todo.preview_retention` 已移除 |
+| `cleanup.segments` | 300s（`segment_sweep_seconds`，0/off 关闭；**启动先跑一次**） | **0.6.2 已发布：过期切片周期兜底**（`a2cbeef`）：只扫 `hls`/`dash` 输出；被 playlist/manifest 引用的**永不删**；未引用且 mtime 超窗才删；`init.mp4` 永不删；已停止频道的过期清单一并清；运行中不删清单；事件 `storage.sweep`。保留窗口 = `max(60, (list_size + delete_threshold) × segment_duration)` 秒 |
+| 预览/雪碧图保留期清理 | 同 `cleanup.segments`（各自异常隔离） | **0.6.2 已发布**（`b08145b`）：`preview.retention`（默认 6h，off/0 关闭）生效；只删过期图片（按 mtime），非图片/子目录/软链不动；雪碧图**每个扩展名永远保留最新一份**；事件 `storage.preview_sweep`；`segment_sweep_seconds=0` 只关切片兜底、预览仍按 300s；`todo.preview_retention` 已移除 |
 | `preview.export` | 按输出配置 | 生成预览图 |
 | `quality.check` | 按频道配置 | 深度质量检查 |
 | `restart.scheduled` | 1s 检查 | 到期触发计划重启 |
 
 - 作业约束：`singletonKey` 防重复、重叠抑制、严格超时、低优先级与 nice；单轮预算内切片执行。
-- 存储保护（**0.6.2 未发版，T4-46，`9396244`**）：
+- 存储保护（**0.6.2 已发布，T4-46，`9396244`**）：
   - `storage.type=disk|tmpfs`；tmpfs 必须 `storage.maxBytes>0`（否则 422）；`storage.root` 默认派生 `<media>/<channelId>`；`storage.maxAge`（off，默认 0）。
   - 5s hot 检查：≥80% `storage.warn`；≥90% 跨频道清理未引用旧切片到 88%（`storage.high`/`storage.cleaned`）；≥95% 按 priority 升序暂停低优先级频道（`PAUSED`、`storage.pause`/`storage.emergency`），回落后 `storage.resume` 自动恢复。
   - 保护对象：不删 playlist 引用/最新切片、5s 内写入的文件、`init.mp4`、雪碧图。
@@ -1375,12 +1375,12 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 | `hls.segmentDuration` / `initDuration` | 10 / 1 | 秒 |
 | `hls.playlistSize` | 5 | 0–100 |
 | `hls.segmentType` | `mpegts` | mpegts/fmp4 |
-| `hls.flags[]` | `delete_segments` | append_list/omit_endlist 由 HLS 连续性强制；**0.6.2 未发版：`hls.initTime` 生效时去掉 `append_list`** |
+| `hls.flags[]` | `delete_segments` | append_list/omit_endlist 由 HLS 连续性强制；**0.6.2 已发布：`hls.initTime` 生效时去掉 `append_list`** |
 | `hls.segmentFilename` | `%06d.ts` | 避免同秒撞名 |
 | `hls.startNumberSource` | `epoch` | 重启/切源接续 |
 | `hls.lowLatency` | `off` | LL-HLS **未实现**（ffmpeg 8.0.1 无低延迟参数，只有明确报不支持）；开关保留设计位，不具备能力时不得显示为可用 |
 | `hls.playlistPrefix` / `masterPlaylist` | 空 / `master.m3u8` | |
-| `hls.initTime` | `1s` | **0.6.2 未发版**（`5879e57`）：off/0 关闭，0–60s；仅 `0 < initTime < segment` 生效；生效时加 `-hls_init_time` + `-force_key_frames` 分段对齐，且**去掉 `append_list`**；显式 `video.gop` 保留，`copy` 只加 `init_time` |
+| `hls.initTime` | `1s` | **0.6.2 已发布**（`5879e57`）：off/0 关闭，0–60s；仅 `0 < initTime < segment` 生效；生效时加 `-hls_init_time` + `-force_key_frames` 分段对齐，且**去掉 `append_list`**；显式 `video.gop` 保留，`copy` 只加 `init_time` |
 
 **生命周期 / 质量 / 预览 / 存储**
 
@@ -1392,9 +1392,9 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 | `quality.interval` / `sampleDuration` | `300s` / `10s` | 频率与单次采样时长 |
 | `quality.checks[]` | `streams,timestamps,continuity,decode` | 检查项 |
 | `preview.enabled` / `interval` | `false` / `60s` | 预览图生成 |
-| `preview.retention` / `size` / `format` | `6h` / `320x180` / `jpg` | 保留与格式；**0.6.2 未发版：`preview.retention` 真正清理过期图片**（off/0 关闭，雪碧图每扩展名保留最新一份） |
-| `storage.type` / `maxBytes` / `maxAge` | `disk` / `0` / `0` | **0.6.2 未发版**：tmpfs 必须设置配额（`maxBytes>0`，否则 422）；`maxAge` off/0 关闭 |
-| `storage.root` | 派生 `<media>/<channelId>` | **0.6.2 未发版** 新增，可显式指定 |
+| `preview.retention` / `size` / `format` | `6h` / `320x180` / `jpg` | 保留与格式；**0.6.2 已发布：`preview.retention` 真正清理过期图片**（off/0 关闭，雪碧图每扩展名保留最新一份） |
+| `storage.type` / `maxBytes` / `maxAge` | `disk` / `0` / `0` | **0.6.2 已发布**：tmpfs 必须设置配额（`maxBytes>0`，否则 422）；`maxAge` off/0 关闭 |
+| `storage.root` | 派生 `<media>/<channelId>` | **0.6.2 已发布** 新增，可显式指定 |
 | `storage.hotInterval` | `5s` | tmpfs/配额热检查（80/90/95 与准入见 3.x 存储保护；**不检查 inode**） |
 
 **执行 / 资源 / 产物**
@@ -1402,7 +1402,7 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `outputs[].alias` | 空 | HLS 软链别名 |
-| `outputs[].deleteThreshold` | `3` | **0.6.2 未发版**（`fe53b04`）：`-hls_delete_threshold` 的条数，范围 1–100；**0 会被拒**；保留窗口 ≈ `list + threshold` |
+| `outputs[].deleteThreshold` | `3` | **0.6.2 已发布**（`fe53b04`）：`-hls_delete_threshold` 的条数，范围 1–100；**0 会被拒**；保留窗口 ≈ `list + threshold` |
 | `outputs[].container` | `inherit` | mpegts/fmp4/flv/mp4/mkv |
 | `hwaccel.decode` / `tonemap` | false / off | 硬解、HDR→SDR |
 | `restart.backoff` | `exponential` | fixed/exponential |
@@ -2048,7 +2048,7 @@ live-transcoder/
 7. `shared/install/verify.sh --subsystem live-transcoder`
 8. 卸载：`shared/install/uninstall.sh --subsystem live-transcoder`；升级/回滚见 9.3
 
-**托管与启停（0.6.2 未发版，`0dcda6e`）**：`install.sh --supervisor` 默认 `none`——不写 unit、不启服务，安装结束提示用 `bin/start.sh|stop.sh|status.sh`；`none` 模式冒烟非 strict（健康检查记 WARN）。安装器把 PHP 路径写入 `var/state/php-path`，`start.sh` 优先使用；`start` 前检查 `var/run`；存在 unit 时 `stop.sh`/`status.sh` 给提示。`upgrade.sh` 在无 unit 时改用 `start.sh`/`stop.sh` 启停。INSTALL 模板改为 install → `start.sh`，systemd 作为可选最后一步。**取舍**：默认不留系统服务、不自动开机自启，把「是否常驻托管」交给部署方显式选择。
+**托管与启停（0.6.2 已发布，`0dcda6e`）**：`install.sh --supervisor` 默认 `none`——不写 unit、不启服务，安装结束提示用 `bin/start.sh|stop.sh|status.sh`；`none` 模式冒烟非 strict（健康检查记 WARN）。安装器把 PHP 路径写入 `var/state/php-path`，`start.sh` 优先使用；`start` 前检查 `var/run`；存在 unit 时 `stop.sh`/`status.sh` 给提示。`upgrade.sh` 在无 unit 时改用 `start.sh`/`stop.sh` 启停。INSTALL 模板改为 install → `start.sh`，systemd 作为可选最后一步。**取舍**：默认不留系统服务、不自动开机自启，把「是否常驻托管」交给部署方显式选择。
 
 ### 9.3 升级与回滚（已落地）
 
@@ -2061,7 +2061,7 @@ live-transcoder/
 
 ### 9.4 版本号规则
 
-- 版本文件：`live-transcoder/VERSION`，当前 `0.6.2`（**未发版**）；采用 **SemVer `MAJOR.MINOR.PATCH`**。
+- 版本文件：`live-transcoder/VERSION`，当前 `0.6.2`（已发布）；采用 **SemVer `MAJOR.MINOR.PATCH`**。
 - 阶段：`0.x` 为开发期（允许接口调整）；`1.0.0` 为第一个稳定版；`1.x` 内保持向后兼容。
 - 递增：修 bug / 兼容补丁 → PATCH；新增功能且兼容 → MINOR；破坏性变更或需人工迁移 → MAJOR，并在升级说明中写迁移步骤。
 - **版本历史**：
@@ -2076,7 +2076,7 @@ live-transcoder/
   - `0.5.3`（早于 0.6.0）：FIX-4 收口（`verify.sh` 非 root 目录检查改 WARN/SKIP）、站点片段注释按是否启用访问控制区分；已发布，tag `v0.5.3` → `62214da`——标准版 `live-transcoder-0.5.3-linux-x86_64.tar.gz`（224,650 字节 / 118 条目，sha256 `68bab7f6…a6176769`）；测试 core 538。取代 0.5.2，社区服务器运行在 0.5.3。
   - `0.6.0`（2026-12-13）：安装简化（零参数 `install.sh`、可选托管与直接启停、`--no-site` 不误判回滚）、系统页 5.8、频道 ID B 档、转码日志级别、P2 能力（fMP4、按需转码、响度归一化、缩略图/雪碧图与源预检、源池）、shared 多子系统支持；已发布，tag `v0.6.0`——标准版 `live-transcoder-0.6.0-linux-x86_64.tar.gz`（**277,071 字节 / 131 条目**，sha256 `87b0587c2fd72f7a5bf649cb6697491b5b8c269b56222f049f1c09aabac03d3b`，`MANIFEST edition: standard`）；测试 core **794**；发版验收：新装 PASS=8、0.5.3→0.6.0 升级 PASS=21 WARN=3、回滚 PASS=10、`--no-site` PASS=17 WARN=4。**未实现/实验性**：LL-HLS（ffmpeg 无低延迟参数）、multi-pass（默认关闭、仅文件型单输出，**0.6.1 已修复收敛根因**）、按客户端能力选档。0.5.3 及更早包/tag 冻结。
   - `0.6.1`（2026-12-13）：multi-pass 收敛根因修复（仍默认关闭、仅文件型单输出）、雪碧图 `sprite.refresh` 周期刷新、按需转码空闲唤醒 404→2–4 秒可取新列表、`LICENSE`/`NOTICE` 随包分发并由安装器部署到前缀（`e7455e4`）；另含**隔离任务人工恢复**（`task.retry`）与**发布入口「未发布」语义**（默认不自动发布，未发布时 `/live` 404 属预期）。已发布，tag `v0.6.1`——标准版 `live-transcoder-0.6.1-linux-x86_64.tar.gz`（**285,403 字节 / 133 条目**，sha256 `f32262631668309cc7d4df0d8de5f0438aade015696c93c983b7a0af1f9bf251`，`MANIFEST edition: standard`、`files 111`）；测试 core **832**（含 2 条许可部署断言）；发版验收 24/24：新装 PASS=8、0.6.0→0.6.1 升级 PASS=21 WARN=3、回滚 PASS=10、`--no-site` PASS=17 WARN=4；CLI 含 `retry`。0.6.0 包/tag 冻结。
-  - `0.6.2`（**未发版**，提交 `0dcda6e` 安装默认不装 systemd、`fe53b04` HLS 过期切片删除与默认输出路径、`a2cbeef` 过期切片周期兜底、`b08145b` 预览/雪碧图保留期清理、`5879e57` 启动快速起播 `hls.initTime`、`9396244` tmpfs 存储配额与保护 T4-46）：core **944**（root 下含真实 tmpfs 用例 **947**）；包名/sha/tag 待发版回填，发版状态以 `CHANGELOG.md` 为准。
+  - `0.6.2`（2026-12-17）：**已发布**，tag `v0.6.2`——标准版 `live-transcoder-0.6.2-linux-x86_64.tar.gz`（**307,581 字节 / 134 条目**，sha256 `5e7ce6e1017e0d57c70549826c12931d971ed1eee88859901ac67c3d87285b18`，`MANIFEST edition: standard`、`files 112`，含 `LICENSE`/`NOTICE`，无 `plugins/`/`maintain/`/`*.pem`/`*.key`/`*.tpkg`）；提交 `0dcda6e` 安装默认不装 systemd、`fe53b04` HLS 过期切片删除与默认输出路径、`a2cbeef` 过期切片周期兜底、`b08145b` 预览/雪碧图保留期清理、`5879e57` 启动快速起播 `hls.initTime`、`9396244` tmpfs 存储配额与保护 T4-46）：core **944**（root 下含真实 tmpfs 用例 **947**）；包名/sha/tag 待发版回填，发版状态以 `CHANGELOG.md` 为准。
 - 升级与回滚以 `VERSION` + manifest 为准：正常升级只允许版本递增；回滚恢复备份时的版本号与代码/状态库，不“就地降级”。与人沟通回滚目标时用完整版本号（如 `0.5.3`）。
 - 发布流程：改代码 → 递增 `VERSION` → 更新 manifest/迁移说明 → `upgrade.sh --check` → 冒烟 → 发布。
 - **版本形态（标准版/商用插件）**：许可、功能矩阵、分发与额度口径见 [11-editions.md](11-editions.md)（唯一准据）；**社区版（标准版）采用 Apache License 2.0，可商用**，商用版为闭源插件、按单独商业协议；`0.6.1` 已发布（tag `v0.6.1`，2026-12-13）：**公开仓只发标准版**；商用能力与授权由私有仓的商用插件另行分发（版本、校验值与安装细节不在公开文档）；标准版装完即用、无授权门禁。同源升级/回滚会同步刷新 `install/` 脚本。剩余 T6-08 公开仓库推送、T6-14/15 后续。
