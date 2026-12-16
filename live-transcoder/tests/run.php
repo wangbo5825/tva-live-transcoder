@@ -5147,6 +5147,205 @@ TV;
         check(str_starts_with($w65Probe, 'h264'), 'w65 playlist ffprobe parses after cleanup', $w65Probe);
     }
 
+    // W66：过期切片兜底清理（CleanupManager::sweepSegments，daemon 周期任务 cleanup.segments）。
+    $w66Store = StateStore::open($tmp . '/w66.sqlite');
+    $w66Cleanup = new \Streaming\Infrastructure\CleanupManager($w66Store);
+    $w66Dir = $tmp . '/w66-hls';
+    @mkdir($w66Dir . '/preview', 0700, true);
+    $w66Playlist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n";
+    foreach (['ref1', 'ref2', 'ref3'] as $w66Ref) {
+        $w66Playlist .= "#EXTINF:2,\n{$w66Ref}.ts\n";
+        file_put_contents($w66Dir . "/{$w66Ref}.ts", str_repeat('r', 100));
+        @touch($w66Dir . "/{$w66Ref}.ts", time() - 3600); // 被引用：再老也不删
+    }
+    file_put_contents($w66Dir . '/playlist.m3u8', $w66Playlist);
+    foreach (['old1', 'old2', 'old3', 'old4', 'old5'] as $w66Old) {
+        file_put_contents($w66Dir . "/{$w66Old}.ts", str_repeat('o', 100));
+        @touch($w66Dir . "/{$w66Old}.ts", time() - 3600); // 更老的未引用：删
+    }
+    file_put_contents($w66Dir . '/fresh.ts', str_repeat('f', 100)); // 刚写入的未引用：保留
+    file_put_contents($w66Dir . '/init.mp4', 'init');
+    @touch($w66Dir . '/init.mp4', time() - 3600); // init 段不能删
+    file_put_contents($w66Dir . '/preview/old.jpg', 'jpg');
+    @touch($w66Dir . '/preview/old.jpg', time() - 3600); // preview 不能动
+    file_put_contents($w66Dir . '/notes.txt', 'keep');
+    @touch($w66Dir . '/notes.txt', time() - 3600); // 非切片不动
+    $w66FileDir = $tmp . '/w66-file';
+    @mkdir($w66FileDir, 0700, true);
+    file_put_contents($w66FileDir . '/out.mp4', 'file-out');
+    @touch($w66FileDir . '/out.mp4', time() - 3600); // file 输出不归兜底清理管
+
+    $w66Store->upsertTask('w66:main', 'w66', 'main', 'on', 'h');
+    $w66Store->updateTask('w66:main', [
+        'state' => 'RUNNING', 'output_kind' => 'hls', 'output_target' => $w66Dir,
+        'segment_duration' => 2, 'list_size' => 6, 'delete_threshold' => 3,
+    ]);
+    $w66Store->upsertTask('w66f:main', 'w66f', 'main', 'on', 'h');
+    $w66Store->updateTask('w66f:main', [
+        'state' => 'RUNNING', 'output_kind' => 'file', 'output_target' => $w66FileDir,
+    ]);
+    $w66Swept = $w66Cleanup->sweepSegments();
+    $w66OldLeft = [];
+    foreach (['old1', 'old2', 'old3', 'old4', 'old5'] as $w66Old) {
+        if (is_file($w66Dir . "/{$w66Old}.ts")) {
+            $w66OldLeft[] = $w66Old;
+        }
+    }
+    check(
+        $w66Swept['deleted'] === 5 && $w66OldLeft === [],
+        'w66 sweep deletes five old unreferenced segments',
+        'deleted=' . $w66Swept['deleted'] . ' left=' . implode(',', $w66OldLeft)
+    );
+    check(
+        is_file($w66Dir . '/ref1.ts') && is_file($w66Dir . '/ref2.ts') && is_file($w66Dir . '/ref3.ts')
+            && is_file($w66Dir . '/fresh.ts') && is_file($w66Dir . '/playlist.m3u8'),
+        'w66 sweep keeps playlist-referenced and fresh segments'
+    );
+    check(
+        is_file($w66Dir . '/init.mp4') && is_file($w66Dir . '/preview/old.jpg') && is_file($w66Dir . '/notes.txt'),
+        'w66 sweep keeps init.mp4, preview and non-segment files'
+    );
+    check(is_file($w66FileDir . '/out.mp4'), 'w66 sweep does not touch file outputs');
+    check(
+        in_array('w66', $w66Swept['channels'], true) && $w66Swept['bytes'] >= 500,
+        'w66 sweep reports channel and bytes',
+        'bytes=' . $w66Swept['bytes']
+    );
+    $w66Events = array_values(array_filter(
+        $w66Store->listEvents('w66', 50),
+        static fn (array $e): bool => (string)($e['kind'] ?? '') === 'storage.sweep'
+    ));
+    check(
+        count($w66Events) === 1
+            && str_contains((string)($w66Events[0]['detail'] ?? ''), 'deleted=5')
+            && str_contains((string)($w66Events[0]['detail'] ?? ''), 'window=60s'),
+        'w66 storage.sweep event recorded',
+        (string)($w66Events[0]['detail'] ?? '')
+    );
+    $w66Again = $w66Cleanup->sweepSegments();
+    check($w66Again['deleted'] === 0, 'w66 sweep is idempotent');
+
+    // 频道停止/无 playlist 遗留：按年龄删，保留窗口内最新分片。
+    $w66StoppedDir = $tmp . '/w66-stopped';
+    @mkdir($w66StoppedDir, 0700, true);
+    foreach (['s-old1', 's-old2'] as $w66Name) {
+        file_put_contents($w66StoppedDir . "/{$w66Name}.ts", 'old');
+        @touch($w66StoppedDir . "/{$w66Name}.ts", time() - 3600);
+    }
+    file_put_contents($w66StoppedDir . '/s-fresh.ts', 'new');
+    $w66Store->upsertTask('w66s:main', 'w66s', 'main', 'on', 'h');
+    $w66Store->updateTask('w66s:main', [
+        'state' => 'STOPPED', 'output_kind' => 'hls', 'output_target' => $w66StoppedDir,
+        'segment_duration' => 2, 'list_size' => 6, 'delete_threshold' => 3,
+    ]);
+    $w66StoppedSwept = $w66Cleanup->sweepSegments();
+    check(
+        $w66StoppedSwept['deleted'] === 2 && !is_file($w66StoppedDir . '/s-old1.ts')
+            && is_file($w66StoppedDir . '/s-fresh.ts'),
+        'w66 stopped channel without playlist cleans by age and keeps fresh',
+        'deleted=' . $w66StoppedSwept['deleted']
+    );
+
+    // 停止很久的频道：清单本身也过期 → 清单删除、其引用的旧分片一并按年龄清掉，新分片保留。
+    $w66OldListDir = $tmp . '/w66-oldplaylist';
+    @mkdir($w66OldListDir, 0700, true);
+    file_put_contents($w66OldListDir . '/playlist.m3u8', "#EXTM3U\n#EXTINF:2,\na.ts\n#EXTINF:2,\nb.ts\n");
+    @touch($w66OldListDir . '/playlist.m3u8', time() - 3600);
+    foreach (['a', 'b'] as $w66Name) {
+        file_put_contents($w66OldListDir . "/{$w66Name}.ts", 'x');
+        @touch($w66OldListDir . "/{$w66Name}.ts", time() - 3600);
+    }
+    file_put_contents($w66OldListDir . '/new.ts', 'y'); // 窗口内，保留
+    $w66Store->upsertTask('w66o:main', 'w66o', 'main', 'on', 'h');
+    $w66Store->updateTask('w66o:main', [
+        'state' => 'STOPPED', 'output_kind' => 'hls', 'output_target' => $w66OldListDir,
+        'segment_duration' => 2, 'list_size' => 6, 'delete_threshold' => 3,
+    ]);
+    $w66OldListSwept = $w66Cleanup->sweepSegments();
+    check(
+        $w66OldListSwept['deleted'] === 3
+            && !is_file($w66OldListDir . '/playlist.m3u8')
+            && !is_file($w66OldListDir . '/a.ts') && !is_file($w66OldListDir . '/b.ts')
+            && is_file($w66OldListDir . '/new.ts'),
+        'w66 stopped channel stale playlist and its old segments removed',
+        'deleted=' . $w66OldListSwept['deleted']
+    );
+    // 运行中的频道即使清单较旧也不删清单（避免误删 ffmpeg 正在写的清单）。
+    file_put_contents($w66OldListDir . '/playlist.m3u8', "#EXTM3U\n#EXTINF:2,\nnew.ts\n");
+    @touch($w66OldListDir . '/playlist.m3u8', time() - 3600);
+    $w66Store->updateTask('w66o:main', ['state' => 'RUNNING']);
+    $w66RunningSwept = $w66Cleanup->sweepSegments();
+    check(
+        is_file($w66OldListDir . '/playlist.m3u8') && is_file($w66OldListDir . '/new.ts') && $w66RunningSwept['deleted'] === 0,
+        'w66 running channel keeps its playlist even if mtime is old',
+        'deleted=' . $w66RunningSwept['deleted']
+    );
+
+    // 窗口公式：window = max(60, (list + threshold) × segment) → 10s×6 + 10s×3 = 90s。
+    $w66WinDir = $tmp . '/w66-window';
+    @mkdir($w66WinDir, 0700, true);
+    file_put_contents($w66WinDir . '/very-old.ts', 'x');
+    @touch($w66WinDir . '/very-old.ts', time() - 120);
+    file_put_contents($w66WinDir . '/within-window.ts', 'x');
+    @touch($w66WinDir . '/within-window.ts', time() - 70);
+    $w66Store->upsertTask('w66w:main', 'w66w', 'main', 'on', 'h');
+    $w66Store->updateTask('w66w:main', [
+        'state' => 'STOPPED', 'output_kind' => 'hls', 'output_target' => $w66WinDir,
+        'segment_duration' => 10, 'list_size' => 6, 'delete_threshold' => 3,
+    ]);
+    $w66WinSwept = $w66Cleanup->sweepSegments();
+    check(
+        $w66WinSwept['deleted'] === 1 && !is_file($w66WinDir . '/very-old.ts')
+            && is_file($w66WinDir . '/within-window.ts'),
+        'w66 retention window follows list+threshold × segment',
+        'deleted=' . $w66WinSwept['deleted']
+    );
+
+    // 配置与周期任务：默认 300s，0/off 关闭；HLS 任务带 list/threshold 标签。
+    check(
+        \Streaming\Infrastructure\CleanupManager::sweepIntervalSeconds(['runtime' => []]) === 300
+            && \Streaming\Infrastructure\CleanupManager::sweepIntervalSeconds(['runtime' => ['segment_sweep_seconds' => 0]]) === 0
+            && \Streaming\Infrastructure\CleanupManager::sweepIntervalSeconds(['runtime' => ['segment_sweep_seconds' => 'off']]) === 0
+            && \Streaming\Infrastructure\CleanupManager::sweepIntervalSeconds(['runtime' => ['segment_sweep_seconds' => 45]]) === 45,
+        'w66 sweep interval config default 300 and 0/off disables'
+    );
+    $w66Cfg = require $root . '/config/app.php';
+    check(
+        (int)($w66Cfg['runtime']['segment_sweep_seconds'] ?? 0) === 300,
+        'w66 config defaults segment_sweep_seconds=300'
+    );
+    $w66CfgDir = $tmp . '/w66cfg';
+    @mkdir($w66CfgDir, 0700, true);
+    file_put_contents($w66CfgDir . '/runtime.json', (string)json_encode(['runtime' => ['segment_sweep_seconds' => 'off']]));
+    $w66Merged = \Streaming\Kernel\App::mergeRuntimeOverrides(['runtime' => []], $w66CfgDir);
+    check((int)($w66Merged['runtime']['segment_sweep_seconds'] ?? -1) === 0, 'w66 runtime.json off disables sweep');
+    $w66Daemon = (string)@file_get_contents($root . '/bin/transcoderd');
+    check(
+        str_contains($w66Daemon, "'cleanup.segments'") && str_contains($w66Daemon, 'sweepIntervalSeconds')
+            && str_contains($w66Daemon, 'if ($sweepSeconds > 0)') && str_contains($w66Daemon, 'sweepSegments()'),
+        'w66 daemon registers cleanup.segments job conditionally'
+    );
+    $w66App = (string)@file_get_contents($root . '/src/Kernel/App.php');
+    $w66Ctrl = (string)@file_get_contents($root . '/src/Control/ControlServer.php');
+    check(
+        str_contains($w66App, "'segment_sweep_seconds'") && str_contains($w66Ctrl, "'segment_sweep_seconds' => [0, 86400]"),
+        'w66 runtime setting whitelisted and range-validated'
+    );
+    $w66SysHtml = \Streaming\Http\View::system([
+        'state' => ['channels' => 0, 'tasks' => 0, 'integrity' => 'ok', 'lease' => null],
+        'capabilities' => ['available' => false],
+        'listen' => 'tcp://127.0.0.1:18199',
+        'paths' => ['root' => '/x'],
+        'runtime' => ['tick_ms' => 1000, 'segment_sweep_seconds' => 300, 'log_ffmpeg_level' => 'warning'],
+    ], ['csrf' => 'c', 'user' => 'admin', 'online' => true]);
+    check(str_contains($w66SysHtml, 'data-runtime="segment_sweep_seconds"'), 'w66 system page exposes sweep interval');
+    $w66Plan = $planner->plan($loader->loadString($w65Base, 'w66labels'), $context);
+    check(
+        ($w66Plan->processes[0]->labels['hlsListSize'] ?? '') === '6'
+            && ($w66Plan->processes[0]->labels['hlsDeleteThreshold'] ?? '') === '3',
+        'w66 hls plan carries list/threshold labels for sweep window'
+    );
+
     // W55（0.6.1）：multi-pass 稳定性 —— pass1 必须与 pass2 用同一套输出流，
     // 否则音频/视频起始时间不同（TS/RTMP 采集常见）时两遍 CFR 帧数会差 1-2 帧，
     // x264 在末帧读 mbtree 统计越界（Incomplete MB-tree stats file，退出码 187）。

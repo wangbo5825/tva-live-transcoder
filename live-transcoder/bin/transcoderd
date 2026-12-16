@@ -103,6 +103,17 @@ $scheduler->every('cleanup.events', 3600, static fn () => $store->pruneEvents(\S
 $scheduler->every('cleanup.aggregates', 3600, static fn () => $store->pruneHealthAggregates(7776000), true);
 $scheduler->every('cleanup.incidents', 3600, static fn () => $store->pruneIncidents(2592000, 50), true);
 $scheduler->every('storage.hot', 5, static fn () => $cleanup->enforceQuota(), true);
+// W66：过期切片兜底清理（正常由 HLS 复用器 delete_segments 删；崩溃/强杀/断电后残留由这里补删）。
+// 间隔 runtime.segment_sweep_seconds（默认 300s；0/off 关闭）。启动后先跑一次，再按间隔周期跑。
+$sweepSeconds = \Streaming\Infrastructure\CleanupManager::sweepIntervalSeconds($config);
+if ($sweepSeconds > 0) {
+    $scheduler->every('cleanup.segments', $sweepSeconds, static function () use ($cleanup, $log): void {
+        $result = $cleanup->sweepSegments();
+        if (((int)($result['deleted'] ?? 0)) > 0) {
+            $log('info', 'storage.sweep ' . (string)json_encode($result, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        }
+    }, true);
+}
 // T3-02/T3-06：源池体检——非当前源在预算内探测，状态变化写事件（不切换，切换由 reconcile 决策）。
 $sourceLoader = new \Streaming\Kernel\ConfigLoader();
 $scheduler->every('source.probe', 30, static function () use ($store, $config, $sourceLoader, $log): void {

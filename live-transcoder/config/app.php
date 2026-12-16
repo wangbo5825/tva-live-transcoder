@@ -54,6 +54,9 @@ return [
         // ffmpeg 转码日志级别（error/warning/info/verbose/debug）：info 保留输入流分析与每秒统计，
         // 用于判断节目源状态；越细日志增长越快，仍受保留天数/每频道上限约束。
         'log_ffmpeg_level' => 'warning',
+        // W66：过期切片兜底清理间隔（秒）：定期扫描 HLS/DASH 输出目录，删除未被播放列表引用且超过保留窗口的旧切片；
+        // 0 或 off 关闭；默认 300 秒（5 分钟）。
+        'segment_sweep_seconds' => 300,
     ],
     // 按需转码（T6-02）的播放活动来源：站点访问日志里 /live/<channel_id>/… 的请求。
     // 留空表示 <paths.logs>/caddy-access.log；可用 TVA_ACCESS_LOG 显式指定。

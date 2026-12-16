@@ -449,6 +449,9 @@ final class Supervisor
                 'output_kind' => (string)($spec->labels['outputKind'] ?? ''),
                 'output_target' => (string)($spec->labels['outputTarget'] ?? ''),
                 'segment_duration' => (int)($spec->labels['segmentDuration'] ?? 0),
+                // W66：过期切片兜底清理用（list/threshold 决定保留窗口）。
+                'list_size' => (int)($spec->labels['hlsListSize'] ?? 0),
+                'delete_threshold' => (int)($spec->labels['hlsDeleteThreshold'] ?? 0),
                 'preview_interval' => (int)($spec->labels['previewInterval'] ?? 0),
                 'quality_state' => null,
                 'quality_metric' => null,

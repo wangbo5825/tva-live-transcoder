@@ -1274,6 +1274,9 @@ final class Plugin implements PluginInterface
                 'outputKind' => $primary !== null ? (string)$primary['type'] : '',
                 'outputTarget' => $primaryTarget,
                 'segmentDuration' => (string)($outputs[0]['segment'] ?? 2),
+                // W66：兜底清理过期切片时据此计算保留窗口 = max(60, (list+threshold)×segment)。
+                'hlsListSize' => (string)($outputs[0]['list'] ?? 6),
+                'hlsDeleteThreshold' => (string)($outputs[0]['deleteThreshold'] ?? 3),
                 'stallTimeout' => (string)$config->get('health.stallTimeout', 10),
                 'storageType' => (string)$config->get('storage.type', 'disk'),
                 'storageMaxBytes' => (string)$config->get('storage.maxBytes', 0),

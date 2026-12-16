@@ -914,6 +914,8 @@ final class ControlServer
                 'max_spawn_per_cycle' => [0, 64],
                 'log_keep_days' => [1, 365],
                 'log_max_bytes_per_channel' => [1048576, 1099511627776],
+                // W66：过期切片兜底清理间隔（秒），0 关闭。
+                'segment_sweep_seconds' => [0, 86400],
             ];
             $runtime = is_array($this->config['runtime'] ?? null) ? $this->config['runtime'] : [];
             // 先读盘上的已有设置再合并：只改枚举键时不会把之前保存的数值设置冲回默认。
@@ -941,6 +943,11 @@ final class ControlServer
                 }
                 if (!isset($ranges[$key])) {
                     throw new ControlError('settings.invalid', "不允许修改: {$key}", 422);
+                }
+                // W66：切片兜底清理间隔允许 off 关闭（落盘为 0）。
+                if ($key === 'segment_sweep_seconds' && is_string($value)
+                    && in_array(strtolower(trim($value)), ['off', 'false', 'disabled', 'no'], true)) {
+                    $value = 0;
                 }
                 if (!is_numeric($value)) {
                     throw new ControlError('settings.invalid', "{$key} 必须是数字", 422);

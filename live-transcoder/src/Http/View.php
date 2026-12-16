@@ -1125,6 +1125,7 @@ final class View
       ' . $runtimeField('max_spawn_per_cycle', '单轮最大拉起数', '0-64，0 表示不自动拉起') . '
       ' . $runtimeField('log_keep_days', '日志保留天数', '1-365') . '
       ' . $runtimeField('log_max_bytes_per_channel', '每频道日志上限（字节）', '≥ 1 MiB') . '
+      ' . $runtimeField('segment_sweep_seconds', '过期切片兜底清理间隔（秒）', '0 关闭，默认 300；定期删除输出目录里未被播放列表引用且超过保留窗口的旧切片') . '
       ' . $levelField . '
     </div>
     <div class="config-actions">

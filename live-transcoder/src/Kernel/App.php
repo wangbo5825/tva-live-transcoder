@@ -38,11 +38,21 @@ final class App
         if (!is_array($data) || !is_array($data['runtime'] ?? null)) {
             return $config;
         }
-        $allowed = ['tick_ms', 'max_spawn_per_cycle', 'log_keep_days', 'log_max_bytes_per_channel'];
+        $allowed = ['tick_ms', 'max_spawn_per_cycle', 'log_keep_days', 'log_max_bytes_per_channel', 'segment_sweep_seconds'];
         $runtime = is_array($config['runtime'] ?? null) ? $config['runtime'] : [];
         foreach ($allowed as $key) {
-            if (isset($data['runtime'][$key]) && is_numeric($data['runtime'][$key])) {
-                $runtime[$key] = (int)$data['runtime'][$key];
+            if (!isset($data['runtime'][$key])) {
+                continue;
+            }
+            $value = $data['runtime'][$key];
+            if (is_numeric($value)) {
+                $runtime[$key] = (int)$value;
+                continue;
+            }
+            // W66：切片兜底清理间隔允许 off 关闭（等价 0）。
+            if ($key === 'segment_sweep_seconds' && is_string($value)
+                && in_array(strtolower(trim($value)), ['off', 'false', 'disabled', 'no'], true)) {
+                $runtime[$key] = 0;
             }
         }
         // ffmpeg 日志级别是枚举键：非法值静默回落默认 warning（配置加载不能抛异常）。

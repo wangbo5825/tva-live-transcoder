@@ -302,6 +302,7 @@ final class StateStore
             'quality_state', 'quality_metric', 'quality_value', 'quality_threshold',
             'quality_factor', 'quality_updated_at', 'quality_high', 'quality_low',
             'active_source_id', 'failover_count', 'source_down_since', 'passlog', 'batch',
+            'list_size', 'delete_threshold',
         ];
         $sets = [];
         $params = [':id' => $id, ':now' => $this->now()];

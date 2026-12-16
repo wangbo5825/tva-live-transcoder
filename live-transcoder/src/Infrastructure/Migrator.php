@@ -373,6 +373,9 @@ SQL);
             'passlog' => 'TEXT',
             // T6-04：批处理任务（缩略图/雪碧图/multi-pass 第一遍），成功即 EXITED_OK，不参与频道状态聚合。
             'batch' => 'INTEGER NOT NULL DEFAULT 0',
+            // W66：过期切片兜底清理的保留窗口参数（list + deleteThreshold）× segment。
+            'list_size' => 'INTEGER',
+            'delete_threshold' => 'INTEGER',
         ];
         foreach ($columns as $name => $definition) {
             if (!isset($existing[$name])) {

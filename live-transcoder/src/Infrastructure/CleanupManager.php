@@ -6,10 +6,35 @@ namespace Streaming\Infrastructure;
 
 final class CleanupManager
 {
+    /** W66：过期切片兜底清理的最小保留窗口（秒）。 */
+    public const SEGMENT_SWEEP_MIN_WINDOW = 60;
+
     /** @var array<string,int> channel => 上次告警时间 */
     private array $lastStorageAlert = [];
 
     public function __construct(private readonly StateStore $store) {}
+
+    /**
+     * W66：过期切片兜底清理间隔（秒）。
+     * 配置键 runtime.segment_sweep_seconds（默认 300；0 或 off 关闭）。
+     *
+     * @param array<string,mixed> $config
+     */
+    public static function sweepIntervalSeconds(array $config): int
+    {
+        $raw = $config['runtime']['segment_sweep_seconds'] ?? 300;
+        if (is_string($raw)) {
+            $raw = strtolower(trim($raw));
+            if (in_array($raw, ['off', 'false', 'no', 'disabled'], true)) {
+                return 0;
+            }
+        }
+        if (!is_numeric($raw)) {
+            return 300;
+        }
+        $seconds = (int)$raw;
+        return $seconds > 0 ? $seconds : 0;
+    }
 
     /**
      * @return array{deleted:int,bytes:int}
@@ -256,5 +281,211 @@ final class CleanupManager
             }
         }
         return $size;
+    }
+
+    /**
+     * W66：过期切片兜底清理（正常由 HLS 复用器的 delete_segments 负责；崩溃/被强杀/断电/升级中断后可能残留）。
+     *
+     * 判定（保守，宁可少删）：
+     * - 只处理 output_kind=hls|dash 的输出目录；
+     * - 分片候选只含 *.ts / *.m4s / *.mp4（跳过 init.mp4、preview/ 子目录、符号链接与其它文件）；
+     * - 任何保留中的 *.m3u8 / *.mpd 清单里引用的文件不删（相对清单所在目录解析，含 EXT-X-MAP 等 URI 属性）；
+     * - 未被引用且 mtime 早于 now - window 才删：
+     *   window = max(60, (list_size + delete_threshold) × segment_duration) 秒
+     *   （默认 6 + 3 个 × 2s → 60s 下限；segment 10s 时 90s）；
+     * - 频道不在运行（停止/失败/退避）且清单本身 mtime 早于窗口时，清单也一并删除（真正过期）；
+     * - 清单不存在（频道停止/空闲、输出未清）时同样按年龄清理，只保留最近窗口内的分片；
+     * - 每个频道只在实际删除时写一条 storage.sweep 事件（deleted / bytes / window）。
+     *
+     * @return array{checked:int,deleted:int,bytes:int,channels:list<string>}
+     */
+    public function sweepSegments(?int $now = null): array
+    {
+        $now ??= time();
+        $checked = 0;
+        $deleted = 0;
+        $bytes = 0;
+        $channels = [];
+
+        foreach ($this->store->listTasks() as $task) {
+            $kind = strtolower((string)($task['output_kind'] ?? ''));
+            if (!in_array($kind, ['hls', 'dash'], true)) {
+                continue;
+            }
+            $dir = rtrim((string)($task['output_target'] ?? ''), '/\\');
+            if ($dir === '' || !is_dir($dir)) {
+                continue;
+            }
+            $checked++;
+            $segment = (int)($task['segment_duration'] ?? 0);
+            $segment = $segment > 0 ? $segment : 2;
+            $list = (int)($task['list_size'] ?? 0);
+            $list = $list > 0 ? $list : 6;
+            $threshold = max(0, (int)($task['delete_threshold'] ?? 0));
+            $window = max(self::SEGMENT_SWEEP_MIN_WINDOW, ($list + $threshold) * $segment);
+            $cutoff = $now - $window;
+            $producing = in_array(strtoupper((string)($task['state'] ?? '')), ['RUNNING', 'STARTING', 'DEGRADED'], true);
+
+            $removed = 0;
+            $removedBytes = 0;
+            $referenced = [];
+            foreach ($this->mediaFiles($dir, ['m3u8', 'mpd']) as $manifest) {
+                $mtime = @filemtime($manifest);
+                if (!$producing && $mtime !== false && $mtime < $cutoff) {
+                    // 频道没在跑且清单本身已过期：清掉清单（随后其引用的旧分片会按年龄清掉）。
+                    $size = @filesize($manifest) ?: 0;
+                    if (@unlink($manifest)) {
+                        $removed++;
+                        $removedBytes += $size;
+                    }
+                    continue;
+                }
+                foreach ($this->manifestReferences($manifest) as $ref) {
+                    $referenced[$ref] = true;
+                }
+            }
+            // 清理可能因上面删除 playlist 而悬空的兼容别名链接（master.m3u8 -> playlist.m3u8）。
+            $alias = $dir . DIRECTORY_SEPARATOR . 'master.m3u8';
+            if (is_link($alias) && !file_exists($alias) && @unlink($alias)) {
+                $removed++;
+            }
+
+            foreach ($this->mediaFiles($dir, ['ts', 'm4s', 'mp4']) as $file) {
+                if (strtolower(basename($file)) === 'init.mp4') {
+                    continue;
+                }
+                $real = realpath($file);
+                $key = $real !== false ? $real : $file;
+                if (isset($referenced[$key])) {
+                    continue;
+                }
+                $mtime = @filemtime($file);
+                if ($mtime === false || $mtime > $cutoff) {
+                    continue;
+                }
+                $size = @filesize($file) ?: 0;
+                if (@unlink($file)) {
+                    $removed++;
+                    $removedBytes += $size;
+                }
+            }
+            if ($removed === 0) {
+                continue;
+            }
+            $deleted += $removed;
+            $bytes += $removedBytes;
+            $channel = (string)($task['channel'] ?? '');
+            if ($channel !== '' && !in_array($channel, $channels, true)) {
+                $channels[] = $channel;
+            }
+            $this->store->addEvent(
+                (string)($task['id'] ?? ''),
+                $channel,
+                'storage.sweep',
+                null,
+                null,
+                'segment_sweep',
+                sprintf('deleted=%d bytes=%d window=%ds', $removed, $removedBytes, $window)
+            );
+        }
+
+        return ['checked' => $checked, 'deleted' => $deleted, 'bytes' => $bytes, 'channels' => $channels];
+    }
+
+    /**
+     * 递归遍历目录下指定扩展名的文件；跳过 preview/ 子目录与符号链接。
+     *
+     * @param list<string> $extensions 小写、不带点
+     * @return list<string>
+     */
+    private function mediaFiles(string $dir, array $extensions): array
+    {
+        $files = [];
+        $stack = [$dir];
+        while ($stack !== []) {
+            $current = array_pop($stack);
+            $items = @scandir($current);
+            if (!is_array($items)) {
+                continue;
+            }
+            foreach ($items as $item) {
+                if ($item === '.' || $item === '..') {
+                    continue;
+                }
+                $path = $current . DIRECTORY_SEPARATOR . $item;
+                if (is_link($path)) {
+                    continue;
+                }
+                if (is_dir($path)) {
+                    if (strtolower($item) === 'preview') {
+                        continue;
+                    }
+                    $stack[] = $path;
+                    continue;
+                }
+                if (!is_file($path)) {
+                    continue;
+                }
+                $ext = strtolower(pathinfo($item, PATHINFO_EXTENSION));
+                if (in_array($ext, $extensions, true)) {
+                    $files[] = $path;
+                }
+            }
+        }
+        sort($files);
+        return $files;
+    }
+
+    /**
+     * 解析单个清单（*.m3u8 / *.mpd）引用的文件（realpath 列表）。
+     *
+     * @return list<string>
+     */
+    private function manifestReferences(string $manifest): array
+    {
+        $raw = @file_get_contents($manifest);
+        if (!is_string($raw) || $raw === '') {
+            return [];
+        }
+        $baseDir = dirname($manifest);
+        $uris = [];
+        if (str_ends_with(strtolower($manifest), '.mpd')) {
+            if (preg_match_all('/="([^"]+)"/', $raw, $m) > 0) {
+                $uris = $m[1];
+            }
+        } else {
+            foreach (preg_split('/\R/', $raw) ?: [] as $line) {
+                $line = trim($line);
+                if ($line === '') {
+                    continue;
+                }
+                if ($line[0] === '#') {
+                    if (preg_match_all('/URI="([^"]+)"/', $line, $m) > 0) {
+                        foreach ($m[1] as $uri) {
+                            $uris[] = $uri;
+                        }
+                    }
+                    continue;
+                }
+                $uris[] = $line;
+            }
+        }
+        $refs = [];
+        foreach ($uris as $uri) {
+            $uri = trim((string)$uri);
+            $uri = preg_replace('/[?#].*$/', '', $uri) ?? '';
+            if ($uri === '' || preg_match('#^[a-z][a-z0-9+.-]*://#i', $uri) === 1) {
+                continue;
+            }
+            if (str_starts_with($uri, './')) {
+                $uri = substr($uri, 2);
+            }
+            $path = str_starts_with($uri, '/') ? $uri : $baseDir . '/' . $uri;
+            $real = realpath($path);
+            if ($real !== false) {
+                $refs[] = $real;
+            }
+        }
+        return $refs;
     }
 }
