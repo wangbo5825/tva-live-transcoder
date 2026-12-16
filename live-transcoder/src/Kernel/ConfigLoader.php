@@ -75,7 +75,7 @@ final class ConfigLoader
         }
 
         // 该字段的合法值是 "off"/"on"/"0" 字符串，不能按布尔值或整数解析。
-        if (in_array($key, ['lifecycle.restartInterval', 'lifecycle.onDemand', 'preview.retention'], true)) {
+        if (in_array($key, ['lifecycle.restartInterval', 'lifecycle.onDemand', 'preview.retention', 'hls.initTime'], true)) {
             return $value;
         }
 

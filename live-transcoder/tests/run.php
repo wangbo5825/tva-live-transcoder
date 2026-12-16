@@ -331,7 +331,13 @@ try {
     check(count($plan->processes) === 1, 'plan process count');
     $argv = $plan->processes[0]->argv;
     check(in_array('-f', $argv, true) && in_array('hls', $argv, true), 'plan hls args');
-    check(in_array('append_list+omit_endlist+delete_segments', $argv, true), 'plan hls continuity');
+    // W68：默认 initTime=1s 生效时 hls_flags 不再含 append_list（ffmpeg 的 append_list 与 hls_init_time 不兼容）。
+    check(
+        in_array('omit_endlist+delete_segments', $argv, true)
+            && in_array('-hls_init_time', $argv, true)
+            && in_array('-force_key_frames', $argv, true),
+        'plan hls fast start default'
+    );
     // W65：过期切片自动删除（默认开启），列表之外多留 deleteThreshold（默认 3）个片段。
     $delThresholdAt = array_search('-hls_delete_threshold', $argv, true);
     check(
@@ -3371,8 +3377,8 @@ TV;
     $hlsTail = $hlsAt === false ? [] : array_slice($w38Argv, $hlsAt - 2);
     check(
         $hlsTail === [
-            '-f', 'hls', '-hls_time', '2', '-hls_list_size', '6',
-            '-hls_flags', 'append_list+omit_endlist+delete_segments',
+            '-f', 'hls', '-hls_time', '2', '-hls_init_time', '1', '-hls_list_size', '6',
+            '-hls_flags', 'omit_endlist+delete_segments',
             '-hls_delete_threshold', '3',
             '-hls_start_number_source', 'epoch',
             '-hls_segment_filename', $tmp . '/w38-hls/%06d.ts', $tmp . '/w38-hls/playlist.m3u8',
@@ -3387,8 +3393,8 @@ TV;
     $fmp4Tail = $fmp4At === false ? [] : array_slice($fmp4Argv, $fmp4At - 2);
     check(
         $fmp4Tail === [
-            '-f', 'hls', '-hls_time', '2', '-hls_list_size', '6',
-            '-hls_flags', 'append_list+omit_endlist+delete_segments',
+            '-f', 'hls', '-hls_time', '2', '-hls_init_time', '1', '-hls_list_size', '6',
+            '-hls_flags', 'omit_endlist+delete_segments',
             '-hls_delete_threshold', '3',
             '-hls_start_number_source', 'epoch',
             '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', 'init.mp4',
@@ -5033,7 +5039,7 @@ TV;
     $w65Argv = $planner->plan($loader->loadString($w65Base, 'w65a'), $context)->processes[0]->argv;
     $w65FlagsAt = array_search('-hls_flags', $w65Argv, true);
     check(
-        $w65FlagsAt !== false && (string)($w65Argv[$w65FlagsAt + 1] ?? '') === 'append_list+omit_endlist+delete_segments',
+        $w65FlagsAt !== false && (string)($w65Argv[$w65FlagsAt + 1] ?? '') === 'omit_endlist+delete_segments',
         'w65 hls flags include delete_segments'
     );
     $w65ThAt = array_search('-hls_delete_threshold', $w65Argv, true);
@@ -5066,7 +5072,7 @@ TV;
     $w65AbrFlags = array_search('-hls_flags', $w65AbrArgv, true);
     $w65AbrTh = array_search('-hls_delete_threshold', $w65AbrArgv, true);
     check(
-        $w65AbrFlags !== false && (string)($w65AbrArgv[$w65AbrFlags + 1] ?? '') === 'append_list+omit_endlist+delete_segments'
+        $w65AbrFlags !== false && (string)($w65AbrArgv[$w65AbrFlags + 1] ?? '') === 'omit_endlist+delete_segments'
             && $w65AbrTh !== false && (string)($w65AbrArgv[$w65AbrTh + 1] ?? '') === '3',
         'w65 abr hls flags include delete_segments'
     );
@@ -5509,6 +5515,171 @@ TV;
     );
     $w67Scheduler = (string)@file_get_contents($root . '/src/Kernel/Scheduler.php');
     check(str_contains($w67Scheduler, 'catch (\\Throwable $e)'), 'w67 scheduler isolates cleanup failures');
+
+    // W68：HLS 启动快速出播（hls.initTime 默认 1s + -hls_init_time + -force_key_frames 首段对齐）。
+    $w68Base = "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+        . "#inputs.0.test.timecode false\n#outputs.0.name hls\n#outputs.0.type hls\n"
+        . "#outputs.0.profile h264-360\n#outputs.0.path {$tmp}/w68-hls\n#outputs.0.segment 6\n#outputs.0.list 3\n";
+    $w68Argv = $planner->plan($loader->loadString($w68Base, 'w68a'), $context)->processes[0]->argv;
+    $w68InitAt = array_search('-hls_init_time', $w68Argv, true);
+    $w68FlagsAt = array_search('-hls_flags', $w68Argv, true);
+    $w68FkAt = array_search('-force_key_frames', $w68Argv, true);
+    $w68TimeAt = array_search('-hls_time', $w68Argv, true);
+    check(
+        $w68InitAt !== false && (string)($w68Argv[$w68InitAt + 1] ?? '') === '1'
+            && $w68TimeAt !== false && (string)($w68Argv[$w68TimeAt + 1] ?? '') === '6'
+            && $w68InitAt === $w68TimeAt + 2
+            && $w68FlagsAt !== false && (string)($w68Argv[$w68FlagsAt + 1] ?? '') === 'omit_endlist+delete_segments',
+        'w68 default initTime 1s argv',
+        implode(' ', array_slice($w68Argv, -14))
+    );
+    check(
+        $w68FkAt !== false
+            && (string)($w68Argv[$w68FkAt + 1] ?? '') === 'expr:if(lt(n_forced,3),gte(t,n_forced*1),gte(t,3+(n_forced-3)*6))',
+        'w68 force_key_frames aligns first list segments',
+        $w68FkAt === false ? 'missing' : (string)($w68Argv[$w68FkAt + 1] ?? '')
+    );
+    $w68Custom = $planner->plan(
+        $loader->loadString($w68Base . "#outputs.0.segment 4\n#outputs.0.list 5\n#hls.initTime 0.5s\n", 'w68b'),
+        $context
+    )->processes[0]->argv;
+    $w68CInit = array_search('-hls_init_time', $w68Custom, true);
+    $w68CFk = array_search('-force_key_frames', $w68Custom, true);
+    check(
+        $w68CInit !== false && (string)($w68Custom[$w68CInit + 1] ?? '') === '0.5'
+            && $w68CFk !== false
+            && (string)($w68Custom[$w68CFk + 1] ?? '') === 'expr:if(lt(n_forced,5),gte(t,n_forced*0.5),gte(t,2.5+(n_forced-5)*4))',
+        'w68 custom initTime and list expression',
+        $w68CFk === false ? 'missing' : (string)($w68Custom[$w68CFk + 1] ?? '')
+    );
+    foreach (['off', '0'] as $w68OffValue) {
+        $w68OffArgv = $planner->plan(
+            $loader->loadString($w68Base . "#hls.initTime {$w68OffValue}\n", 'w68off' . $w68OffValue),
+            $context
+        )->processes[0]->argv;
+        $w68OffFlags = array_search('-hls_flags', $w68OffArgv, true);
+        check(
+            !in_array('-hls_init_time', $w68OffArgv, true)
+                && !in_array('-force_key_frames', $w68OffArgv, true)
+                && $w68OffFlags !== false
+                && (string)($w68OffArgv[$w68OffFlags + 1] ?? '') === 'append_list+omit_endlist+delete_segments',
+            'w68 initTime ' . $w68OffValue . ' disables fast start',
+            implode(' ', array_slice($w68OffArgv, -12))
+        );
+    }
+    $w68GeArgv = $planner->plan(
+        $loader->loadString($w68Base . "#hls.initTime 6s\n", 'w68ge'),
+        $context
+    )->processes[0]->argv;
+    check(
+        !in_array('-hls_init_time', $w68GeArgv, true)
+            && in_array('append_list+omit_endlist+delete_segments', $w68GeArgv, true),
+        'w68 initTime >= segment has no effect'
+    );
+    foreach (['abc', '999s', '-1s'] as $w68BadValue) {
+        $w68BadError = '';
+        try {
+            $planner->plan($loader->loadString($w68Base . "#hls.initTime {$w68BadValue}\n", 'w68bad'), $context);
+        } catch (\Throwable $e) {
+            $w68BadError = $e->getMessage();
+        }
+        check(str_contains($w68BadError, 'hls.initTime'), 'w68 invalid initTime rejected: ' . $w68BadValue, $w68BadError);
+    }
+    // fMP4 分支同样带首段短切片，且 fmp4 参数不丢。
+    $w68Fmp4Argv = $planner->plan(
+        $loader->loadString($w68Base . "#hls.segmentType fmp4\n", 'w68fmp4'),
+        $context
+    )->processes[0]->argv;
+    check(
+        in_array('-hls_init_time', $w68Fmp4Argv, true) && in_array('-force_key_frames', $w68Fmp4Argv, true)
+            && in_array('fmp4', $w68Fmp4Argv, true) && in_array('init.mp4', $w68Fmp4Argv, true),
+        'w68 fmp4 keeps init segment and fast start'
+    );
+    // ABR 分支同样带首段短切片 + 每档强制关键帧（带流限定符）。
+    $w68AbrArgv = $planner->plan(
+        $loader->loadString(
+            $w68Base . "#outputs.0.abr.enabled true\n#outputs.0.abr.renditions.0.profile h264-720\n"
+                . "#outputs.0.abr.renditions.1.profile h264-360\n",
+            'w68abr'
+        ),
+        $context
+    )->processes[0]->argv;
+    $w68AbrInit = array_search('-hls_init_time', $w68AbrArgv, true);
+    $w68AbrFlags = array_search('-hls_flags', $w68AbrArgv, true);
+    check(
+        $w68AbrInit !== false && (string)($w68AbrArgv[$w68AbrInit + 1] ?? '') === '1'
+            && $w68AbrFlags !== false && (string)($w68AbrArgv[$w68AbrFlags + 1] ?? '') === 'omit_endlist+delete_segments'
+            && in_array('-force_key_frames:v:0', $w68AbrArgv, true)
+            && in_array('-force_key_frames:v:1', $w68AbrArgv, true),
+        'w68 abr fast start per rendition'
+    );
+    // tee 分支：hls 从设备选项带 hls_init_time、flags 去掉 append_list，编码参数带 force_key_frames。
+    $w68TeeBase = "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+        . "#inputs.0.test.timecode false\n#outputs.0.name hls\n#outputs.0.type hls\n"
+        . "#outputs.0.profile h264-360\n#outputs.0.path {$tmp}/w68-tee\n#outputs.0.segment 6\n#outputs.0.list 3\n"
+        . "#outputs.1.name rtmp\n#outputs.1.type rtmp\n#outputs.1.profile h264-360\n#outputs.1.url rtmp://127.0.0.1/live/x\n";
+    $w68TeeArgv = $planner->plan($loader->loadString($w68TeeBase, 'w68tee'), $context)->processes[0]->argv;
+    $w68TeeSpec = (string)end($w68TeeArgv);
+    check(
+        str_contains($w68TeeSpec, 'hls_init_time=1')
+            && str_contains($w68TeeSpec, 'hls_flags=omit_endlist+delete_segments')
+            && !str_contains($w68TeeSpec, 'append_list')
+            && in_array('-force_key_frames', $w68TeeArgv, true),
+        'w68 tee hls fast start',
+        $w68TeeSpec
+    );
+    $w68TeeOffArgv = $planner->plan(
+        $loader->loadString($w68TeeBase . "#hls.initTime off\n", 'w68teeoff'),
+        $context
+    )->processes[0]->argv;
+    $w68TeeOffSpec = (string)end($w68TeeOffArgv);
+    check(
+        !str_contains($w68TeeOffSpec, 'hls_init_time=')
+            && str_contains($w68TeeOffSpec, 'hls_flags=append_list+omit_endlist+delete_segments')
+            && !in_array('-force_key_frames', $w68TeeOffArgv, true),
+        'w68 tee hls initTime off restores append_list'
+    );
+    // 显式 video.gop：保留用户 -g/-keyint_min，仍加首段关键帧；视频 copy 无法强制关键帧。
+    $w68Params = $tmp . '/w68params';
+    @mkdir($w68Params . '/withgop', 0700, true);
+    @mkdir($w68Params . '/copy', 0700, true);
+    file_put_contents($w68Params . '/withgop/v1.json', (string)json_encode([
+        'video' => ['codec' => 'libx264', 'preset' => 'veryfast', 'gop' => 75, 'fps' => 25],
+        'audio' => ['codec' => 'aac', 'bitrate' => '128k'],
+    ], JSON_UNESCAPED_SLASHES));
+    file_put_contents($w68Params . '/copy/v1.json', (string)json_encode([
+        'video' => ['codec' => 'copy'],
+        'audio' => ['codec' => 'copy'],
+    ], JSON_UNESCAPED_SLASHES));
+    $w68Ctx = new \Streaming\Contract\RuntimeContext(
+        root: $root,
+        paths: ['config' => $root . '/config', 'encoding_params' => $w68Params, 'tvlist' => $root . '/config/tvlist'],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: null,
+    );
+    $w68GopArgv = $planner->plan(
+        $loader->loadString(str_replace('h264-360', 'withgop', $w68Base), 'w68gop'),
+        $w68Ctx
+    )->processes[0]->argv;
+    $w68GAt = array_search('-g', $w68GopArgv, true);
+    $w68GkAt = array_search('-keyint_min', $w68GopArgv, true);
+    check(
+        $w68GAt !== false && (string)($w68GopArgv[$w68GAt + 1] ?? '') === '75'
+            && $w68GkAt !== false && (string)($w68GopArgv[$w68GkAt + 1] ?? '') === '75'
+            && in_array('-hls_init_time', $w68GopArgv, true)
+            && in_array('-force_key_frames', $w68GopArgv, true),
+        'w68 explicit video.gop preserved with initTime keyframes'
+    );
+    $w68CopyArgv = $planner->plan(
+        $loader->loadString(str_replace('h264-360', 'copy', $w68Base), 'w68copy'),
+        $w68Ctx
+    )->processes[0]->argv;
+    check(
+        in_array('-hls_init_time', $w68CopyArgv, true)
+            && !in_array('-force_key_frames', $w68CopyArgv, true),
+        'w68 video copy cannot force keyframes'
+    );
 
     // W55（0.6.1）：multi-pass 稳定性 —— pass1 必须与 pass2 用同一套输出流，
     // 否则音频/视频起始时间不同（TS/RTMP 采集常见）时两遍 CFR 帧数会差 1-2 帧，

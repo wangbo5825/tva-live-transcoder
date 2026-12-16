@@ -830,6 +830,8 @@ final class Plugin implements PluginInterface
                 'segmentType' => (string)($hlsOptions['segmentType'] ?? 'mpegts'),
                 'lowLatency' => (bool)($hlsOptions['lowLatency'] ?? false),
                 'partDuration' => (float)($hlsOptions['partDuration'] ?? 0.5),
+                // W68：首段短切片（hls.initTime 秒；0=关闭）。
+                'initTime' => (float)($hlsOptions['initTime'] ?? 0.0),
             ];
         }
         return $outputs;
@@ -883,7 +885,34 @@ final class Plugin implements PluginInterface
         if ($lowLatency && !$this->supportsLowLatency($context)) {
             $errors[] = '当前转码组件不支持 LL-HLS（缺少 -hls_part），请关闭 hls.lowLatency 或升级组件';
         }
-        return ['segmentType' => $segmentType, 'lowLatency' => $lowLatency, 'partDuration' => $partDuration];
+        // W68：启动时首段短切片时长（hls.initTime，默认 1s 开启；off/0 关闭）。
+        $initRaw = $config->get('hls.initTime', '1s');
+        $initTime = 1.0;
+        if ($initRaw === false || $initRaw === null) {
+            $initTime = 0.0;
+        } elseif (is_int($initRaw) || is_float($initRaw)) {
+            $initTime = (float)$initRaw;
+        } else {
+            $initText = strtolower(trim((string)$initRaw));
+            if ($initText === '' || in_array($initText, ['off', 'false', 'no', 'disabled'], true)) {
+                $initTime = 0.0;
+            } elseif (preg_match('/^(\d+(?:\.\d+)?)s?$/', $initText, $m) === 1) {
+                $initTime = (float)$m[1];
+            } else {
+                $errors[] = 'hls.initTime 只能是 off、0 或秒数（如 1s、0.5s）';
+                $initTime = 1.0;
+            }
+        }
+        if ($initTime < 0 || $initTime > 60) {
+            $errors[] = 'hls.initTime 需在 0-60 秒之间';
+            $initTime = 1.0;
+        }
+        return [
+            'segmentType' => $segmentType,
+            'lowLatency' => $lowLatency,
+            'partDuration' => $partDuration,
+            'initTime' => $initTime,
+        ];
     }
 
     /**
@@ -922,15 +951,25 @@ final class Plugin implements PluginInterface
      */
     private function appendHlsArgs(array $argv, array $output, string $dir, string $playlist): array
     {
+        $fastStart = $this->hlsFastStart($output);
         $argv[] = '-f';
         $argv[] = 'hls';
         $argv[] = '-hls_time';
         $argv[] = (string)$output['segment'];
+        if ($fastStart) {
+            // W68：启动后前 list 个切片按 initTime 切短，尽快凑够可播列表。
+            $argv[] = '-hls_init_time';
+            $argv[] = $this->formatSeconds((float)$output['initTime']);
+        }
         $argv[] = '-hls_list_size';
         $argv[] = (string)$output['list'];
         $argv[] = '-hls_flags';
         // W65：过期切片自动删除；列表之外多留 deleteThreshold 个，避免播放端正在拉的段被删。
-        $argv[] = 'append_list+omit_endlist+delete_segments';
+        // W68：ffmpeg 8.0.1 的 append_list 模式不支持 hls_init_time（会告警并忽略该值），
+        // 所以首段短切片生效时去掉 append_list；hls.initTime 关闭时恢复原 argv（含 append_list）。
+        $argv[] = $fastStart
+            ? 'omit_endlist+delete_segments'
+            : 'append_list+omit_endlist+delete_segments';
         $argv[] = '-hls_delete_threshold';
         $argv[] = (string)max(0, (int)($output['deleteThreshold'] ?? 3));
         $argv[] = '-hls_start_number_source';
@@ -1408,6 +1447,8 @@ final class Plugin implements PluginInterface
         $argv = array_merge($argv, $allImage2 ? $this->imageArgs($video) : $this->videoArgs($video));
         if (!$allImage2) {
             $argv = array_merge($argv, $this->gopArgs($video, $outputs));
+            // W68：首段短切片的关键帧对齐（仅 HLS 且 initTime 生效；copy 无法强制关键帧）。
+            $argv = array_merge($argv, $this->forceKeyFramesArgs($video, $outputs));
         }
         if (!$allImage2) {
             $argv = array_merge($argv, $this->audioArgs($audio));
@@ -1538,6 +1579,8 @@ final class Plugin implements PluginInterface
             }
             $argv = array_merge($argv, $this->withStreamSpecifier($this->videoArgs($video), 'v', $i));
             $argv = array_merge($argv, $this->withStreamSpecifier($this->gopArgs($video, [$output]), 'v', $i));
+            // W68：ABR 每档同样在首段窗口按 initTime 强制关键帧。
+            $argv = array_merge($argv, $this->withStreamSpecifier($this->forceKeyFramesArgs($video, [$output]), 'v', $i));
             if ($hasAudio) {
                 $argv = array_merge($argv, $this->withStreamSpecifier($this->audioArgs($audio), 'a', $i));
             }
@@ -1556,15 +1599,23 @@ final class Plugin implements PluginInterface
 
         $dir = rtrim((string)$output['path'], '/\\');
         $fmp4 = strtolower((string)($output['segmentType'] ?? 'mpegts')) === 'fmp4';
+        $fastStart = $this->hlsFastStart($output);
         $argv[] = '-f';
         $argv[] = 'hls';
         $argv[] = '-hls_time';
         $argv[] = (string)$output['segment'];
+        if ($fastStart) {
+            // W68：ABR 与单路一致的首段短切片。
+            $argv[] = '-hls_init_time';
+            $argv[] = $this->formatSeconds((float)$output['initTime']);
+        }
         $argv[] = '-hls_list_size';
         $argv[] = (string)$output['list'];
         $argv[] = '-hls_flags';
-        // W65：ABR 与单路一致的过期切片删除策略。
-        $argv[] = 'append_list+omit_endlist+delete_segments';
+        // W65：ABR 与单路一致的过期切片删除策略；W68：initTime 生效时去掉 append_list（见 appendHlsArgs 说明）。
+        $argv[] = $fastStart
+            ? 'omit_endlist+delete_segments'
+            : 'append_list+omit_endlist+delete_segments';
         $argv[] = '-hls_delete_threshold';
         $argv[] = (string)max(0, (int)($output['deleteThreshold'] ?? 3));
         $argv[] = '-hls_start_number_source';
@@ -1756,16 +1807,24 @@ final class Plugin implements PluginInterface
         $target = (string)($output['url'] !== '' ? $output['url'] : $output['target']);
         if ($type === 'hls') {
             $dir = rtrim((string)$output['path'], '/');
+            $fastStart = $this->hlsFastStart($output);
             $options = [
                 'f=hls',
                 'hls_time=' . (int)$output['segment'],
+            ];
+            if ($fastStart) {
+                // W68：tee 分支同样首段短切片。
+                $options[] = 'hls_init_time=' . $this->formatSeconds((float)$output['initTime']);
+            }
+            $options = array_merge($options, [
                 'hls_list_size=' . (int)$output['list'],
                 // W65：tee 分支同样删除过期切片；tee 选项用冒号分隔，整数选项直接内联。
-                'hls_flags=append_list+omit_endlist+delete_segments',
+                // W68：initTime 生效时去掉 append_list（ffmpeg 的 append_list 与 hls_init_time 不兼容）。
+                'hls_flags=' . ($fastStart ? 'omit_endlist+delete_segments' : 'append_list+omit_endlist+delete_segments'),
                 'hls_delete_threshold=' . max(0, (int)($output['deleteThreshold'] ?? 3)),
                 'hls_start_number_source=epoch',
                 'hls_segment_filename=' . $dir . '/%06d.ts',
-            ];
+            ]);
             return '[' . implode(':', $options) . ']' . $dir . '/playlist.m3u8';
         }
         if ($type === 'dash') {
@@ -2234,6 +2293,66 @@ final class Plugin implements PluginInterface
             };
         }
         return $default;
+    }
+
+    /** W68：秒数格式化（去掉多余小数位；用于 -hls_init_time 与关键帧表达式）。 */
+    private function formatSeconds(float $value): string
+    {
+        $text = rtrim(rtrim(number_format($value, 3, '.', ''), '0'), '.');
+        return $text === '' ? '0' : $text;
+    }
+
+    /**
+     * W68：首段短切片是否生效——hls.initTime>0 且小于 hls_time。
+     *
+     * @param array<string,mixed> $output
+     */
+    private function hlsFastStart(array $output): bool
+    {
+        $init = (float)($output['initTime'] ?? 0);
+        $segment = max(1, (int)($output['segment'] ?? 2));
+        return $init > 0 && $init < $segment;
+    }
+
+    /**
+     * W68：首段短切片的关键帧对齐（-force_key_frames 表达式）。
+     *
+     * 前 list 个切片在 initTime 边界被切开，之后回到 segment 间隔：
+     *   if(lt(n_forced,list),gte(t,n_forced*init),gte(t,list*init+(n_forced-list)*segment))
+     * 实测（ffmpeg 8.0.1，list=3、init=1、segment=6）：强制关键帧 0,1,2,3,9,15… → 切片 1,1,1,6,6…
+     * 说明：
+     * - 视频 copy 无法强制关键帧，返回空（此时 -hls_init_time 仍会加上，源关键帧够密时也有效）；
+     * - 显式 video.gop 仍保留用户的 -g/-keyint_min（不覆盖）；gop 是最大关键帧间隔，
+     *   本表达式只额外增加首段/切片边界的关键帧，不改变 -g 上限。
+     *
+     * @param array<string,mixed> $video
+     * @param list<array<string,mixed>> $outputs
+     * @return list<string>
+     */
+    private function forceKeyFramesArgs(array $video, array $outputs): array
+    {
+        $codec = (string)($video['codec'] ?? 'copy');
+        if ($codec === '' || $codec === 'copy') {
+            return [];
+        }
+        foreach ($outputs as $output) {
+            if (($output['type'] ?? '') !== 'hls' || !$this->hlsFastStart($output)) {
+                continue;
+            }
+            $init = (float)$output['initTime'];
+            $segment = max(1, (int)($output['segment'] ?? 2));
+            $list = max(1, (int)($output['list'] ?? 6));
+            $expr = sprintf(
+                'if(lt(n_forced,%d),gte(t,n_forced*%s),gte(t,%s+(n_forced-%d)*%s))',
+                $list,
+                $this->formatSeconds($init),
+                $this->formatSeconds($list * $init),
+                $list,
+                $this->formatSeconds((float)$segment)
+            );
+            return ['-force_key_frames', 'expr:' . $expr];
+        }
+        return [];
     }
 
     /**
