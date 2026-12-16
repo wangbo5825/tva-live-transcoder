@@ -4928,6 +4928,95 @@ TV;
         'w58 install doc documents publish step'
     );
 
+    // W64：默认不安装 systemd 服务（用 bin/start.sh/stop.sh/status.sh 手动启停）；显式 --supervisor systemd 才装。
+    $w64Install = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/install.sh');
+    check(str_contains($w64Install, 'SUPERVISOR="none"'), 'w64 install defaults supervisor=none');
+    check(!preg_match('/^SUPERVISOR="auto"/m', $w64Install), 'w64 install no longer defaults to auto');
+    check(
+        str_contains($w64Install, '[--supervisor none|systemd|systemd-user|auto]')
+            && str_contains($w64Install, '默认 none'),
+        'w64 install help documents default none'
+    );
+    check(
+        str_contains($w64Install, 'if [ "$SUPERVISOR" = "none" ]; then')
+            && str_contains($w64Install, '未安装系统服务（默认）')
+            && str_contains($w64Install, 'install-service.sh --subsystem $SUBSYSTEM --prefix $PREFIX --supervisor systemd'),
+        'w64 none skips system service and prints start/stop/status hint'
+    );
+    check(
+        str_contains($w64Install, 'install-service.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --run-as "$RUN_AS" --supervisor "$SUPERVISOR"'),
+        'w64 explicit systemd still installs unit'
+    );
+    check(str_contains($w64Install, 'var/state/php-path'), 'w64 install records php path for start.sh');
+    $w64Start = (string)@file_get_contents($root . '/bin/start.sh');
+    check(str_contains($w64Start, 'php-path'), 'w64 start.sh reads recorded php path');
+    check(
+        str_contains($w64Start, 'var/run') && str_contains($w64Start, 'var/log') && str_contains($w64Start, 'var/state'),
+        'w64 start.sh prepares state/log/run dirs'
+    );
+    check(!str_contains($w64Start, 'systemctl'), 'w64 start.sh does not depend on systemd');
+    $w64Stop = (string)@file_get_contents($root . '/bin/stop.sh');
+    $w64Status = (string)@file_get_contents($root . '/bin/status.sh');
+    check(
+        str_contains($w64Stop, 'kill -TERM') && str_contains($w64Status, 'transcoderd.pid'),
+        'w64 stop/status use pid file'
+    );
+    $w64Upgrade = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/upgrade.sh');
+    check(
+        str_contains($w64Upgrade, 'has_systemd_unit') && str_contains($w64Upgrade, '"$PREFIX/bin/stop.sh"')
+            && str_contains($w64Upgrade, '"$PREFIX/bin/start.sh"'),
+        'w64 upgrade falls back to start/stop scripts without systemd'
+    );
+    check(
+        str_contains($w58Install, 'bin/start.sh') && str_contains($w58Install, '默认不装系统服务')
+            && str_contains($w58Install, '--supervisor systemd'),
+        'w64 INSTALL template documents install -> start.sh and optional systemd'
+    );
+
+    if (DIRECTORY_SEPARATOR === '/') {
+        // 真跑 prefix 内的 start/stop/status：php-path 记录、pid 文件、var/run 创建都要生效。
+        $w64Prefix = $tmp . '/w64prefix';
+        @mkdir($w64Prefix . '/bin', 0700, true);
+        @mkdir($w64Prefix . '/var/state', 0700, true);
+        foreach (['start.sh', 'stop.sh', 'status.sh'] as $w64Script) {
+            copy($root . '/bin/' . $w64Script, $w64Prefix . '/bin/' . $w64Script);
+            chmod($w64Prefix . '/bin/' . $w64Script, 0755);
+        }
+        file_put_contents(
+            $w64Prefix . '/bin/transcoderd',
+            "<?php\n// 测试桩：保持运行直到被停止\nfor (\$i = 0; \$i < 600; \$i++) { usleep(100000); }\n"
+        );
+        $w64Php = phpCliBinary();
+        $w64Wrapper = $tmp . '/w64-php';
+        if (preg_match('/^php(\d+(\.\d+)*)?(\.exe)?$/', strtolower(basename($w64Php))) === 1) {
+            file_put_contents($w64Wrapper, "#!/bin/sh\nexec '" . $w64Php . "' \"\$@\"\n");
+        } else {
+            file_put_contents($w64Wrapper, "#!/bin/sh\nexec '" . $w64Php . "' php-cli \"\$@\"\n");
+        }
+        chmod($w64Wrapper, 0755);
+        file_put_contents($w64Prefix . '/var/state/php-path', $w64Wrapper . "\n");
+        @exec('env -u TVA_PHP -u FRAMPP_HOME bash ' . escapeshellarg($w64Prefix . '/bin/start.sh') . ' 2>&1', $w64Out, $w64Rc);
+        check(
+            $w64Rc === 0 && is_file($w64Prefix . '/var/state/transcoderd.pid') && is_dir($w64Prefix . '/var/run'),
+            'w64 start.sh starts with recorded php and creates runtime dirs',
+            trim(implode(' ', (array)$w64Out))
+        );
+        @exec('env -u TVA_PHP bash ' . escapeshellarg($w64Prefix . '/bin/status.sh') . ' 2>&1', $w64StOut, $w64StRc);
+        check(
+            $w64StRc === 0 && str_contains(implode(' ', (array)$w64StOut), 'running'),
+            'w64 status.sh reports running',
+            trim(implode(' ', (array)$w64StOut))
+        );
+        @exec('env -u TVA_PHP bash ' . escapeshellarg($w64Prefix . '/bin/stop.sh') . ' 2>&1', $w64StopOut, $w64StopRc);
+        check(
+            $w64StopRc === 0 && !is_file($w64Prefix . '/var/state/transcoderd.pid'),
+            'w64 stop.sh stops cleanly',
+            trim(implode(' ', (array)$w64StopOut))
+        );
+        @exec('bash ' . escapeshellarg($w64Prefix . '/bin/status.sh') . ' 2>&1', $w64StOut2, $w64StRc2);
+        check($w64StRc2 !== 0, 'w64 status.sh reports stopped after stop');
+    }
+
     // W55（0.6.1）：multi-pass 稳定性 —— pass1 必须与 pass2 用同一套输出流，
     // 否则音频/视频起始时间不同（TS/RTMP 采集常见）时两遍 CFR 帧数会差 1-2 帧，
     // x264 在末帧读 mbtree 统计越界（Incomplete MB-tree stats file，退出码 187）。

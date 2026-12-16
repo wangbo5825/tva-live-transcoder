@@ -5,9 +5,13 @@
 #   sudo ./install/install.sh
 #   sudo ./install/install.sh --subsystem live-transcoder --prefix /opt/streaming2026/live-transcoder
 #        [--port 18100] [--php /opt/frampp/bin/php] [--run-as <用户>]
-#        [--supervisor auto|systemd|systemd-user|none]
+#        [--supervisor none|systemd|systemd-user|auto]   （默认 none：不装系统服务，用 bin/start.sh 启停）
 #        [--runtime-package /path/frampp-*.run --runtime-sha256 <hex> | --skip-runtime]
 #        [--no-site] [--check | --dry-run]
+#
+# 默认流程：环境检查 → 目录/代码 → 运行时 → 站点 → 冒烟；安装后执行 <prefix>/bin/start.sh 启动。
+# systemd 服务是可选的最后一步：安装时显式 --supervisor systemd（或事后执行
+#   install/install-service.sh --subsystem <子系统> --prefix <prefix> --supervisor systemd）。
 #
 # 退出码：0 成功；1 失败（fail-fast，打印失败步骤与单步复现命令）。
 
@@ -23,13 +27,13 @@ SKIP_RUNTIME=0
 NO_SITE=0
 CHECK=0
 DRY=0
-SUPERVISOR="auto"
+SUPERVISOR="none"
 RUN_AS="root"
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PKG_ROOT="$(cd "$HERE/.." && pwd)"
 
-usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -196,6 +200,16 @@ if [ "$RUN_AS" != "root" ] && [ "$DRY" -eq 0 ]; then
   echo "  运行用户：$RUN_AS（代码与数据目录已移交）"
 fi
 
+# 记录解析到的 PHP 绝对路径：bin/start.sh（无 systemd 直接启停）优先读它，避免依赖 PATH。
+if [ "$DRY" -eq 0 ] && [ -n "$PHP_BIN" ] && [ -x "$PHP_BIN" ]; then
+  mkdir -p "$PREFIX/var/state" 2>/dev/null || true
+  if printf '%s\n' "$PHP_BIN" > "$PREFIX/var/state/php-path" 2>/dev/null; then
+    chmod 0644 "$PREFIX/var/state/php-path" 2>/dev/null || true
+    if [ "$RUN_AS" != "root" ]; then chown "$RUN_AS" "$PREFIX/var/state/php-path" 2>/dev/null || true; fi
+    echo "  PHP 路径已记录：$PREFIX/var/state/php-path → $PHP_BIN"
+  fi
+fi
+
 step 3 "运行时"
 if [ "$SKIP_RUNTIME" -eq 1 ]; then
   echo "  （--skip-runtime：跳过运行时安装/检查，使用系统 PHP）"
@@ -210,7 +224,19 @@ else
 fi
 
 step 4 "系统服务"
-run bash "$HERE/install-service.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --run-as "$RUN_AS" --supervisor "$SUPERVISOR" || fail "服务安装" "sudo bash install/install-service.sh --subsystem $SUBSYSTEM --prefix $PREFIX --run-as $RUN_AS --supervisor $SUPERVISOR"
+if [ "$SUPERVISOR" = "none" ]; then
+  # 默认：不安装、不启动任何系统服务，用 bin/start.sh 手动启停。
+  echo "  未安装系统服务（默认）。启动：$PREFIX/bin/start.sh；停止：$PREFIX/bin/stop.sh；状态：$PREFIX/bin/status.sh；要装 systemd 服务请执行 install/install-service.sh --subsystem $SUBSYSTEM --prefix $PREFIX --supervisor systemd"
+  # 该前缀之前用系统服务装过（旧版默认）时只提示、不擅自改动：旧 unit 可能仍会自动拉起守护进程。
+  for unitfile in "/etc/systemd/system/streaming2026-${SUBSYSTEM}.service" "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/streaming2026-${SUBSYSTEM}.service"; do
+    if [ -f "$unitfile" ]; then
+      echo "  [WARN] 检测到已存在的 systemd 单元：$unitfile"
+      echo "         （它可能仍会开机自启；不想用请执行 $PREFIX/install/uninstall-service.sh --subsystem $SUBSYSTEM）"
+    fi
+  done
+else
+  run bash "$HERE/install-service.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --run-as "$RUN_AS" --supervisor "$SUPERVISOR" || fail "服务安装" "sudo bash install/install-service.sh --subsystem $SUBSYSTEM --prefix $PREFIX --run-as $RUN_AS --supervisor $SUPERVISOR"
+fi
 
 step 5 "站点与端口"
 if [ "$NO_SITE" -eq 1 ]; then
@@ -226,9 +252,10 @@ if [ "$NO_SITE" -eq 1 ]; then
   # 未安装站点时没有可访问的 HTTP 入口，健康检查不参与判定（避免 --no-site 假 FAIL）
   STRICT_HEALTH=0
 elif [ "$SUPERVISOR" = "none" ]; then
-  # 无托管：安装过程不会启动守护进程，提示用 start.sh 启动后再验证
+  # 默认无托管：安装过程不会启动守护进程，健康检查不参与判定（避免假 FAIL）；
+  # 提示用 start.sh 启动后再验证。
   STRICT_HEALTH=0
-  echo "  （supervisor=none：安装不启动服务；站点就绪后执行 $PREFIX/bin/start.sh）"
+  echo "  （未安装系统服务：安装过程不启动守护进程。执行 $PREFIX/bin/start.sh 启动后，用 bin/status.sh 与 curl http://127.0.0.1:$PORT/api/v1/health 验证）"
 fi
 if [ "$DRY" -eq 0 ] && [ "$STRICT_HEALTH" -eq 1 ] && command -v curl >/dev/null 2>&1; then
   # 服务刚启动时守护进程尚未写入租约，短暂等待健康接口 200（最多 60s），避免安装假失败
@@ -251,4 +278,10 @@ fi
 echo
 echo "安装完成：PASS，FAIL=0"
 echo "管理台：http://127.0.0.1:$PORT/admin"
+if [ "$SUPERVISOR" = "none" ]; then
+  echo "启动：$PREFIX/bin/start.sh   （停止：$PREFIX/bin/stop.sh；状态：$PREFIX/bin/status.sh）"
+  if [ "$RUN_AS" != "root" ]; then
+    echo "  运行用户为 $RUN_AS：请以该用户执行，例如 sudo -u $RUN_AS $PREFIX/bin/start.sh"
+  fi
+fi
 exit 0

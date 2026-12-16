@@ -130,6 +130,12 @@ add() {
 }
 die() { echo "错误: $1" >&2; exit "${2:-1}"; }
 
+# W64：该子系统是否装有 systemd 单元（system 或 user）；没有时用 prefix 内的 start.sh/stop.sh 直接启停。
+has_systemd_unit() {
+  command -v systemctl >/dev/null 2>&1 || return 1
+  systemctl list-unit-files "$SERVICE" 2>/dev/null | grep -q "$SERVICE"
+}
+
 # ---------- 站点检测（W52）：健康检查是否适用 ----------
 SITE_MODE=""       # configured | listening | none
 SITE_REASON=""
@@ -342,8 +348,11 @@ if [ "$NO_SERVICE" -eq 1 ]; then
   add WARN service "跳过服务停止/启动（--no-service）"
 elif [ -n "$STOP_CMD" ] && [ -n "$START_CMD" ]; then
   add PASS service "使用自定义停止/启动命令"
-elif command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files "$SERVICE" 2>/dev/null | grep -q "$SERVICE"; then
+elif has_systemd_unit; then
   add PASS service "使用 systemd: $SERVICE"
+elif [ -x "$PREFIX/bin/stop.sh" ] && [ -x "$PREFIX/bin/start.sh" ]; then
+  # W64：默认安装不再装 systemd 服务，用 bin/start.sh|stop.sh 直接启停。
+  add PASS service "使用直接启停脚本: bin/start.sh / bin/stop.sh（未安装 systemd 服务）"
 else
   add FAIL service "未安装 $SERVICE，也未提供 --stop-cmd/--start-cmd（可用 --no-service 手工管理）"
 fi
@@ -372,12 +381,16 @@ fi
 svc_stop() {
   [ "$NO_SERVICE" -eq 1 ] && return 0
   if [ -n "$STOP_CMD" ]; then bash -c "$STOP_CMD" || return 1; return 0; fi
-  systemctl stop "$SERVICE" >/dev/null 2>&1
+  if has_systemd_unit; then systemctl stop "$SERVICE" >/dev/null 2>&1; return $?; fi
+  if [ -x "$PREFIX/bin/stop.sh" ]; then "$PREFIX/bin/stop.sh" >/dev/null 2>&1 || return 1; return 0; fi
+  return 1
 }
 svc_start() {
   [ "$NO_SERVICE" -eq 1 ] && return 0
   if [ -n "$START_CMD" ]; then bash -c "$START_CMD" || return 1; return 0; fi
-  systemctl start "$SERVICE" >/dev/null 2>&1
+  if has_systemd_unit; then systemctl start "$SERVICE" >/dev/null 2>&1; return $?; fi
+  if [ -x "$PREFIX/bin/start.sh" ]; then "$PREFIX/bin/start.sh" >/dev/null 2>&1 || return 1; return 0; fi
+  return 1
 }
 
 # ---------- 备份 ----------

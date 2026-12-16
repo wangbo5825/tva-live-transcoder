@@ -178,7 +178,7 @@ cat > "$PKG/INSTALL.md" <<EOF
 - **FRAMPP 运行时**（PHP 8.5+ / FrankenPHP），默认 \`/opt/frampp\`；没有时先安装：
   \`./install/install-runtime.sh --prefix /opt/frampp --package <frampp-*.run> --sha256 <校验值>\`
 - ffmpeg / ffprobe；数据盘可用空间 ≥ 2GB；端口 18100（默认，可用 \`--port\` 改）
-- 安装包内**不含**运行时。PHP 用 frampp 的 \`/opt/frampp/bin/php\`；systemd 与站点都按这个路径启动，不依赖 PATH。
+- 安装包内**不含**运行时。PHP 用 frampp 的 \`/opt/frampp/bin/php\`；启停脚本与站点都按这个路径启动，不依赖 PATH。
 
 ## 2. 解包与安装
 \`\`\`bash
@@ -186,19 +186,24 @@ tar -xzf $NAME.tar.gz
 cd $NAME
 INSTALL_DIR=/opt/streaming2026/$SUBSYSTEM
 
-# 推荐：一条命令完成（环境检查 → 目录与代码 → 运行时 → 服务 → 站点 → 冒烟）
+# 推荐：一条命令完成（环境检查 → 目录与代码 → 运行时 → 站点 → 冒烟）；默认不装系统服务，装完用 bin/start.sh 启动
 sudo ./install/install.sh --subsystem $SUBSYSTEM --port 18100 \\
   --runtime-package /path/frampp-*.run --runtime-sha256 <hex>
 # 已装 FRAMPP 可加 --skip-runtime；只配服务不改站点加 --no-site；
 # 预演加 --dry-run（只打印命令）；只读检查加 --check（允许非 root）。
 # 非 root 前缀安装：--run-as <用户> --no-site（站点交管理员）。
 
+# 默认**不安装 systemd 服务**（--supervisor none）。安装结束后自己启动：
+sudo "\$INSTALL_DIR/bin/start.sh"        # 启动（bin/status.sh 看状态，bin/stop.sh 停止）
+# 想开机自启/失败自动重启，再显式装系统服务（可选最后一步）：
+sudo ./install/install-service.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --supervisor systemd
+# 或安装时直接：sudo ./install/install.sh --supervisor systemd ...
+
 手动分步（排障/自定义时使用）：
 ./install/check-env.sh --subsystem $SUBSYSTEM              # 环境检查（只读；PHP 自动找 /opt/frampp/bin/php）
 mkdir -p "\$INSTALL_DIR" && cp -a . "\$INSTALL_DIR"/        # 代码就位
 ./install/init-dirs.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --data-dir "\$INSTALL_DIR"
 ./install/install-runtime.sh --check --prefix /opt/frampp  # 校验 frampp 运行时
-./install/install-service.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --run-as root
 ./install/install-site.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --port 18100
 # 可选：限制管理面来源（/admin* 仅允许这些 IP/CIDR，其余 403；/health 与媒体路径不受影响）
 # ./install/install-site.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --port 18100 \\
@@ -207,11 +212,14 @@ mkdir -p "\$INSTALL_DIR" && cp -a . "\$INSTALL_DIR"/        # 代码就位
 # 重载站点，让 18100 生效（必须）
 /opt/frampp/bin/frampp stop frankenphp
 /opt/frampp/bin/frampp start frankenphp
+"\$INSTALL_DIR/bin/start.sh"                               # 启动守护进程（默认无 systemd）
 ./install/verify.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --port 18100 --strict-health
 \`\`\`
-- PHP 不在 \`/opt/frampp/bin/php\` 时，给 \`check-env/install-service/verify\` 加 \`--php <路径>\` 或设 \`TVA_PHP\`。
-- \`verify.sh --strict-health\` 要求 \`/api/v1/health\` 返回 200；站点没起会 FAIL，不会“冒烟通过”。
+- 默认不装系统服务；\`bin/start.sh\`/\`stop.sh\`/\`status.sh\` 用 pid 文件直接启停，非 root 也可用（要求 prefix 与 \`var/\` 对运行用户可写）。
+- PHP 不在 \`/opt/frampp/bin/php\` 时，给 \`check-env/install-service/verify\` 加 \`--php <路径>\` 或设 \`TVA_PHP\`；\`install.sh\` 会把解析到的 PHP 绝对路径写入 \`var/state/php-path\` 供 \`start.sh\` 使用。
+- \`verify.sh --strict-health\` 要求 \`/api/v1/health\` 返回 200；站点没起会 FAIL，不会“冒烟通过”。默认无服务模式下装完先 \`start.sh\` 再 verify。
 - 非 root 执行 \`verify.sh\` 时目录/SQLite 检查降级为 WARN 并提示用 root；验收请用 root。
+- 可选的 systemd 服务（开机自启/自动拉起）：\`./install/install-service.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --supervisor systemd\`（root）；非 root 用 \`--supervisor systemd-user\`。移除：\`./install/uninstall-service.sh --subsystem $SUBSYSTEM\`（保留数据）。systemd 托管时用 \`systemctl\` 启停，不要混用 \`start.sh/stop.sh\`。
 
 ## 3. 首次配置
 - API 令牌：安装脚本已生成 \`var/state/api-token.txt\`（0600）；也可用环境变量 \`TVA_API_TOKEN\`。
@@ -234,7 +242,9 @@ curl -s -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:18100/live/<频道ID>
 - 访问策略：\`intranet\`（默认，仅私网）/\`public\`/\`custom\`（allow/deny 列表）。
 
 ## 4. 冒烟与验收
+先启动守护进程（默认无 systemd：\`bin/start.sh\`；systemd 托管时用 \`systemctl start streaming2026-live-transcoder\`），等几秒再查健康：
 \`\`\`bash
+bin/status.sh                      # 期望 running pid=...
 bin/tvatask doctor                 # 依赖与状态库检查
 curl -s -H "X-API-Token: \$(cat var/state/api-token.txt)" http://127.0.0.1:18100/api/v1/health
 curl -s -H "X-API-Token: \$(cat var/state/api-token.txt)" http://127.0.0.1:18100/api/v1/metrics
