@@ -4793,6 +4793,15 @@ TV;
     check(str_contains($w58View, 'data-action="retry"'), 'w58 ui shows retry button');
     $w58Js = (string)@file_get_contents($root . '/public/assets/app.js');
     check(str_contains($w58Js, 'action === "retry"'), 'w58 ui wires retry action');
+    // W71：服务访问页“一键发布”处理器里有 await，所在 click 监听必须是 async，否则整份 app.js 语法错误、页面按钮全失效。
+    $w71PublishAt = strpos($w58Js, 'action === "publish-publish"');
+    $w71ListenerAt = $w71PublishAt === false ? false : strrpos(substr($w58Js, 0, $w71PublishAt), 'addEventListener("click", ');
+    $w71ListenerHead = $w71ListenerAt === false ? '' : substr($w58Js, $w71ListenerAt + strlen('addEventListener("click", '), 32);
+    check(
+        $w71PublishAt !== false && str_starts_with($w71ListenerHead, 'async'),
+        'w71 publish-publish click listener is async',
+        $w71ListenerHead
+    );
 
     if (DIRECTORY_SEPARATOR === '/') {
         // 引擎级：next_attempt_at=null 的隔离任务，task.retry 能在一次 reconcile 内拉起为 RUNNING。

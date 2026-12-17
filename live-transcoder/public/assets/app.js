@@ -1443,7 +1443,7 @@
       }
     };
 
-    document.addEventListener("click", (event) => {
+    document.addEventListener("click", async (event) => {
       const btn = event.target.closest("[data-action]");
       if (!btn) return;
       const action = btn.getAttribute("data-action");
