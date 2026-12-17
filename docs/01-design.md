@@ -475,13 +475,13 @@ legacy 别名 `hls/timeshift/streampush` 映射到 `transcode` 的不同默认�
 - 极简模式生成的仍是标准 tvlist（`#type hls`，映射到 transcode）；切到“高级模式”可继续用完整向导编辑，不丢配置。
 - 极简模式不是新插件，只是同一插件的字段裁剪；计划、预检、运行时行为与完整模式一致。
 
-#### 2.6.3 简单服务模式与频道详情基本视图（重新设计，规划，未实现；T4-89~T4-91）
+#### 2.6.3 简单服务模式与频道详情基本视图（重新设计，已实现（未发版），`a245f77`；T4-89~T4-91）
 
 **1. 界面模式**：提供 **简单模式（默认）** 与 **高级模式**，只影响界面呈现，不改变后端、配置、校验与运行行为；可随时切换、不丢配置；切换偏好由浏览器记住（可设默认）。
 
 - 简单模式：列表只显示基础列（频道名/ID、状态、质量徽标、输入摘要、最近更新、缓存大小、操作）；新建/编辑只暴露 5 项（2.6.4）；详情只显示「服务基本视图」（下表）与常用操作。
 - 高级模式：原完整列（类型/输出协议/码率/CPU/内存/重启次数/运行时长/最近事件/批量操作）、完整步骤式表单与原 11 个标签页全部可见；详情「概览」= 服务基本视图 + 原概览内容。
-- 简单模式不删除高级/诊断能力：原标签页收进「高级信息（配置/输入源/转码/输出/运行实例/日志/预览/事件/健康/质量）」；运行诊断入口（5.4.1：本次运行指令、完整输出、退出原因）仍通过异常状态旁链接与「高级信息」可达。
+- 简单模式不删除高级/诊断能力：原标签页收进「高级信息（配置/输入源/转码/输出/运行实例/日志/预览/事件/健康/质量）」；运行诊断入口（5.4.1：本次运行指令、完整输出、退出原因）属 T4-77~T4-79（未实现），就绪后仍通过异常状态旁链接与「高级信息」可达；当前 A 批只保证「高级信息」可进入原日志/运行实例页。
 
 **2. 频道详情基本数据（服务基本视图）**：按顺序给出 4 组，全部来自真实数据，缺失显示空/未知，不编造。
 
@@ -492,18 +492,18 @@ legacy 别名 `hls/timeshift/streampush` 映射到 `transcode` 的不同默认�
 | 更新情况 | 最近一次更新时刻、距今毫秒、预计间隔（实际切片时长）、状态 `normal/slow/bad/stalled/unknown`（倍数口径与质量分级一致：≥1× 偏慢、≥2× 异常、≥3× 严重）；停止/暂停/断流合成明确状态 | 最近更新时刻（切片/列表 mtime 或观测）、实际切片时长、运行状态 |
 | 更新历史记录 | 最近 N 条：时间、类型（切片更新/播放列表更新/异常/重启/清理/暂停与恢复/源切换）、最新切片序号、更新间隔或耗时、缓存大小、状态、备注；异常行可关联事件/退出原因 | 新增轻量历史表 `stream_update_history`（见下） |
 
-**3. 更新历史采集与保留（规划，未实现；T4-90）**：
+**3. 更新历史采集与保留（已实现（未发版），`a245f77`；T4-90）**：
 - 表 `stream_update_history`（新增，轻量）：`id, channel, at, kind(sample|segment|playlist|anomaly|restart|cleanup|pause|resume|source.switch), latest_seq, playlist_entries, actual_segment_duration, update_age_ms, cache_bytes, status(normal|slow|bad|stalled|unknown), note`。
 - 采集：检测到切片/播放列表更新（序号或 mtime 变化）写一条并按同一次更新合并去重；停更/异常按 **10 秒**采样写一条（带状态）；重启、清理、暂停/恢复、切源各写一条带备注。
 - 保留：每频道 **最近 24 小时且最多 500 条**（先到先删），随 `cleanup.segments`/`cleanup.cold` 周期清理；跨频道互不影响。
 - 性能：写入走守护进程批量/小事务；详情读取按频道索引 `channel+at`；不阻塞主循环；历史接口分页。
 
-**4. 接口（规划）**：
+**4. 接口（已实现（未发版），`a245f77`）**：
 - `GET /api/v1/channels/{name}/service-summary`：返回 `{status, slices, cache, update}`（供详情基本视图与列表刷新一次取齐；`slices`、`cache`、`update` 字段见上表；无数据为 `null`/`unknown`）。
 - `GET /api/v1/channels/{name}/update-history?limit=&since=&kind=`：分页/按类型筛选，返回 `{items, retainedSince}`。
 - 原有 `/health`、`/quality`、`/events`、`/logs`、`/runs`、`/plan` 与诊断接口保持不变，简单模式折叠展示、高级模式完整展示。
 
-#### 2.6.4 快速配置与高级配置（重新设计，规划，未实现；T4-85~T4-86）
+#### 2.6.4 快速配置与高级配置（重新设计，已实现（未发版），`a245f77`；T4-85~T4-86）
 
 - 新建频道默认走**快速配置**：仅 5 项——**频道名**、**频道 ID**（自动生成/手填/重新生成，创建后不可变）、**输入地址**（一个主源 URL，自动识别协议）、**编码配置**（默认单码率 CPU HLS 或已有编码参数）、**描述**（可选，≤200 字）。其余字段由服务端补默认值生成完整配置，仍落标准 tvlist。
 - **快速配置补全的默认值**：插件 `transcode`；1 个 HLS 主输出（编码参数=所选/默认；输出存储按 T4-81 内存盘优先，T4-81 未实现时沿用 0.6.2 默认；切片 2s、列表 6、`hls.initTime` 1s）；`enabled=false`（默认停用）；不自动发布（未发布，发布后生效）；预览图/质量检查/定期重启/钩子/源池/多输入/访问策略均默认关/空。
@@ -511,7 +511,7 @@ legacy 别名 `hls/timeshift/streampush` 映射到 `transcode` 的不同默认�
 - **高级配置**：原完整步骤式表单保留为高级配置；从快速配置「展开高级配置」带入已填 5 项。编辑时详情顶部快速修改只作用于基础字段（输入地址/编码配置/描述；频道名与 ID 不可改），**不重置高级配置**；改地址/编码配置触发滚动重启，改描述不触发。
 - **描述字段**：新增 `#description`（可选，≤200 字，仅展示与备注），不参与计划与配置摘要判定（变更不触发重启）；随频道详情/列表返回，不进入其它正式页面文案。
 - **兼容**：原「插件类型 `hls` 的极简模式」仅作高级配置内的兼容入口；已有频道/旧 tvlist 不改动；新建默认入口改为快速配置。
-- **API（规划）**：`POST /api/v1/channels` 支持快速载荷（`name` 必填；`channel_id?`、`inputs[0].url`、`profile?`、`description?`，其余省略取默认）；`PATCH /api/v1/channels/{name}/basic`（`inputUrl`/`profile`/`description` + `if_digest`，只更新基础字段、其余原样保留，返回新 `digest`）；`GET /api/v1/channels/{name}`、`/api/v1/channels` 返回 `description`。
+- **API（已实现（未发版），`a245f77`）**：`POST /api/v1/channels` 支持快速载荷（`name` 必填；`channel_id?`、`inputs[0].url`、`profile?`、`description?`，其余省略取默认）；`PATCH /api/v1/channels/{name}/basic`（`inputUrl`/`profile`/`description` + `if_digest`，只更新基础字段、其余原样保留，返回新 `digest`）；`GET /api/v1/channels/{name}`、`/api/v1/channels` 返回 `description`。
 
 ### 2.7 ffmpeg 能力模型与多输出
 
@@ -1380,7 +1380,7 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 
 - 首行：`#type <key>`。
 - 可选 `#id <id>`：频道 ID（小写字母+数字，4–12 位，默认 8）。仅创建时允许显式指定；缺省由系统按频道名生成。**`#id` 只是人工备注、解析器不回读，权威 ID 在状态库**（创建即落库、不可变，见 4.5）。
-- 可选 `#description <文本>`（**规划，未实现，T4-85**）：频道描述，最多 200 字；仅展示/备注，不参与计划与配置摘要，变更不触发重启。
+- 可选 `#description <文本>`（**已实现（未发版），`a245f77`，T4-85**）：频道描述，最多 200 字；仅展示/备注，不参与计划与配置摘要，变更不触发重启。
 - `#key value`：单值；重复 key 按 list 保存。
 - 裸行：一个源 URL（保持旧语义），映射为 `inputs[]` 中的一个输入。
 - 旧 `#input.*` 映射为 `inputs[0].*`；旧 `#video.*` / `#audio.*` / `#hls.*` 映射为默认输出参数。
@@ -1860,8 +1860,8 @@ transcoderd run [--interval=1000]
 | GET | `/api/v1/overview` | 总览聚合：状态分布、进程数、异常频道、最近事件、GPU 摘要 |
 | GET | `/api/v1/schema/{driver}` | Schema 元数据（分组/类型/枚举/默认/advanced） |
 | GET | `/api/v1/drivers` | 可用驱动列表 |
-| GET | `/api/v1/channels` | 频道与任务状态（规划：含 `description`，T4-85） |
-| GET | `/api/v1/channels/{name}` | 详情、源池、最近事件、runs（规划：含 `description`，T4-85） |
+| GET | `/api/v1/channels` | 频道与任务状态（**已实现（未发版），`a245f77`**：含 `description`，T4-85） |
+| GET | `/api/v1/channels/{name}` | 详情、源池、最近事件、runs（**已实现（未发版），`a245f77`**：含 `description`，T4-85） |
 | GET | `/api/v1/channels/{name}/config` | tvlist 规范化值 + digest + mtime |
 | GET | `/api/v1/channels/{name}/plan` | 任务计划（argv/产物/策略） |
 | GET | `/api/v1/channels/{name}/playlist` | master 地址与摘要 |
@@ -1873,8 +1873,8 @@ transcoderd run [--interval=1000]
 | GET | `/api/v1/channels/{name}/runs/{run_id}` | 单次运行详情（规划，未实现，T4-77）：脱敏后完整 argv、退出原因、日志元数据（总字节/行数/可用性/运行中） |
 | GET | `/api/v1/channels/{name}/runs/{run_id}/log?offset=&limit=` | 完整输出分块读取（规划，未实现，T4-77）；`download=1` 下载，均走脱敏 |
 | GET | `/api/v1/channels/{name}/exit-summary` | 最近一次异常退出摘要（规划，未实现，T4-77）；正常停止返回空 |
-| POST | `/api/v1/channels` | 新建（默认停用）；**规划（未实现，T4-85）**：支持快速载荷（`name` 必填；`channel_id?`、`inputs[0].url`、`profile?`、`description?`，其余取默认） |
-| PATCH | `/api/v1/channels/{name}/basic` | **规划（未实现，T4-85）**：快速编辑基础字段（`inputUrl`/`profile`/`description`，带 `if_digest`）；只改基础字段、其余配置原样保留，返回新 `digest` |
+| POST | `/api/v1/channels` | 新建（默认停用）；**已实现（未发版），`a245f77`（T4-85）**：支持快速载荷（`name` 必填；`channel_id?`、`inputs[0].url`、`profile?`、`description?`，其余取默认） |
+| PATCH | `/api/v1/channels/{name}/basic` | **已实现（未发版），`a245f77`（T4-85）**：快速编辑基础字段（`inputUrl`/`profile`/`description`，带 `if_digest`）；只改基础字段、其余配置原样保留，返回新 `digest` |
 | PUT | `/api/v1/channels/{name}` | 编辑；必须带 `if_digest`，冲突返回 409 |
 | DELETE | `/api/v1/channels/{name}` | REMOVED → 等待停止 → 归档 → 清源池 |
 | POST | `/api/v1/channels/{name}/actions/enable\|disable\|restart\|duplicate` | 控制动作 |
@@ -1888,8 +1888,8 @@ transcoderd run [--interval=1000]
 | GET | `/api/v1/system/capabilities` | 编码器/GPU 三态与探测时间 |
 | GET | `/api/v1/system/tmpfs` | **规划（未实现，T4-80）**：系统 tmpfs 探测列表（挂载点/总容量/可用/可写/推荐）、serviceRoot 初始化状态与频道目录占用 |
 | POST | `/api/v1/system/tmpfs/prepare` | **规划（未实现，T4-80）**：初始化/重建 serviceRoot（body `mount` 可选；幂等；仅管理员）；返回各挂载点服务目录状态 |
-| GET | `/api/v1/channels/{name}/service-summary` | **规划（未实现，T4-90）**：详情基本视图汇总（状态、切片情况、缓存大小、更新情况） |
-| GET | `/api/v1/channels/{name}/update-history?limit=&since=&kind=` | **规划（未实现，T4-90）**：更新历史记录分页/筛选（保留 24h/500 条） |
+| GET | `/api/v1/channels/{name}/service-summary` | **已实现（未发版），`a245f77`（T4-90）**：详情基本视图汇总（状态、切片情况、缓存大小、更新情况） |
+| GET | `/api/v1/channels/{name}/update-history?limit=&since=&kind=` | **已实现（未发版），`a245f77`（T4-90）**：更新历史记录分页/筛选（保留 24h/500 条） |
 
 **API 实现状态（以 `src/Http/HttpKernel.php::handleApi()` 为准，2026-12-07 复核）**：
 
@@ -2205,7 +2205,7 @@ live-transcoder/
 
 ### 9.4 版本号规则
 
-- 版本文件：`live-transcoder/VERSION`，当前 `0.6.2`（已发布）；采用 **SemVer `MAJOR.MINOR.PATCH`**。
+- 版本文件：`live-transcoder/VERSION`，当前 `0.6.3`（已发布）；采用 **SemVer `MAJOR.MINOR.PATCH`**。
 - 阶段：`0.x` 为开发期（允许接口调整）；`1.0.0` 为第一个稳定版；`1.x` 内保持向后兼容。
 - 递增：修 bug / 兼容补丁 → PATCH；新增功能且兼容 → MINOR；破坏性变更或需人工迁移 → MAJOR，并在升级说明中写迁移步骤。
 - **版本历史**：
@@ -2220,10 +2220,12 @@ live-transcoder/
   - `0.5.3`（早于 0.6.0）：FIX-4 收口（`verify.sh` 非 root 目录检查改 WARN/SKIP）、站点片段注释按是否启用访问控制区分；已发布，tag `v0.5.3` → `62214da`——标准版 `live-transcoder-0.5.3-linux-x86_64.tar.gz`（224,650 字节 / 118 条目，sha256 `68bab7f6…a6176769`）；测试 core 538。取代 0.5.2，社区服务器运行在 0.5.3。
   - `0.6.0`（2026-12-13）：安装简化（零参数 `install.sh`、可选托管与直接启停、`--no-site` 不误判回滚）、系统页 5.8、频道 ID B 档、转码日志级别、P2 能力（fMP4、按需转码、响度归一化、缩略图/雪碧图与源预检、源池）、shared 多子系统支持；已发布，tag `v0.6.0`——标准版 `live-transcoder-0.6.0-linux-x86_64.tar.gz`（**277,071 字节 / 131 条目**，sha256 `87b0587c2fd72f7a5bf649cb6697491b5b8c269b56222f049f1c09aabac03d3b`，`MANIFEST edition: standard`）；测试 core **794**；发版验收：新装 PASS=8、0.5.3→0.6.0 升级 PASS=21 WARN=3、回滚 PASS=10、`--no-site` PASS=17 WARN=4。**未实现/实验性**：LL-HLS（ffmpeg 无低延迟参数）、multi-pass（默认关闭、仅文件型单输出，**0.6.1 已修复收敛根因**）、按客户端能力选档。0.5.3 及更早包/tag 冻结。
   - `0.6.1`（2026-12-13）：multi-pass 收敛根因修复（仍默认关闭、仅文件型单输出）、雪碧图 `sprite.refresh` 周期刷新、按需转码空闲唤醒 404→2–4 秒可取新列表、`LICENSE`/`NOTICE` 随包分发并由安装器部署到前缀（`e7455e4`）；另含**隔离任务人工恢复**（`task.retry`）与**发布入口「未发布」语义**（默认不自动发布，未发布时 `/live` 404 属预期）。已发布，tag `v0.6.1`——标准版 `live-transcoder-0.6.1-linux-x86_64.tar.gz`（**285,403 字节 / 133 条目**，sha256 `f32262631668309cc7d4df0d8de5f0438aade015696c93c983b7a0af1f9bf251`，`MANIFEST edition: standard`、`files 111`）；测试 core **832**（含 2 条许可部署断言）；发版验收 24/24：新装 PASS=8、0.6.0→0.6.1 升级 PASS=21 WARN=3、回滚 PASS=10、`--no-site` PASS=17 WARN=4；CLI 含 `retry`。0.6.0 包/tag 冻结。
-  - `0.6.2`（2026-12-17）：**已发布**，tag `v0.6.2`——标准版 `live-transcoder-0.6.2-linux-x86_64.tar.gz`（**307,581 字节 / 134 条目**，sha256 `5e7ce6e1017e0d57c70549826c12931d971ed1eee88859901ac67c3d87285b18`，`MANIFEST edition: standard`、`files 112`，含 `LICENSE`/`NOTICE`，无 `plugins/`/`maintain/`/`*.pem`/`*.key`/`*.tpkg`）；提交 `0dcda6e` 安装默认不装 systemd、`fe53b04` HLS 过期切片删除与默认输出路径、`a2cbeef` 过期切片周期兜底、`b08145b` 预览/雪碧图保留期清理、`5879e57` 启动快速起播 `hls.initTime`、`9396244` tmpfs 存储配额与保护 T4-46）：core **944**（root 下含真实 tmpfs 用例 **947**）；包名/sha/tag 待发版回填，发版状态以 `CHANGELOG.md` 为准。
+  - `0.6.2`（2026-12-17）：**已发布**，tag `v0.6.2`——标准版 `live-transcoder-0.6.2-linux-x86_64.tar.gz`（**307,581 字节 / 134 条目**，sha256 `5e7ce6e1017e0d57c70549826c12931d971ed1eee88859901ac67c3d87285b18`，`MANIFEST edition: standard`、`files 112`，含 `LICENSE`/`NOTICE`，无 `plugins/`/`maintain/`/`*.pem`/`*.key`/`*.tpkg`）；提交 `0dcda6e` 安装默认不装 systemd、`fe53b04` HLS 过期切片删除与默认输出路径、`a2cbeef` 过期切片周期兜底、`b08145b` 预览/雪碧图保留期清理、`5879e57` 启动快速起播 `hls.initTime`、`9396244` tmpfs 存储配额与保护 T4-46）：core **944**（root 下含真实 tmpfs 用例 **947**）；0.6.2 已发布，发版状态以 `CHANGELOG.md` 为准；已被 0.6.3 取代。
+  - `0.6.3`（2026-12-17）：**已发布**，tag `v0.6.3` → `682bbce`——标准版 `live-transcoder-0.6.3-linux-x86_64.tar.gz`（**307,669 字节 / 134 条目**，sha256 `4adc7bcce66f0c96bef7bd93ef64918bcfc1f7adf199d30c00ebb22bf5efbe5f`，`MANIFEST edition: standard`、`files 112`，含 `LICENSE`/`NOTICE`，无 `plugins/`/`maintain/`/`*.pem`/`*.key`/`*.tpkg`）；修复 0.6.2 管理台按钮全部失效：`app.js` 的 click 监听在非 `async` 函数里使用 `await`，整份脚本语法错误（`7593bf0` 改为 `async` 并加窄断言）；发版验收：默认不装 systemd 新装 → `start.sh` → `/health` 200、0.6.2→0.6.3 升级 `PASS=18 WARN=3 FAIL=0`、回滚 `PASS=10 FAIL=0`、`node --check` 0.6.3 包通过/0.6.2 包失败；测试 core **947**（WSL 默认用户，root 未单独跑）。0.6.2 及更早包/tag 冻结。
+  - `Unreleased`（2026-12-18）：**A 批已实现（未发版，`a245f77`）**：T4-85/86 快速配置与 `#description`、T4-89/91 简单/高级模式、T4-90 详情基本视图与 `stream_update_history`（24h/500 条）、`service-summary`/`update-history` 接口，并修 tvlist 非 UTF-8 拆行；测试 WSL core **987**、root **991**（Chief 实跑）；未包含在 0.6.3 包内，版本号待定。
 - 升级与回滚以 `VERSION` + manifest 为准：正常升级只允许版本递增；回滚恢复备份时的版本号与代码/状态库，不“就地降级”。与人沟通回滚目标时用完整版本号（如 `0.5.3`）。
 - 发布流程：改代码 → 递增 `VERSION` → 更新 manifest/迁移说明 → `upgrade.sh --check` → 冒烟 → 发布。
-- **版本形态（标准版/商用插件）**：许可、功能矩阵、分发与额度口径见 [11-editions.md](11-editions.md)（唯一准据）；**社区版（标准版）采用 Apache License 2.0，可商用**，商用版为闭源插件、按单独商业协议；`0.6.1` 已发布（tag `v0.6.1`，2026-12-13）：**公开仓只发标准版**；商用能力与授权由私有仓的商用插件另行分发（版本、校验值与安装细节不在公开文档）；标准版装完即用、无授权门禁。同源升级/回滚会同步刷新 `install/` 脚本。剩余 T6-08 公开仓库推送、T6-14/15 后续。
+- **版本形态（标准版/商用插件）**：许可、功能矩阵、分发与额度口径见 [11-editions.md](11-editions.md)（唯一准据）；**社区版（标准版）采用 Apache License 2.0，可商用**，商用版为闭源插件、按单独商业协议；`0.6.3` 已发布（tag `v0.6.3`，2026-12-17）：**公开仓只发标准版**；商用能力与授权由私有仓的商用插件另行分发（版本、校验值与安装细节不在公开文档）；标准版装完即用、无授权门禁。同源升级/回滚会同步刷新 `install/` 脚本。剩余 T6-08 公开仓库推送、T6-14/15 后续。
 
 新增安装步骤（`shared/install/`）：`install-runtime.sh` 安装 PHP/扩展/ffmpeg 等运行时；`uninstall.sh` 卸载服务与目录；`upgrade.sh` 见 9.3。
 

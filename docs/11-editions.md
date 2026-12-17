@@ -1,6 +1,6 @@
 # 11 版本与许可：标准版 + 商用插件
 
-> 状态：**0.6.2 已发布（2026-12-17，tag `v0.6.2`）**——标准版 `live-transcoder-0.6.2-linux-x86_64.tar.gz`，`307,581 字节 / 134 条目 / sha256 5e7ce6e1017e0d57c70549826c12931d971ed1eee88859901ac67c3d87285b18`；`MANIFEST` `edition: standard`、`files: 112`；包内含 `LICENSE`/`NOTICE`，无 `plugins/`、`maintain/`、`*.pem`/`*.key`/`*.tpkg`；测试 core **944**、root 下含真实 tmpfs 用例 **947**（发版验收 24/24 项）。上一版 0.6.1（tag `v0.6.1`，285,403 字节/133 条目/core 832）已由 0.6.2 取代；`0.6.1` 及更早包/tag 冻结。**未实现**：LL-HLS（ffmpeg 8.0.1 无低延迟参数）、按客户端能力选档（依赖多档输出，ABR 属商用插件，一期不做）。**保留限制**：multi-pass 默认关闭且仅文件型单输出、雪碧图 `sprite.refresh` 无间隔下限、按需首请求 404、`systemd-user` 未真机；**0.6.2 新增限制**：tmpfs 不检查 inode、依赖 Linux `/proc/mounts`、95% 暂停按 `maxBytes` 估算、保护只识别任务行、`hls.initTime` 生效时去掉 `append_list`。**版本状态与测试数以 `CHANGELOG.md` 和发布说明为准**。
+> 状态：**0.6.3 已发布（2026-12-17，tag `v0.6.3`）**——标准版 `live-transcoder-0.6.3-linux-x86_64.tar.gz`，`307,669 字节 / 134 条目 / sha256 4adc7bcce66f0c96bef7bd93ef64918bcfc1f7adf199d30c00ebb22bf5efbe5f`；`MANIFEST` `edition: standard`、`files: 112`；包内含 `LICENSE`/`NOTICE`，无 `plugins/`、`maintain/`、`*.pem`/`*.key`/`*.tpkg`；测试 core **947**（0.6.3 代码树、WSL 默认用户；root 未单独跑）。0.6.3 修复 0.6.2 控制台按钮全部失效（`app.js` 在非 `async` 的 click 监听里使用 `await`，整份脚本语法错误；`7593bf0` 改为 `async`）；0.6.2 已被 0.6.3 取代。上一版 0.6.2（tag `v0.6.2`，307,581 字节/134 条目/core 944、root 947，发版验收 24/24 项）已被取代；`0.6.2` 及更早包/tag 冻结。**主分支 A 批（T4-85/86/89/90/91，`a245f77`）已实现、未发版**：WSL core **987**、root 下含真实 tmpfs 用例 **991**（Chief 实跑）；未包含在 0.6.3 包内。**未实现**：LL-HLS（ffmpeg 8.0.1 无低延迟参数）、按客户端能力选档（依赖多档输出，ABR 属商用插件，一期不做）、运行诊断三入口（T4-77~T4-79）、内存优先输出与 tmpfs 探测/更严清理/HLS 选项（T4-80~T4-84）、服务访问缺省路径与存储根映射（T4-87~T4-88）。**保留限制**：multi-pass 默认关闭且仅文件型单输出、雪碧图 `sprite.refresh` 无间隔下限、按需首请求 404、`systemd-user` 未真机；**0.6.2 新增限制**：tmpfs 不检查 inode、依赖 Linux `/proc/mounts`、95% 暂停按 `maxBytes` 估算、保护只识别任务行、`hls.initTime` 生效时去掉 `append_list`。**版本状态与测试数以 `CHANGELOG.md` 和发布说明为准**。
 > **分发形态**：公开仓只发**标准版**；商用能力与授权由私有仓的**商用插件**另行分发（安装包、版本与校验值不在公开文档）。标准版不含授权门禁，装完即用。
 > 许可模式：**社区版（标准版）Apache License 2.0，可商用** + **商用版闭源插件，按单独商业协议分发**。
 > 本文件是**版本差异的唯一准据**；其它文档只引用，不重复细节。
@@ -66,9 +66,9 @@
 | 运行设置：转码日志级别 | T4-76（`3dc8296`） | 已实现：五档、默认 `warning`、非法值 422/读盘回落 |
 | 运行诊断入口（本次运行指令 / 完整输出 / 退出原因） | T4-77~T4-79（规划） | 未实现（待排期）：入口位置见 03 §5.4.1，数据与接口见 01 §3.7 |
 | 内存优先 HLS/DASH 输出（输出存储 / tmpfs 探测与初始化 / 更严清理 / HLS 选项） | T4-80~T4-84（规划） | 未实现（待排期）：设计见 01 §2.7.12，界面 03 §5.3/§5.8.1；未实现前保持 0.6.2 行为 |
-| 频道快速配置/高级配置分层与描述字段（简单模式入口） | T4-85~T4-86（规划） | 未实现（待排期）：界面见 03 §5.3.1/§5.3.2，设计见 01 §2.6.4 |
+| 频道快速配置/高级配置分层与描述字段（简单模式入口） | T4-85~T4-86（`a245f77`，未发版） | 已实现（未发版）：新建默认仅填 5 项并自动补默认，可展开高级配置带入已填项；`#description` 仅展示、不改摘要、不触发重启；`PATCH /api/v1/channels/{name}/basic` 带 `if_digest`、只改基础字段不重置高级配置；快速创建输出存储内存盘优先待 T4-81（当前沿用 0.6.2 磁盘默认）；界面见 03 §5.3.1/§5.3.2，设计见 01 §2.6.4 |
 | 服务访问缺省路径与存储根映射（根 URL / 额外前缀 / 内存盘根） | T4-87~T4-88（规划） | 未实现（待排期）：设计见 01 §2.9，界面 03 §5.6，行为 04 §3.6 |
-| 简单服务模式/高级模式与频道详情基本视图（切片/缓存/更新/更新历史） | T4-89~T4-91（规划） | 未实现（待排期）：设计见 01 §2.6.3，界面 03 §5.2/§5.4，行为 04 §3.1/§4.1 |
+| 简单服务模式/高级模式与频道详情基本视图（切片/缓存/更新/更新历史） | T4-89~T4-91（`a245f77`，未发版） | 已实现（未发版）：默认简单模式仅改界面呈现（偏好存浏览器），列表基础列、5 项新建、详情基本视图；高级模式恢复完整列/表单/11 标签页；详情按 切片情况 → 缓存大小 → 更新情况 → 更新历史记录 展示，新增 `stream_update_history`（24h/500 条）与 `service-summary`、`update-history` 接口；运行诊断入口（查看退出原因等）仍属 T4-77~T4-79 未实现，简单模式「高级信息」可达原日志/运行实例页；WSL core 987 / root 991（Chief 实跑） |
 | fMP4 输出 | T6-01（`b443f0e`） | 已实现（已验证）：`hls.segmentType=fmp4` 开关化、默认仍 TS；**LL-HLS 未实现** |
 | 按需转码 | T6-02（`7d45184` + 冷启动 `1189f4c`） | 已实现（已验证）：无请求不占编码。**0.6.1 起**：空闲停止清理输出根下 playlist/切片（不递归，保留 `preview/` 与雪碧图）、手动停止不清；空闲期请求 → 404，经访问日志唤醒，2–4 秒后重试 → 200 且 `EXT-X-MEDIA-SEQUENCE` 全新。限制：首请求 404 需播放器重试、`503+Retry-After` 未做、依赖访问日志可读；**按客户端能力选档未实现** |
 | 响度归一化 | T6-03（`b443f0e`） | 已实现（已验证）：`audio.loudness=off/ebu/dialnorm` |
@@ -77,7 +77,7 @@
 | 一键安装（零参数）、可选托管与直接启停 | T6-16（`7c3593f`/`d092269`）、T6-17（`4af6d25`） | 已实现（已验证）：WSL 干净前缀 `PASS=8 FAIL=0`、unit 开机自启、停机后立即可重启；`systemd-user` 缺真机 |
 | 系统页 5.8（工具路径/诊断/转码能力/GPU 卡） | T4-48/19/49（`797172e`/`42f82a9`/`e77bb5b`/`b2038a1`） | 已实现（验证范围见 02 对应任务行） |
 | shared 安装脚本多子系统支持 | `097342a`、`a508882` | 已实现：install/upgrade 按子系统解析（供录制子系统复用该安装体系） |
-| 安装包许可与归属文件（`LICENSE`/`NOTICE`） | T6-21（`0bce15a`） | 已实现（已验证），**0.6.1 待发版**；0.6.0 已发布包按负责人决定不重做 |
+| 安装包许可与归属文件（`LICENSE`/`NOTICE`） | T6-21（`0bce15a`） | 已实现（已验证，0.6.1 已发布随包）；0.6.0 已发布包按负责人决定不重做 |
 | 测试信号与本地文件源 | T4-24/25（`c090973`） | 已实现 |
 | `/health`、`/metrics`、`/alert/check` | T5-04、T4-68（`bf457de`） | 已实现（不含授权字段；该字段属商用插件） |
 | 基础质量显示（质量列/健康卡） | T4-27（`793f952`） | 已实现 |
@@ -127,7 +127,15 @@
 - **标准版**：`live-transcoder-<ver>-linux-x86_64.tar.gz`（0.5.0 起不再以 `-community` 作为对外名；0.4.0 已发布的 `-community` 包保留名称）。
 - **商用插件包与商用整包**：由私有仓构建与分发，公开文档不记录包名、大小与校验值。
 
-**当前 0.6.2 产物（已发布，tag `v0.6.2`，2026-12-17）**：
+**当前 0.6.3 产物（已发布，tag `v0.6.3`，2026-12-17）**：
+
+- 标准版：`live-transcoder-0.6.3-linux-x86_64.tar.gz`，**307,669 字节 / 134 条目**，sha256 `4adc7bcce66f0c96bef7bd93ef64918bcfc1f7adf199d30c00ebb22bf5efbe5f`，`MANIFEST edition: standard`（`files 112`），包内含 `LICENSE`（Apache 2.0）与 `NOTICE`，无 `plugins/`、无 `maintain/`、无 `*.pem`/`*.key`/`*.tpkg`。
+- 修复：0.6.2 包内 `app.js` 的 click 监听在非 `async` 函数里使用 `await`，浏览器解析整份脚本抛 SyntaxError，管理台按钮全部失效；`7593bf0` 改为 `async` 并加窄断言。0.6.2 已被 0.6.3 取代。
+- 发版验收（Chief 实跑）：全新安装（默认不装 systemd，`--supervisor none`）rc=0、`start.sh` → `/health` 200；0.6.2 → 0.6.3 升级 `PASS=18 WARN=3 FAIL=0`、回滚 `PASS=10 FAIL=0` 回 0.6.2；`node --check` 0.6.3 包内 `app.js` 通过、0.6.2 包内失败（复现）。
+- 测试：core **947 passed / 0 failed**（WSL 默认用户；root 数未单独跑）。
+- 主分支其后另有 **A 批**（T4-85/86/89/90/91，`a245f77`，**未发版**，未包含在 0.6.3 包内）：WSL core **987**、root **991**（Chief 实跑）。
+
+**上一版 0.6.2 产物（已发布，tag `v0.6.2`，2026-12-17；已被 0.6.3 取代）**：
 
 - 标准版：`live-transcoder-0.6.2-linux-x86_64.tar.gz`，**307,581 字节 / 134 条目**，sha256 `5e7ce6e1017e0d57c70549826c12931d971ed1eee88859901ac67c3d87285b18`，`MANIFEST edition: standard`（`files 112`），包内含 `LICENSE`（Apache 2.0）与 `NOTICE`，无 `plugins/`、无 `maintain/`、无 `*.pem`/`*.key`/`*.tpkg`。
 - 发版验收（Chief 实跑，24/24）：默认安装不装 systemd（`--supervisor none`）rc=0、`VERSION 0.6.2`、无 unit、无守护进程、提示 `start.sh`；`start.sh` → `/health` 200；`stop.sh` 后无进程（租约过期后 health 报 daemon 离线）；显式 `--supervisor systemd` 创建 unit、active、`/health` 200；0.6.1 → 0.6.2 升级（无 unit，经 `start.sh`/`stop.sh`）`PASS=18 WARN=3 FAIL=0`、回滚 `PASS=10 FAIL=0` 回 0.6.1；`LICENSE`/`NOTICE` 安装后在前缀中存在。
@@ -177,7 +185,7 @@ tva-live-transcoder/
 - 授权专有文档（10-license）与商用插件自身文档；
 - 本地运行数据、验证产物、打包产物。
 
-**边界规则**：公开树 core 测试 0.6.0 发版基线 **794 passed / 0 failed**，0.6.1 发版验收 **832 passed / 0 failed**（2026-12-13，Chief 通报的 WSL 实跑）；**0.6.2 发版验收：944（root 947）**；从公开树可构建标准包，包内无插件/密钥；许可文本见仓库 `LICENSE`，版权与第三方组件声明见 `NOTICE`，版权方为**北京雅视互动科技有限公司**。
+**边界规则**：公开树 core 测试 0.6.0 发版基线 **794 passed / 0 failed**，0.6.1 发版验收 **832 passed / 0 failed**（2026-12-13，Chief 通报的 WSL 实跑）；**0.6.2 发版验收：944（root 947）；0.6.3 发版验收：947**；从公开树可构建标准包，包内无插件/密钥；许可文本见仓库 `LICENSE`，版权与第三方组件声明见 `NOTICE`，版权方为**北京雅视互动科技有限公司**。
 
 ## 4. 标准版限制的声明口径
 
@@ -245,7 +253,7 @@ tva-live-transcoder/
 | T6-10 | **Phase 1.5 前端置灰细化**（**已实现**，`d28feb9`）：`app.js` 读取 `data-caps`，GPU 厂商/编码器按 locked 输出 `disabled +（商用版）`，图片水印按钮禁用，频道编辑页追加 ABR/多输入禁用卡片；点击提示一次，`title` 一行说明 | T6-05、T6-06 | 已完成（代码核对）：置灰控件与卡片带「商用版」标签与 `disabled`；点击只出一次 2.6s 轻提示；未在浏览器逐项走查 |
 | T6-11 | **商用插件测试套件独立**（**已实现**，`81a11df`）：商用断言拆到私有仓插件测试；标准版 `tests/run.php` 在无插件时独立全绿 | T6-05 | 已完成：标准版测试可独立运行，不依赖商用插件 |
 
-> T6-05/T6-06 于 Phase 1 完成；T6-07/T6-10 于 Phase 1.5（`d28feb9`）完成；T6-11 于 `81a11df` 完成；T6-01~04 于 0.6.0 落地（`b443f0e`/`3df2cde`/`7d45184`），其中 **LL-HLS 未实现**、multi-pass 收敛问题已在 0.6.1 修复（`1189f4c`，已随 0.6.1 发布）。**0.6.1 已于 2026-12-13 发布（tag `v0.6.1`）**，后由 **0.6.2（2026-12-17，tag `v0.6.2`）** 取代；`0.6.1` 及更早包/tag 冻结。测试数：0.5.2 538 → 0.6.0 中间态 642/701/707/730/743/786 → 0.6.0 发版 **794** → 0.6.1 发版验收 **832** → **0.6.2 发版验收 944（root 947）**；以 `CHANGELOG.md` 为准。
+> T6-05/T6-06 于 Phase 1 完成；T6-07/T6-10 于 Phase 1.5（`d28feb9`）完成；T6-11 于 `81a11df` 完成；T6-01~04 于 0.6.0 落地（`b443f0e`/`3df2cde`/`7d45184`），其中 **LL-HLS 未实现**、multi-pass 收敛问题已在 0.6.1 修复（`1189f4c`，已随 0.6.1 发布）。**0.6.1 已于 2026-12-13 发布（tag `v0.6.1`）**，后由 **0.6.2（2026-12-17，tag `v0.6.2`）** 取代；`0.6.1` 及更早包/tag 冻结。测试数：0.5.2 538 → 0.6.0 中间态 642/701/707/730/743/786 → 0.6.0 发版 **794** → 0.6.1 发版验收 **832** → **0.6.2 发版验收 944（root 947）** → **0.6.3 发版验收 947** → **A 批（`a245f77`，未发版）987 / root 991**；以 `CHANGELOG.md` 为准。
 
 ## 7. 决策记录
 
@@ -270,4 +278,6 @@ tva-live-transcoder/
 - 2026-12-13：**0.6.1 另修两处发版问题（当时未发版，`9af1a53`）**：① **隔离任务人工恢复**——`task.retry` 控制动作 + CLI `tvatask retry` + API `POST /api/v1/channels/<name>/actions/retry` + 管理台按钮；`restart` 不清隔离（返回 `quarantined=true`+`retry_hint`）；迁移为历史空窗口行补 900s（幂等）；实测 retry 后约 1.2 秒 RUNNING。② **发布「未发布」语义**——发布由管理员在「服务访问」显式执行、**默认不自动发布**；未发布时 `/live/<id>/` 404 属预期，入口标 `published=false`/`status=unpublished`、不计异常（`errors=0`），并给一键发布与「发布后生效」提示。core **832**。
 - 2026-12-13：**社区版许可改为 Apache License 2.0**（`6cd4a50`）：`LICENSE` 换为 Apache 2.0 全文（SPDX `Apache-2.0`，版权方北京雅视互动科技有限公司），新增 `NOTICE`（归属与第三方组件声明）与 `ABOUT.md`，README 重写（英文在前、中文在后、去掉版本/测试状态、写明沿用原 TVATA 流媒体服务器架构），`CLA.md` 相应更新。**商用版仍为闭源插件、按单独商业协议**；商标不随许可授权。**0.5.3 及更早的已发布包仍按当时的 PolyForm Noncommercial 1.0.0 分发，不回溯变更**。许可文本以仓库 `LICENSE` 与 `NOTICE` 为准。
 - 2026-12-17：**0.6.2 已发布**（tag `v0.6.2`，VERSION 0.6.2）：标准版 `live-transcoder-0.6.2-linux-x86_64.tar.gz` **307,581 字节 / 134 条目**、sha256 `5e7ce6e1017e0d57c70549826c12931d971ed1eee88859901ac67c3d87285b18`、`MANIFEST edition: standard`（files 112），包内含 `LICENSE`/`NOTICE`、并由安装器部署到前缀；无 `plugins/`、`maintain/`、`*.pem`/`*.key`/`*.tpkg`。内容：安装默认不装 systemd（`0dcda6e`）、HLS 过期切片删除与默认输出路径（`fe53b04`）、过期切片周期兜底清理（`a2cbeef`）、预览/雪碧图保留期清理（`b08145b`）、启动快速起播 `hls.initTime`（`5879e57`）、tmpfs 存储配额与保护 T4-46（`9396244`）。测试 core **944 passed / 0 failed**，root 下含真实 tmpfs 用例 **947**；发版验收 24/24：默认安装不装 systemd rc=0、无 unit、无守护进程、提示 `start.sh`，`start.sh` → `/health` 200，`stop.sh` 后无进程（租约过期 health 报 daemon 离线）；显式 `--supervisor systemd` unit active、`/health` 200；0.6.1→0.6.2 无 unit 升级 `PASS=18 WARN=3 FAIL=0`、回滚 `PASS=10 FAIL=0` 回 0.6.1。**保留限制**：tmpfs 不检查 inode、Linux `/proc/mounts`、95% 按 `maxBytes` 估算、保护仅任务行、`hls.initTime` 生效时去掉 `append_list`；以及 0.6.1 的 multi-pass 默认关闭且仅文件型单输出、雪碧图无间隔下限、按需首请求 404、LL-HLS 未实现、按需选档未做、`systemd-user` 未真机。0.6.1 及更早包/tag 冻结。
+- 2026-12-17：**0.6.3 已发布**（tag `v0.6.3` → `682bbce`，VERSION 0.6.3）：标准版 `live-transcoder-0.6.3-linux-x86_64.tar.gz` **307,669 字节 / 134 条目**、sha256 `4adc7bcce66f0c96bef7bd93ef64918bcfc1f7adf199d30c00ebb22bf5efbe5f`、`MANIFEST edition: standard`（files 112），包内含 `LICENSE`/`NOTICE`。修复 0.6.2 管理台按钮全部失效：`app.js` 的 `publish-publish` click 监听在非 `async` 函数里用 `await`，整份脚本语法错误；`7593bf0` 改为 `async` 并加窄断言。发版验收：新装（默认不装 systemd）→ `start.sh` → health 200；0.6.2→0.6.3 升级 `PASS=18 WARN=3 FAIL=0`、回滚 `PASS=10 FAIL=0`；`node --check` 0.6.3 包通过、0.6.2 包失败。测试 core **947**（WSL 默认用户；root 未单独跑）。0.6.2 及更早包/tag 冻结；0.6.2 的用户应升级到 0.6.3。
+- 2026-12-18：**A 批（T4-85/86/89/90/91）已实现（未发版，`a245f77`）**：快速配置与 `#description`、`PATCH /api/v1/channels/{name}/basic`、简单/高级模式、频道详情基本视图与 `stream_update_history`（24h/500 条）、`service-summary`/`update-history` 接口；一并修复 tvlist 非 UTF-8 拆行（`\R` 把中文里的 0x85 字节当换行）。测试 WSL core **987 passed / 0 failed**、root **991**（Chief 实跑）；未包含在 0.6.3 包内，版本号待定；快速创建的输出存储内存盘优先仍待 B 批 T4-81。
 - 2026-12-13：**0.6.0 已发布**（tag `v0.6.0`，VERSION 0.6.0）。落地：fMP4（`b443f0e`）、按需转码（`7d45184`）、响度归一化（`b443f0e`）、缩略图/雪碧图与源预检（`3df2cde`）、源池（`581a08b`）、安装收尾与 shared 多子系统（`c529d79`/`097342a`/`a508882`/`42a8ebe`）、插件与时序能力（`b32076e`/`a52fd8e`/`989fc8f`/`324b3bc`）、测试密钥（`e350d2f`/`99b5754`）；标准版 `live-transcoder-0.6.0-linux-x86_64.tar.gz` **277,071 字节 / 131 条目**、sha256 `87b0587c…ac03d3b`、`MANIFEST edition: standard`（files 109）；core **794 passed / 0 failed**（WSL 实跑，Chief 复跑）；新装 PASS=8、0.5.3→0.6.0 升级 PASS=21 WARN=3、回滚 PASS=10、`--no-site` PASS=17 WARN=4。**限制（如实登记）**：LL-HLS 未实现（ffmpeg 8.0.1 无 `-hls_part` 等参数）；multi-pass 实验性（约半数末帧 2pass 收敛失败、退出码 187、产物完整），默认关闭、不计入发布点（**0.6.1 已修复收敛根因**）；按客户端能力选档未实现（依赖多档输出，ABR 属商用插件，一期不做）；雪碧图启动时生成一次、管理台无入口；按需转码冷启动可能先拿旧 playlist、依赖访问日志可读、旧站点片段需重装才有 `log`；`systemd-user` 缺真机、服务收 TERM 偶发 SEGV。

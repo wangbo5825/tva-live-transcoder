@@ -4,6 +4,74 @@ All notable changes to TVATA Live Transcoder are documented here.
 Version status, verification results and known limitations live in this file and in
 release notes — not in the README.
 
+## [Unreleased]
+
+Fast channel setup, simple/advanced console mode, channel detail basic view and update history
+(T4-85/86/89/90/91, `a245f77`). Not included in the 0.6.3 package; the next version number is not
+decided yet.
+
+### Added
+
+- **Fast channel setup and `#description` (T4-85, `a245f77`).** `POST /api/v1/channels` accepts a fast
+  payload (`name`, optional `channel_id`, one input URL, optional `profile`, optional `description`
+  up to 200 characters) and fills a standard tvlist: `transcode` plugin, one HLS output, segment 2s,
+  list 6, `hls.initTime` 1s, `enabled=false`, no automatic publish, preview/quality/restart/hooks/source
+  pool off or empty. Output storage still uses the 0.6.2 disk default (`deleteThreshold` 3) until
+  T4-81 lands. The same validation, dry-run and preflight chain is used; a fatal preflight does not
+  create the channel. `PATCH /api/v1/channels/{name}/basic` (with `if_digest`) changes only input
+  URL, encoding profile and description; other tvlist lines are preserved, and a description-only
+  change leaves the digest unchanged and does not restart the channel. Channel list/detail return
+  `description`; `#description` stays out of digest and plan.
+- **Simple / advanced console mode (T4-89, T4-91, `a245f77`).** Default simple mode shows the basic
+  list columns, the five-field create form and the service basic view; advanced mode restores the
+  full columns, step wizard and all eleven tabs. The mode is a browser preference in `localStorage`
+  and changes presentation only. Simple mode keeps an "Advanced information" fold with links to the
+  original tabs (the 5.4.1 run-diagnostics entry remains part of T4-77~79).
+- **Channel detail basic view and update history (T4-90, `a245f77`).** The detail page shows, in
+  order: segment status, cache size, update status, update history; missing data shows "—" or a
+  clear empty state. New table `stream_update_history` with daemon collection every 5s, anomaly
+  sampling every 10s, event mapping for restart/cleanup/pause/resume/source switch, retention of
+  **24h / 500 entries per channel**, and pruning in `cleanup.segments`. New APIs
+  `GET /api/v1/channels/{name}/service-summary` and
+  `GET /api/v1/channels/{name}/update-history?limit=&since=&kind=&offset=`. Cards refresh every 5s
+  and pause while the page is hidden.
+
+### Fixed
+
+- **tvlist line splitting with non-UTF-8 PHP (`a245f77`).** `ConfigLoader`, `HttpKernel`, `View` and
+  `ControlServer` used `preg_split('/\R/')`, which in non-UTF-8 mode treats byte 0x85 inside Chinese
+  text as a line break; a Chinese description could split into a bogus input line and break the plan.
+  Splitting now uses explicit `\r\n|\n|\r`.
+- Release verification for this unreleased batch: WSL core **987 passed / 0 failed**; with root-only
+  real tmpfs cases **991 passed / 0 failed** (Chief ran both). The 0.6.3 package does not contain
+  these changes.
+
+## [0.6.3] — 2026-12-17
+
+Console-button regression fix in the 0.6.2 package.
+
+### Fixed
+
+- **Console buttons stopped responding in 0.6.2 (`7593bf0`).** `public/assets/app.js` passed `await`
+  inside a non-`async` `click` listener (the `publish-publish` branch). Browsers rejected the whole
+  script with a SyntaxError, so every console button handled by `app.js` (start/stop/publish and
+  others) did nothing. The listener is now `async`; a narrow test asserts it. 0.6.2 is superseded by
+  0.6.3; upgrading is recommended. Verified: `node --check` passes on the 0.6.3 package's `app.js`
+  and fails on the 0.6.2 package's `app.js`.
+
+### Package
+
+- `live-transcoder-0.6.3-linux-x86_64.tar.gz` — 307,669 bytes, 134 entries,
+  sha256 `4adc7bcce66f0c96bef7bd93ef64918bcfc1f7adf199d30c00ebb22bf5efbe5f`, tag `v0.6.3`.
+  `MANIFEST` reports `edition: standard`, `files: 112`.
+- The package includes `LICENSE` (Apache License 2.0) and `NOTICE`, and the installer deploys both
+  into the installation prefix. It contains no `plugins/`, no `maintain/`, and no
+  `*.pem` / `*.key` / `*.tpkg` files.
+- Release verification: fresh install without systemd (`--supervisor none`) rc=0, `start.sh` →
+  `/health` 200; 0.6.2 → 0.6.3 upgrade `PASS=18 WARN=3 FAIL=0`, rollback `PASS=10 FAIL=0` back to
+  0.6.2; `node --check` passes on the 0.6.3 package `app.js` and fails on 0.6.2's.
+- Tests: core **947 passed / 0 failed** (0.6.3 tree, WSL default user; root count not separately run).
+
 ## [0.6.2] — 2026-12-17
 
 Installation defaults, HLS segment lifecycle, cleanup and tmpfs storage protection.
