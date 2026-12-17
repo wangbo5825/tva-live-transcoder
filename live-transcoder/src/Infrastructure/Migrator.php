@@ -166,6 +166,21 @@ CREATE TABLE IF NOT EXISTS health_aggregates (
 );
 CREATE INDEX IF NOT EXISTS idx_agg_channel_time ON health_aggregates(channel, window_seconds, bucket_start);
 
+-- T4-90：频道更新历史（轻量，采样/切片更新/播放列表更新/异常/重启/清理/暂停恢复/源切换）。
+CREATE TABLE IF NOT EXISTS stream_update_history (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel                 TEXT NOT NULL,
+    at                      INTEGER NOT NULL,
+    kind                    TEXT NOT NULL,
+    latest_seq              INTEGER,
+    playlist_entries        INTEGER,
+    actual_segment_duration REAL,
+    update_age_ms           INTEGER,
+    cache_bytes             INTEGER,
+    status                  TEXT,
+    note                    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_update_history_channel_at ON stream_update_history(channel, at);
 CREATE TABLE IF NOT EXISTS incident_logs (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     channel         TEXT NOT NULL,

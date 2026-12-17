@@ -2235,7 +2235,7 @@ TV;
     check(\Streaming\Http\View::comboInfo('on', 'quarantined')['cls'] === 'bad', 'stage3 combo quarantined');
     check(\Streaming\Http\View::comboInfo('on', 'running')['text'] === '运行中', 'stage3 combo running');
 
-    $wizardHtml = \Streaming\Http\View::newChannel($viewCtx);
+    $wizardHtml = \Streaming\Http\View::newChannel($viewCtx + ['advanced' => true]);
     check(str_contains($wizardHtml, 'wizard-pane') && str_contains($wizardHtml, 'data-pane="3"'), 'stage3 wizard panes');
     check(str_contains($wizardHtml, 'data-wizard="next"') && str_contains($wizardHtml, '预检'), 'stage3 wizard nav and dry-run');
     check(str_contains($wizardHtml, 'tools-card') && str_contains($wizardHtml, 'tool-probe-target'), 't438 tools panel in wizard');
@@ -4312,6 +4312,142 @@ TV;
             $suggestHttp['status'] === 200 && \Streaming\Kernel\ChannelId::isValid($suggested) && $suggested !== 'mychid',
             't431 http suggest id'
         );
+
+        // W74-A：快速创建（5 项）/ 基础修改 PATCH / 服务汇总与更新历史接口（真实 HTTP + 控制面）。
+        $quickResp = httpRequest(
+            'POST',
+            $httpBase . '/api/v1/channels',
+            ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf],
+            (string)json_encode([
+                'name' => 'quick1',
+                'inputs' => [['url' => 'rtsp://127.0.0.1/live/q1']],
+                'profile' => 'h264-360',
+                'description' => '快速创建测试',
+            ]),
+            $jar
+        );
+        $quickJson = json_decode($quickResp['body'], true);
+        check(
+            $quickResp['status'] === 200 && ($quickJson['data']['channel'] ?? '') === 'quick1'
+                && (string)($quickJson['data']['channel_id'] ?? '') !== ''
+                && ($quickJson['data']['description'] ?? '') === '快速创建测试',
+            'w74 http quick create channel',
+            'status=' . $quickResp['status'] . ' body=' . substr($quickResp['body'], 0, 240)
+        );
+        $quickRaw = (string)@file_get_contents($httpRoot . '/config/tvlist/quick1.tvlist');
+        check(
+            str_contains($quickRaw, '#description 快速创建测试') && str_contains($quickRaw, '#outputs.0.type hls')
+                && str_contains($quickRaw, '#outputs.0.profile h264-360') && str_contains($quickRaw, '#outputs.0.segment 2')
+                && str_contains($quickRaw, '#outputs.0.list 6') && str_contains($quickRaw, '#hls.initTime 1s')
+                && str_contains($quickRaw, '#enabled false') && !str_contains($quickRaw, '#publish')
+                && !str_contains($quickRaw, '#preview.enabled true'),
+            'w74 http quick create writes standard tvlist with defaults',
+            $quickRaw
+        );
+        $quickEmpty = httpRequest(
+            'POST',
+            $httpBase . '/api/v1/channels',
+            ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf],
+            (string)json_encode(['name' => 'quickbad', 'inputs' => [['url' => '']], 'profile' => 'h264-360']),
+            $jar
+        );
+        check(
+            $quickEmpty['status'] === 422 && !is_file($httpRoot . '/config/tvlist/quickbad.tvlist'),
+            'w74 http quick create missing url 422 and not created',
+            'status=' . $quickEmpty['status'] . ' body=' . substr($quickEmpty['body'], 0, 160)
+        );
+        $quickList = httpRequest('GET', $httpBase . '/api/v1/channels', $apiHeaders);
+        $quickListJson = json_decode($quickList['body'], true);
+        $quickRow = [];
+        foreach ((array)($quickListJson['data']['channels'] ?? []) as $row) {
+            if (is_array($row) && ($row['name'] ?? '') === 'quick1') {
+                $quickRow = $row;
+                break;
+            }
+        }
+        check(
+            ($quickRow['description'] ?? '') === '快速创建测试',
+            'w74 http channel list returns description',
+            substr($quickList['body'], 0, 200)
+        );
+        $quickDetail = httpRequest('GET', $httpBase . '/api/v1/channels/quick1', $apiHeaders);
+        $quickDetailJson = json_decode($quickDetail['body'], true);
+        $quickDigest = (string)($quickDetailJson['data']['config']['digest'] ?? '');
+        check(
+            $quickDetail['status'] === 200 && ($quickDetailJson['data']['description'] ?? '') === '快速创建测试'
+                && is_array($quickDetailJson['data']['service_summary'] ?? null)
+                && is_array($quickDetailJson['data']['update_history'] ?? null) && $quickDigest !== '',
+            'w74 http channel detail returns description/service_summary/update_history',
+            'status=' . $quickDetail['status'] . ' body=' . substr($quickDetail['body'], 0, 200)
+        );
+        $patchMissing = httpRequest(
+            'PATCH',
+            $httpBase . '/api/v1/channels/quick1/basic',
+            ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf],
+            (string)json_encode(['description' => '新描述']),
+            $jar
+        );
+        check($patchMissing['status'] === 409, 'w74 http basic patch requires if_digest', 'status=' . $patchMissing['status']);
+        $patchWrong = httpRequest(
+            'PATCH',
+            $httpBase . '/api/v1/channels/quick1/basic',
+            ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf],
+            (string)json_encode(['description' => '新描述', 'if_digest' => 'deadbeef']),
+            $jar
+        );
+        check($patchWrong['status'] === 409, 'w74 http basic patch wrong digest 409', 'status=' . $patchWrong['status']);
+        $patchDesc = httpRequest(
+            'PATCH',
+            $httpBase . '/api/v1/channels/quick1/basic',
+            ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf],
+            (string)json_encode(['description' => '新描述', 'if_digest' => $quickDigest]),
+            $jar
+        );
+        $patchDescJson = json_decode($patchDesc['body'], true);
+        check(
+            $patchDesc['status'] === 200 && ($patchDescJson['data']['digest'] ?? '') === $quickDigest
+                && str_contains((string)@file_get_contents($httpRoot . '/config/tvlist/quick1.tvlist'), '#description 新描述'),
+            'w74 http basic patch description keeps digest',
+            'status=' . $patchDesc['status'] . ' body=' . substr($patchDesc['body'], 0, 200)
+        );
+        $patchUrl = httpRequest(
+            'PATCH',
+            $httpBase . '/api/v1/channels/quick1/basic',
+            ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf],
+            (string)json_encode(['inputUrl' => 'rtmp://127.0.0.1/live/q2', 'profile' => 'h264-720', 'if_digest' => $quickDigest]),
+            $jar
+        );
+        $patchUrlJson = json_decode($patchUrl['body'], true);
+        $afterPatchRaw = (string)@file_get_contents($httpRoot . '/config/tvlist/quick1.tvlist');
+        check(
+            $patchUrl['status'] === 200 && ($patchUrlJson['data']['digest'] ?? '') !== $quickDigest
+                && str_contains($afterPatchRaw, '#inputs.0.url rtmp://127.0.0.1/live/q2')
+                && str_contains($afterPatchRaw, '#outputs.0.profile h264-720')
+                && str_contains($afterPatchRaw, '#description 新描述')
+                && str_contains($afterPatchRaw, '#outputs.0.segment 2') && str_contains($afterPatchRaw, '#hls.initTime 1s')
+                && substr_count($afterPatchRaw, '#description ') === 1,
+            'w74 http basic patch url/profile keeps other lines',
+            'status=' . $patchUrl['status'] . ' body=' . substr($patchUrl['body'], 0, 200)
+        );
+        $summaryResp = httpRequest('GET', $httpBase . '/api/v1/channels/quick1/service-summary', $apiHeaders);
+        $summaryJson = json_decode($summaryResp['body'], true);
+        check(
+            $summaryResp['status'] === 200
+                && is_array($summaryJson['data'] ?? null)
+                && array_key_exists('slices', (array)$summaryJson['data'])
+                && array_key_exists('cache', (array)$summaryJson['data'])
+                && is_array($summaryJson['data']['update'] ?? null),
+            'w74 http service-summary api',
+            'status=' . $summaryResp['status'] . ' body=' . substr($summaryResp['body'], 0, 240)
+        );
+        $historyResp = httpRequest('GET', $httpBase . '/api/v1/channels/quick1/update-history?limit=10', $apiHeaders);
+        $historyJson = json_decode($historyResp['body'], true);
+        check(
+            $historyResp['status'] === 200 && is_array($historyJson['data']['items'] ?? null)
+                && array_key_exists('retainedSince', (array)($historyJson['data'] ?? [])),
+            'w74 http update-history api',
+            'status=' . $historyResp['status'] . ' body=' . substr($historyResp['body'], 0, 200)
+        );
         } else {
             foreach ([
                 't431 http create with explicit id',
@@ -4321,6 +4457,17 @@ TV;
                 't431 http publish url uses channel id',
                 't431 http duplicate id rejected',
                 't431 http suggest id',
+                'w74 http quick create channel',
+                'w74 http quick create writes standard tvlist with defaults',
+                'w74 http quick create missing url 422 and not created',
+                'w74 http channel list returns description',
+                'w74 http channel detail returns description/service_summary/update_history',
+                'w74 http basic patch requires if_digest',
+                'w74 http basic patch wrong digest 409',
+                'w74 http basic patch description keeps digest',
+                'w74 http basic patch url/profile keeps other lines',
+                'w74 http service-summary api',
+                'w74 http update-history api',
             ] as $skipName) {
                 check(true, $skipName . ' (linux only)');
             }
@@ -5104,7 +5251,7 @@ TV;
         (string)($w65Config['paths']['media'] ?? '')
     );
     $w65Media = $tmp . '/media-root';
-    $w65NewHtml = \Streaming\Http\View::newChannel(['csrf' => 'c', 'user' => 'admin', 'online' => true, 'media' => $w65Media]);
+    $w65NewHtml = \Streaming\Http\View::newChannel(['csrf' => 'c', 'user' => 'admin', 'online' => true, 'media' => $w65Media, 'advanced' => true]);
     check(
         str_contains($w65NewHtml, $w65Media . '/hls/new-channel'),
         'w65 new channel default output follows paths.media'
@@ -6034,7 +6181,7 @@ TV;
             && str_contains($w70SysHtml, '51.2%') && str_contains($w70SysHtml, '1 / 2'),
         'w70 system page storage card'
     );
-    $w70NewHtml = \Streaming\Http\View::newChannel(['csrf' => 'c', 'user' => 'admin', 'online' => true, 'media' => $tmp . '/media-root']);
+    $w70NewHtml = \Streaming\Http\View::newChannel(['csrf' => 'c', 'user' => 'admin', 'online' => true, 'media' => $tmp . '/media-root', 'advanced' => true]);
     check(
         str_contains($w70NewHtml, 'wiz-storage-type') && str_contains($w70NewHtml, 'wiz-storage-max-bytes')
             && str_contains($w70NewHtml, 'wiz-storage-max-age') && str_contains($w70NewHtml, 'wiz-storage-root')
@@ -6166,6 +6313,335 @@ TV;
     } else {
         check(true, 'w70 real tmpfs tests (linux only)');
     }
+
+    // W74-A（T4-85/86/89/90/91）：描述字段、服务基本视图数据、更新历史采集与保留、简单/高级模式界面。
+    $w74Loader = new ConfigLoader();
+    $w74A = $w74Loader->loadString("#type transcode\n#description hello world\n#inputs.0.url rtsp://x\n#outputs.0.type hls\n", 'w74a');
+    $w74B = $w74Loader->loadString("#type transcode\n#inputs.0.url rtsp://x\n#outputs.0.type hls\n", 'w74a');
+    check(
+        $w74A->get('description') === 'hello world' && $w74A->digest === $w74B->digest,
+        'w74 description parsed and excluded from digest'
+    );
+    $w74C = $w74Loader->loadString("#type transcode\n#description 123\n#inputs.0.url rtsp://x\n#outputs.0.type hls\n", 'w74a');
+    check($w74C->get('description') === '123', 'w74 numeric-looking description kept as string');
+    // 中文描述含 0x85 字节（如「配」）：不能按 Unicode 换行符 \R 拆行（会拆出伪输入行）。
+    $w74Cn = $w74Loader->loadString("#type transcode\n#description 快速配置验收\n#inputs.0.url rtsp://x\n#outputs.0.type hls\n", 'w74cn');
+    check(
+        $w74Cn->get('description') === '快速配置验收' && count((array)$w74Cn->get('inputs', [])) === 1,
+        'w74 chinese description does not split config lines'
+    );
+    $w74Err = '';
+    try {
+        $planner->plan($loader->loadString(
+            "#type transcode\n#inputs.0.kind test\n#inputs.0.test.pattern color\n#outputs.0.type hls\n#outputs.0.profile h264-360\n#outputs.0.path {$tmp}/w74-hls\n#description " . str_repeat('长', 201) . "\n",
+            'w74long'
+        ), $context);
+    } catch (\Throwable $e) {
+        $w74Err = $e->getMessage();
+    }
+    check(str_contains($w74Err, 'description'), 'w74 description over 200 rejected', $w74Err);
+
+    // StreamSummary：切片/缓存/更新三组真实数据与状态门槛（normal/slow/bad/stalled/stopped/paused）。
+    $w74Dir = $tmp . '/w74-hls';
+    @mkdir($w74Dir, 0700, true);
+    $w74Now = time();
+    $w74Playlist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:2.000000,\nseg100.ts\n#EXTINF:2.000000,\nseg101.ts\n";
+    file_put_contents($w74Dir . '/playlist.m3u8', $w74Playlist);
+    foreach (['seg100', 'seg101'] as $w74Seg) {
+        file_put_contents($w74Dir . '/' . $w74Seg . '.ts', str_repeat('s', 1000));
+    }
+    file_put_contents($w74Dir . '/init.mp4', 'init');
+    @mkdir($w74Dir . '/preview', 0700, true);
+    file_put_contents($w74Dir . '/preview/p1.jpg', str_repeat('p', 500)); // 不计入输出占用
+    @touch($w74Dir . '/playlist.m3u8', $w74Now - 1);
+    @touch($w74Dir . '/seg100.ts', $w74Now - 3);
+    @touch($w74Dir . '/seg101.ts', $w74Now - 1);
+    $w74CfgData = ['outputs' => [['name' => 'hls', 'type' => 'hls', 'path' => $w74Dir, 'profile' => 'h264-360', 'segment' => 2]], 'storage' => ['type' => 'disk', 'maxBytes' => 0]];
+    $w74Summary = \Streaming\Kernel\StreamSummary::build($w74CfgData, null, 'RUNNING', false, $w74Now);
+    check(
+        ($w74Summary['slices']['available'] ?? false) === true
+            && (int)$w74Summary['slices']['entries'] === 2
+            && (float)$w74Summary['slices']['target_duration'] === 2.0
+            && (float)$w74Summary['slices']['actual_duration'] === 2.0
+            && (int)$w74Summary['slices']['latest_seq'] === 101
+            && (float)$w74Summary['slices']['window_seconds'] === 4.0,
+        'w74 service summary slices from playlist',
+        (string)json_encode($w74Summary['slices'])
+    );
+    $w74CacheKind = (string)($w74Summary['cache']['kind'] ?? '');
+    check(
+        (int)$w74Summary['cache']['bytes'] === strlen($w74Playlist) + 2000 + 4
+            && $w74Summary['cache']['quota'] === null
+            && in_array($w74CacheKind, ['disk', 'memory'], true)
+            && ($w74CacheKind !== 'memory' || (isset($w74Summary['cache']['mount'], $w74Summary['cache']['protection']) && $w74Summary['cache']['protection'] !== 'unknown'))
+            && ($w74Summary['update']['state'] ?? '') === 'normal',
+        'w74 service summary cache bytes (without preview) and normal update',
+        (string)json_encode(['cache' => $w74Summary['cache'], 'update' => $w74Summary['update']])
+    );
+    foreach ([[3, 'slow'], [5, 'bad'], [7, 'stalled']] as $w74Case) {
+        [$w74AgeSec, $w74ExpectState] = $w74Case;
+        @touch($w74Dir . '/playlist.m3u8', $w74Now - $w74AgeSec);
+        @touch($w74Dir . '/seg101.ts', $w74Now - $w74AgeSec);
+        $w74AgeSummary = \Streaming\Kernel\StreamSummary::build($w74CfgData, null, 'RUNNING', false, $w74Now);
+        check(
+            ($w74AgeSummary['update']['state'] ?? '') === $w74ExpectState,
+            'w74 update state ' . $w74ExpectState . ' at ' . $w74AgeSec . 's',
+            (string)json_encode($w74AgeSummary['update'])
+        );
+    }
+    $w74Stopped = \Streaming\Kernel\StreamSummary::build($w74CfgData, null, 'STOPPED', false, $w74Now);
+    $w74Paused = \Streaming\Kernel\StreamSummary::build($w74CfgData, null, 'RUNNING', true, $w74Now);
+    check(
+        ($w74Stopped['update']['state'] ?? '') === 'stopped'
+            && ($w74Paused['update']['state'] ?? '') === 'paused',
+        'w74 stopped and paused update states'
+    );
+
+    // StreamHistoryCollector：首采样、切片/列表更新合并、停更 anomaly + 10s 采样、事件映射、24h/500 条保留。
+    $w74RecDir = $tmp . '/w74rec';
+    @mkdir($w74RecDir . '/tvlist', 0700, true);
+    $w74RecOut = $w74RecDir . '/out';
+    @mkdir($w74RecOut, 0700, true);
+    file_put_contents($w74RecOut . '/playlist.m3u8', "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,\nseg1.ts\n");
+    file_put_contents($w74RecOut . '/seg1.ts', str_repeat('x', 500));
+    @touch($w74RecOut . '/playlist.m3u8', time());
+    @touch($w74RecOut . '/seg1.ts', time());
+    file_put_contents(
+        $w74RecDir . '/tvlist/w74c.tvlist',
+        "#type transcode\n#inputs.0.url rtsp://127.0.0.1/live/z\n#outputs.0.name hls\n#outputs.0.type hls\n"
+            . "#outputs.0.profile h264-360\n#outputs.0.path {$w74RecOut}\n#outputs.0.segment 2\n"
+    );
+    $w74RecStore = StateStore::open($w74RecDir . '/state.sqlite');
+    $w74RecStore->upsertChannel('w74c', 'transcode', 'd', true);
+    $w74RecStore->setObservedState('w74c', 'RUNNING');
+    $w74RecStore->upsertTask('w74c:main', 'w74c', 'main', 'on', 'h');
+    $w74RecStore->updateTask('w74c:main', ['state' => 'RUNNING', 'output_kind' => 'hls', 'output_target' => $w74RecOut]);
+    $w74Collector = new \Streaming\Kernel\StreamHistoryCollector($w74RecStore, new ConfigLoader(), $w74RecDir . '/tvlist');
+    $w74Collector->collect();
+    $w74Hist1 = $w74RecStore->listUpdateHistory('w74c', 50);
+    check(
+        count($w74Hist1) === 1 && ($w74Hist1[0]['kind'] ?? '') === 'sample'
+            && (int)($w74Hist1[0]['latest_seq'] ?? 0) === 1 && (int)($w74Hist1[0]['cache_bytes'] ?? 0) > 0,
+        'w74 history first sample written',
+        (string)json_encode($w74Hist1)
+    );
+    file_put_contents($w74RecOut . '/seg2.ts', str_repeat('y', 500));
+    file_put_contents($w74RecOut . '/playlist.m3u8', "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,\nseg1.ts\n#EXTINF:2.0,\nseg2.ts\n");
+    @touch($w74RecOut . '/playlist.m3u8', time());
+    @touch($w74RecOut . '/seg2.ts', time());
+    $w74Collector->collect();
+    @touch($w74RecOut . '/playlist.m3u8', time() + 1);
+    $w74Collector->collect();
+    $w74Hist2 = $w74RecStore->listUpdateHistory('w74c', 50);
+    $w74Kinds2 = array_column($w74Hist2, 'kind');
+    check(
+        in_array('segment', $w74Kinds2, true) && in_array('playlist', $w74Kinds2, true),
+        'w74 history segment and playlist updates collected',
+        implode(',', $w74Kinds2)
+    );
+    $w74Base = time() + 5;
+    @touch($w74RecOut . '/playlist.m3u8', $w74Base - 7);
+    @touch($w74RecOut . '/seg2.ts', $w74Base - 7);
+    $w74Collector->collect($w74Base);
+    $w74Collector->collect($w74Base + 2);
+    $w74Collector->collect($w74Base + 11);
+    $w74Hist3 = $w74RecStore->listUpdateHistory('w74c', 100);
+    $w74Anomaly = array_values(array_filter($w74Hist3, static fn (array $r): bool => ($r['kind'] ?? '') === 'anomaly'));
+    $w74Samples = array_values(array_filter($w74Hist3, static fn (array $r): bool => ($r['kind'] ?? '') === 'sample' && ($r['note'] ?? '') === '停更采样'));
+    check(
+        count($w74Anomaly) === 1 && ($w74Anomaly[0]['status'] ?? '') === 'stalled' && count($w74Samples) === 1,
+        'w74 history anomaly then 10s stall sampling',
+        'anomaly=' . count($w74Anomaly) . ' samples=' . count($w74Samples)
+    );
+    $w74RecStore->addEvent('w74c:main', 'w74c', 'task.started', 'PENDING', 'RUNNING', null, 'main');
+    $w74RecStore->addEvent(null, 'w74c', 'storage.cleaned', null, null, 'storage.cleaned', 'deleted=1');
+    $w74RecStore->addEvent(null, 'w74c', 'storage.pause', null, 'PAUSED', 'emergency', 'ratio=96%');
+    $w74RecStore->addEvent(null, 'w74c', 'storage.resume', 'PAUSED', 'STOPPED', 'recovered', 'ratio=10%');
+    $w74RecStore->addEvent(null, 'w74c', 'source.switch', 'HEALTHY', 'HEALTHY', 'source_dead', 'from=a to=b');
+    $w74Collector->collect($w74Base + 20);
+    $w74EventKinds = array_column($w74RecStore->listUpdateHistory('w74c', 200), 'kind');
+    check(
+        array_diff(['restart', 'cleanup', 'pause', 'resume', 'source.switch'], $w74EventKinds) === [],
+        'w74 history maps events to restart/cleanup/pause/resume/source.switch',
+        implode(',', array_unique($w74EventKinds))
+    );
+    $w74RecStore->addEvent(null, 'w74c', 'config.applied', null, 'STOPPED', 'control', 'restart with new digest');
+    $w74Collector->collect($w74Base + 30);
+    $w74Notes = implode("\n", array_column($w74RecStore->listUpdateHistory('w74c', 100), 'note'));
+    check(
+        !str_contains($w74Notes, 'digest') && !str_contains($w74Notes, 'deleted='),
+        'w74 history notes hide technical digest/detail text',
+        $w74Notes
+    );
+    for ($w74I = 0; $w74I < 505; $w74I++) {
+        $w74RecStore->addUpdateHistory('w74c', $w74Base + 100 + $w74I, 'sample', ['status' => 'normal']);
+    }
+    $w74RecStore->addUpdateHistory('w74c', $w74Base - 90000, 'sample', ['status' => 'normal']);
+    $w74Pruned = $w74RecStore->pruneUpdateHistory('w74c', 86400, 500, $w74Base + 1000);
+    $w74After = $w74RecStore->listUpdateHistory('w74c', 500);
+    $w74Stats = $w74RecStore->updateHistoryStats('w74c');
+    check(
+        count($w74After) === 500 && $w74Pruned >= 6
+            && (int)($w74Stats['retained_since'] ?? 0) >= $w74Base + 100 + 4,
+        'w74 history retention keeps 24h and 500 rows',
+        'count=' . count($w74After) . ' pruned=' . $w74Pruned . ' since=' . (int)($w74Stats['retained_since'] ?? 0)
+    );
+    $w74Page = $w74RecStore->listUpdateHistory('w74c', 10, null, 'sample', 0);
+    $w74Since = $w74RecStore->listUpdateHistory('w74c', 50, $w74Base + 500);
+    check(
+        count($w74Page) === 10 && array_unique(array_column($w74Page, 'kind')) === ['sample']
+            && $w74Since !== [] && min(array_column($w74Since, 'at')) >= $w74Base + 500,
+        'w74 history pagination and kind/since filters'
+    );
+
+    // 界面：快速配置（5 项为默认）、展开高级配置带入 5 项、简单/高级模式、列表列、详情基本视图与快速修改。
+    $w74Ctx = [
+        'csrf' => 'c', 'user' => 'admin', 'online' => true, 'media' => $tmp . '/media-root',
+        'profiles' => [['name' => 'h264-360', 'latest' => 1], ['name' => 'h264-720', 'latest' => 1]],
+    ];
+    $w74QuickHtml = \Streaming\Http\View::newChannel($w74Ctx);
+    check(
+        str_contains($w74QuickHtml, 'quick-create-form') && str_contains($w74QuickHtml, 'id="new-channel-url"')
+            && str_contains($w74QuickHtml, 'id="new-channel-profile"') && str_contains($w74QuickHtml, 'id="new-channel-desc"')
+            && str_contains($w74QuickHtml, 'quick-expand-advanced') && str_contains($w74QuickHtml, 'h264-360')
+            && !str_contains($w74QuickHtml, 'wizard-pane'),
+        'w74 quick config is default new-channel page (5 fields)'
+    );
+    $w74AdvHtml = \Streaming\Http\View::newChannel($w74Ctx + [
+        'advanced' => true,
+        'prefill' => ['name' => 'abc', 'channel_id' => 'abc1', 'url' => 'rtsp://10.0.0.1/x', 'profile' => 'h264-360', 'description' => '预填描述'],
+    ]);
+    check(
+        str_contains($w74AdvHtml, 'wizard-pane') && str_contains($w74AdvHtml, 'value="abc"')
+            && str_contains($w74AdvHtml, 'value="abc1"') && str_contains($w74AdvHtml, 'rtsp://10.0.0.1/x')
+            && str_contains($w74AdvHtml, '预填描述') && str_contains($w74AdvHtml, '#description 预填描述'),
+        'w74 advanced config prefilled from quick 5 fields'
+    );
+    $w74ListHtml = \Streaming\Http\View::channels(['channels' => [[
+        'name' => 'demo', 'channel_id' => 'demo1', 'type' => 'transcode', 'desired' => 'on', 'observed' => 'RUNNING',
+        'enabled' => true, 'digest' => 'd', 'source' => 'rtsp://x', 'outputs' => [], 'quality' => null,
+        'description' => '说明', 'recent_update' => ['state' => 'normal', 'age_ms' => 800],
+        'cache' => ['bytes' => 2048, 'quota' => 1048576, 'ratio' => 0.002, 'kind' => 'disk'],
+        'uptime_seconds' => 120, 'restarts' => 2, 'last_event' => ['kind' => 'task.started', 'at' => time() - 5],
+        'bitrate_kbps' => 600,
+    ]]], $w74Ctx);
+    check(
+        str_contains($w74ListHtml, 'data-action="toggle-ui-mode"') && str_contains($w74ListHtml, 'mode-simple')
+            && str_contains($w74ListHtml, 'simple-only') && str_contains($w74ListHtml, 'adv-only')
+            && str_contains($w74ListHtml, '最近更新') && str_contains($w74ListHtml, '缓存大小')
+            && str_contains($w74ListHtml, '0.8 秒前') && str_contains($w74ListHtml, '2.0 KiB / 1.0 MiB')
+            && str_contains($w74ListHtml, '600 kbps'),
+        'w74 channel list simple/advanced columns'
+    );
+    $w74DetailData = [
+        'name' => 'demo', 'tab' => 'overview',
+        'channel' => ['channel_id' => 'demo1', 'type' => 'transcode', 'desired_state' => 'on', 'observed_state' => 'RUNNING'],
+        'config' => [
+            'exists' => true, 'raw' => "#type transcode\n", 'digest' => 'd',
+            'inputs' => [['url' => 'rtsp://10.0.0.1/x']], 'outputs' => [['type' => 'hls', 'profile' => 'h264-360']],
+        ],
+        'description' => '频道描述',
+        'tasks' => [], 'events' => [], 'runs' => [], 'sources' => [], 'outputs' => [], 'logs' => [], 'previews' => [],
+        'playlist' => ['available' => false], 'plan' => null, 'plan_error' => '',
+        'service_summary' => $w74Summary,
+        'update_history' => array_slice($w74Hist3, 0, 10),
+    ];
+    $w74DetailHtml = \Streaming\Http\View::channelDetail($w74DetailData, $w74Ctx);
+    $w74PSlices = strpos($w74DetailHtml, '切片情况');
+    $w74PCache = strpos($w74DetailHtml, '缓存大小');
+    $w74PUpdate = strpos($w74DetailHtml, '更新情况');
+    $w74PHist = strpos($w74DetailHtml, '更新历史记录');
+    check(
+        $w74PSlices !== false && $w74PCache !== false && $w74PUpdate !== false && $w74PHist !== false
+            && $w74PSlices < $w74PCache && $w74PCache < $w74PUpdate && $w74PUpdate < $w74PHist,
+        'w74 detail basic view order slices/cache/update/history'
+    );
+    check(
+        str_contains($w74DetailHtml, 'id="svc-basic"') && str_contains($w74DetailHtml, 'svc-slices-entries')
+            && str_contains($w74DetailHtml, 'svc-cache-bytes') && str_contains($w74DetailHtml, 'svc-update-state')
+            && str_contains($w74DetailHtml, 'svc-history') && str_contains($w74DetailHtml, '高级信息')
+            && str_contains($w74DetailHtml, 'tabs adv-only') && str_contains($w74DetailHtml, '频道描述')
+            && str_contains($w74DetailHtml, 'rtsp://10.0.0.1/x') && str_contains($w74DetailHtml, 'h264-360'),
+        'w74 detail basic view blocks and advanced info entry'
+    );
+    check(
+        str_contains($w74DetailHtml, 'data-action="svc-history-next"') && str_contains($w74DetailHtml, '查看事件')
+            && str_contains($w74DetailHtml, '/channels/demo?tab=events')
+            && str_contains($w74DetailHtml, 'class="btn simple-only" href="/channels/demo?tab=config">编辑</a>')
+            && str_contains($w74DetailHtml, 'class="btn adv-only" href="/channels/demo/edit">编辑</a>'),
+        'w75 detail history links events/next page and mode-aware edit links'
+    );
+    check(
+        str_contains($w74ListHtml, 'class="btn btn-sm simple-only" href="/channels/demo?tab=config">编辑</a>')
+            && str_contains($w74ListHtml, 'class="btn btn-sm adv-only" href="/channels/demo/edit">编辑</a>'),
+        'w75 channel list edit link follows mode'
+    );
+    $w74EmptyDetail = \Streaming\Http\View::channelDetail(
+        array_merge($w74DetailData, ['service_summary' => null, 'update_history' => []]),
+        $w74Ctx
+    );
+    check(
+        str_contains($w74EmptyDetail, '尚未生成切片') && str_contains($w74EmptyDetail, '暂无缓存')
+            && str_contains($w74EmptyDetail, '暂无更新记录'),
+        'w74 detail basic view empty states without fake data'
+    );
+    $w74CfgHtml = \Streaming\Http\View::channelDetail(array_merge($w74DetailData, ['tab' => 'config']), $w74Ctx);
+    check(
+        str_contains($w74CfgHtml, 'basic-edit-form') && str_contains($w74CfgHtml, 'id="basic-input-url"')
+            && str_contains($w74CfgHtml, 'id="basic-profile"') && str_contains($w74CfgHtml, 'id="basic-desc"')
+            && str_contains($w74CfgHtml, 'basic-save') && str_contains($w74CfgHtml, '高级配置'),
+        'w74 config tab has quick basic edit'
+    );
+    $w74AppJs2 = (string)@file_get_contents($root . '/public/assets/app.js');
+    check(
+        str_contains($w74AppJs2, 'toggle-ui-mode') && str_contains($w74AppJs2, 'quick-create-form')
+            && str_contains($w74AppJs2, 'basic-edit-form') && str_contains($w74AppJs2, 'service-summary')
+            && str_contains($w74AppJs2, 'update-history') && str_contains($w74AppJs2, 'tva_ui_mode'),
+        'w74 app.js wires mode toggle, quick create, basic edit and service refresh'
+    );
+    check(
+        str_contains($w74AppJs2, 'svc-history-next') && str_contains($w74AppJs2, '/edit">进入高级配置</a>')
+            && str_contains($w74AppJs2, '?tab=events')
+            && str_contains($w74AppJs2, 'offset=') && str_contains($w74AppJs2, 'svcHistoryOffset'),
+        'w75 app.js paginates history, links events and advanced config'
+    );
+
+    // 预检 fatal 阻断（协议不可用）：引擎预检失败时抛出 PreflightException（快速创建据此不落盘）。
+    $w74Caps = new \Streaming\Kernel\CapabilityIndex(
+        encoders: ['libx264' => true, 'aac' => true],
+        filters: ['scale' => true],
+        protocols: ['file' => true, 'lavfi' => true],
+        muxers: ['hls' => true],
+        demuxers: ['lavfi' => true],
+        version: 'test',
+        available: true,
+    );
+    $w74PreCtx = new RuntimeContext(
+        root: $root,
+        paths: ['config' => $root . '/config', 'encoding_params' => $root . '/config/encoding-params', 'tvlist' => $root . '/config/tvlist'],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: $w74Caps,
+    );
+    $w74PreEngine = new \Streaming\Kernel\ReconcileEngine(
+        store: StateStore::open($tmp . '/w74pre.sqlite'),
+        loader: new ConfigLoader(),
+        planner: $planner,
+        preflight: new PreflightRunner(),
+        supervisor: $supervisor,
+        context: $w74PreCtx,
+        tvlistDir: $tmp . '/w74pre-tvlist',
+        skipPreflight: false,
+    );
+    $w74PreThrown = false;
+    try {
+        $w74PreEngine->planRaw('w74pre', "#type transcode\n#enabled false\n#inputs.0.url rtsp://127.0.0.1/live/p\n#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n#outputs.0.path {$tmp}/w74pre-out\n", true);
+    } catch (\Streaming\Kernel\PreflightException $e) {
+        $w74PreThrown = true;
+    } catch (\Throwable $e) {
+        $w74PreThrown = false;
+    }
+    check($w74PreThrown, 'w74 preflight fatal blocks quick-create style plan');
 
     // W55（0.6.1）：multi-pass 稳定性 —— pass1 必须与 pass2 用同一套输出流，
     // 否则音频/视频起始时间不同（TS/RTMP 采集常见）时两遍 CFR 帧数会差 1-2 帧，

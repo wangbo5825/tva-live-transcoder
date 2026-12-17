@@ -174,13 +174,14 @@ final class View
             : '<span class="health-pill warn"><span class="dot"></span>服务异常</span>';
 
         return '<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" class="mode-simple">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="csrf-token" content="' . $csrf . '">
 <meta name="app-base" content="/admin">
 <title>' . self::e($title) . ' · Live Transcoder</title>
+<script>try{var m=localStorage.getItem("tva_ui_mode");document.documentElement.className=(m==="advanced"?"mode-advanced":"mode-simple");}catch(e){document.documentElement.className="mode-simple";}</script>
 <link rel="stylesheet" href="/assets/app.css">
 <link rel="icon" href="data:,">
 </head>
@@ -209,6 +210,7 @@ final class View
       <div class="crumb"><strong>' . $crumb . '</strong><span>' . $sub . '</span></div>
       <div class="top-actions">
         ' . $health . '
+        <button class="btn btn-sm mode-toggle" type="button" data-action="toggle-ui-mode" title="切换简单模式 / 高级模式">高级模式</button>
         <button class="btn btn-sm" data-action="refresh">刷新</button>
         <a class="btn btn-sm" href="/account/password">改密</a>
         <span class="avatar" title="' . $user . '">' . self::e(strtoupper(substr((string)($ctx['user'] ?? 'a'), 0, 1))) . '</span>
@@ -374,20 +376,61 @@ final class View
             ));
             $quality = is_array($channel['quality'] ?? null) ? $channel['quality'] : null;
             $channelId = (string)($channel['channel_id'] ?? '');
+            $type = (string)($channel['type'] ?? '');
+            $update = is_array($channel['recent_update'] ?? null) ? $channel['recent_update'] : null;
+            $cache = is_array($channel['cache'] ?? null) ? $channel['cache'] : null;
+            $recentUpdateText = '—';
+            if ($update !== null) {
+                $uState = (string)($update['state'] ?? 'unknown');
+                if (in_array($uState, ['stopped', 'paused', 'idle'], true)) {
+                    $recentUpdateText = self::updateStateLabel($uState);
+                } elseif (($update['age_ms'] ?? null) !== null) {
+                    $recentUpdateText = self::formatDurationMs((int)$update['age_ms']) . '前'
+                        . ($uState !== 'normal' && $uState !== 'unknown' ? ' · ' . self::updateStateLabel($uState) : '');
+                }
+            }
+            $cacheText = self::cacheCellText($cache);
+            $bitrate = $channel['bitrate_kbps'] ?? null;
+            $uptime = $channel['uptime_seconds'] ?? null;
+            $restarts = (int)($channel['restarts'] ?? 0);
+            $lastEvent = is_array($channel['last_event'] ?? null) ? $channel['last_event'] : null;
+            $lastEventText = $lastEvent === null
+                ? '—'
+                : self::eventKindLabel((string)($lastEvent['kind'] ?? '')) . ' · ' . self::formatAge((int)($lastEvent['at'] ?? 0));
+            $sourceHtml = '<span class="source-url" title="' . self::e($channel['source']) . '">' . self::e($channel['source'] ?: '—') . '</span>';
             $rows .= '<tr data-status="' . self::e($key) . '" data-quality="' . self::e((string)($quality['state'] ?? 'none')) . '" data-search="' . self::e(strtolower($name . ' ' . ($channel['source'] ?? ''))) . '">'
                 . '<td><a class="name" href="/channels/' . rawurlencode($name) . '">' . self::e($name) . '</a>'
-                . '<div class="sub">' . ($channelId !== '' ? '#' . self::e($channelId) . ' · ' : '') . self::e($channel['type']) . '</div></td>'
+                . '<div class="sub">' . ($channelId !== '' ? '#' . self::e($channelId) : '') . '<span class="adv-only">' . ($channelId !== '' ? ' · ' : '') . self::e($type) . '</span></div></td>'
                 . '<td>' . self::statePill((string)$channel['observed']) . '<div class="sub">' . self::e(self::comboInfo((string)$channel['desired'], (string)$channel['observed'])['text']) . '</div></td>'
                 . '<td>' . self::qualityCell($quality) . '</td>'
-                . '<td><span class="source-url" title="' . self::e($channel['source']) . '">' . self::e($channel['source'] ?: '—') . '</span></td>'
-                . '<td>' . self::e($outputs ?: '—') . '<div class="sub">' . count($channel['outputs'] ?? []) . ' 路输出</div></td>'
+                . '<td class="adv-only">' . self::e($type ?: '—') . '</td>'
+                . '<td class="simple-only">' . $sourceHtml . '</td>'
+                . '<td class="adv-only">' . $sourceHtml . '</td>'
+                . '<td class="adv-only">' . self::e($outputs ?: '—') . '<div class="sub">' . count($channel['outputs'] ?? []) . ' 路输出</div></td>'
+                . '<td class="simple-only">' . self::e($recentUpdateText) . '</td>'
+                . '<td class="simple-only">' . self::e($cacheText) . '</td>'
+                . '<td class="adv-only">' . ($bitrate !== null && $bitrate !== '' ? self::e((string)(int)$bitrate) . ' kbps' : '—') . '</td>'
+                . '<td class="adv-only">—</td>'
+                . '<td class="adv-only">' . $restarts . ' 次<div class="sub">' . ($uptime !== null ? '运行 ' . self::e(self::formatDurationSeconds((int)$uptime)) : '未运行') . '</div></td>'
+                . '<td class="adv-only">' . self::e($lastEventText) . '</td>'
                 . '<td class="right"><div class="row-actions">'
                 . self::actionButtons($name, (string)$channel['observed'], (string)$channel['desired'])
+                . '<a class="btn btn-sm simple-only" href="/channels/' . rawurlencode($name) . '?tab=config">编辑</a>'
+                . '<a class="btn btn-sm adv-only" href="/channels/' . rawurlencode($name) . '/edit">编辑</a>'
                 . '<a class="btn btn-sm" href="/channels/' . rawurlencode($name) . '">详情</a></div></td></tr>';
         }
         if ($rows === '') {
-            $rows = '<tr><td colspan="6"><div class="empty">暂无频道</div></td></tr>';
+            $rows = '<tr><td colspan="5"><div class="empty">暂无频道</div></td></tr>';
         }
+
+        $headCells = '<th>频道</th><th>状态</th><th>质量</th>'
+            . '<th class="adv-only">类型</th>'
+            . '<th class="simple-only">输入摘要</th><th class="adv-only">主源</th>'
+            . '<th class="adv-only">输出</th>'
+            . '<th class="simple-only">最近更新</th><th class="simple-only">缓存大小</th>'
+            . '<th class="adv-only">当前码率</th><th class="adv-only">CPU / 内存</th>'
+            . '<th class="adv-only">重启 / 运行时长</th><th class="adv-only">最近事件</th>'
+            . '<th class="right">操作</th>';
 
         $body = '
 <div class="page-head">
@@ -409,13 +452,13 @@ final class View
 </div>
 <section class="card">
   <div class="table-wrap"><table>
-    <thead><tr><th>频道</th><th>状态</th><th>质量</th><th>主源</th><th>输出</th><th class="right">操作</th></tr></thead>
+    <thead><tr>' . $headCells . '</tr></thead>
     <tbody id="channel-rows">' . $rows . '</tbody>
   </table></div>
 </section>
 <div class="empty" id="channel-empty" style="display:none">没有匹配的频道</div>';
 
-        $body = '<div class="toolbar">'
+        $body = '<div class="toolbar adv-only">'
             . self::capLock('batch', '<button class="btn" type="button" disabled>批量切换版本</button>', (array)($ctx['caps'] ?? []))
             . '</div>' . $body;
 
@@ -430,20 +473,100 @@ final class View
         // W65：默认输出目录从配置的媒体根目录（paths.media）派生，不再写死固定盘路径。
         $media = rtrim((string)($ctx['media'] ?? ''), '/\\');
         $defaultTarget = $media !== '' ? $media . '/hls/new-channel' : '';
-        $values = [
-            'channel' => '', 'type' => 'transcode', 'enabled' => 'false', 'desc' => '',
-            'channel_id' => '',
-            'inputs' => [['url' => 'rtsp://127.0.0.1/live/new-channel', 'proto' => 'auto', 'priority' => '10']],
-            'outputs' => [['name' => 'hls', 'type' => 'hls', 'profile' => 'h264-720',
-                'target' => $defaultTarget, 'segment' => '2', 'list' => '6', 'deleteThreshold' => '3']],
-            // W70/T4-46：存储类型与内存盘配额/保留期/根目录（默认磁盘，行为不变）。
-            'storage' => ['type' => 'disk', 'root' => '', 'maxBytes' => '', 'maxAge' => '0'],
-        ];
-        $template = "#type transcode\n#enabled false\n#inputs.0.url rtsp://127.0.0.1/live/new-channel\n"
-            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
-            . ($defaultTarget !== '' ? "#outputs.0.path {$defaultTarget}\n" : '');
-        return self::layout('新建频道', 'channels', self::wizard('new', $values, $template, '', $ctx),
-            $ctx + ['crumb' => '频道 / 新建', 'sub' => '新建与预检']);
+        $profiles = [];
+        foreach ((array)($ctx['profiles'] ?? []) as $profile) {
+            if (is_array($profile) && (string)($profile['name'] ?? '') !== '') {
+                $profiles[] = (string)$profile['name'];
+            }
+        }
+        $defaultProfile = '';
+        foreach (['h264-720', 'h264-360'] as $candidate) {
+            if (in_array($candidate, $profiles, true)) {
+                $defaultProfile = $candidate;
+                break;
+            }
+        }
+        if ($defaultProfile === '' && $profiles !== []) {
+            $defaultProfile = $profiles[0];
+        }
+        $prefill = is_array($ctx['prefill'] ?? null) ? $ctx['prefill'] : [];
+        $prefillName = (string)($prefill['name'] ?? '');
+        $prefillId = (string)($prefill['channel_id'] ?? '');
+        $prefillUrl = (string)($prefill['url'] ?? '');
+        $prefillProfile = (string)($prefill['profile'] ?? '');
+        if ($prefillProfile === '' || ($profiles !== [] && !in_array($prefillProfile, $profiles, true))) {
+            $prefillProfile = $defaultProfile;
+        }
+        $prefillDesc = (string)($prefill['description'] ?? '');
+        $advanced = (bool)($ctx['advanced'] ?? false);
+
+        if ($advanced) {
+            // T4-85/T4-89：展开高级配置（原完整步骤向导），带入已填的 5 项。
+            $values = [
+                'channel' => $prefillName, 'type' => 'transcode', 'enabled' => 'false', 'desc' => $prefillDesc,
+                'channel_id' => $prefillId,
+                'inputs' => [['url' => $prefillUrl !== '' ? $prefillUrl : 'rtsp://127.0.0.1/live/new-channel', 'proto' => 'auto', 'priority' => '10']],
+                'outputs' => [['name' => 'hls', 'type' => 'hls', 'profile' => $prefillProfile,
+                    'target' => $defaultTarget, 'segment' => '2', 'list' => '6', 'deleteThreshold' => '3']],
+                // W70/T4-46：存储类型与内存盘配额/保留期/根目录（默认磁盘，行为不变）。
+                'storage' => ['type' => 'disk', 'root' => '', 'maxBytes' => '', 'maxAge' => '0'],
+            ];
+            $template = "#type transcode\n#enabled false\n"
+                . ($prefillDesc !== '' ? "#description {$prefillDesc}\n" : '')
+                . '#inputs.0.url ' . ($prefillUrl !== '' ? $prefillUrl : 'rtsp://127.0.0.1/live/new-channel') . "\n"
+                . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile " . $prefillProfile . "\n"
+                . ($defaultTarget !== '' ? "#outputs.0.path {$defaultTarget}\n" : '');
+            return self::layout('新建频道（高级配置）', 'channels', self::wizard('new', $values, $template, '', $ctx),
+                $ctx + ['crumb' => '频道 / 新建 / 高级配置', 'sub' => '高级配置与预检']);
+        }
+
+        // T4-85：快速配置（默认）——只暴露 5 项：频道名、频道 ID、输入地址、编码配置、描述。
+        $profileOptions = '';
+        foreach ($profiles as $pName) {
+            $profileOptions .= '<option value="' . self::e($pName) . '"' . ($pName === $prefillProfile ? ' selected' : '') . '>' . self::e($pName) . '</option>';
+        }
+        if ($profileOptions === '') {
+            $profileOptions = '<option value="">（尚未配置编码参数）</option>';
+        }
+        $quick = '
+<div class="page-head">
+  <div><h1 class="page-title">新建频道</h1><div class="page-sub">填写 5 项即可创建；其余使用默认值，需要时再展开高级配置</div></div>
+  <div class="page-actions"><a class="btn" href="/channels">返回</a></div>
+</div>
+<section class="card" id="quick-create-card">
+  <div class="card-hd"><div><h3 class="card-title">快速配置</h3><div class="card-sub">频道名 → 频道 ID → 输入地址 → 编码配置 → 描述</div></div><span class="pill info">5 项</span></div>
+  <div class="card-bd">
+    <form id="quick-create-form" autocomplete="off">
+      <div class="form-grid">
+        <div class="field"><label for="new-channel-name">频道名 *</label>
+          <input id="new-channel-name" name="name" type="text" value="' . self::e($prefillName) . '" required pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" placeholder="例如 cctv1"></div>
+        <div class="field"><label for="new-channel-id">频道 ID</label>
+          <div class="config-actions">
+            <input id="new-channel-id" type="text" value="' . self::e($prefillId) . '" placeholder="4–12 位小写字母或数字" pattern="[a-z0-9]{4,12}">
+            <button class="btn" type="button" data-action="suggest-channel-id">重新生成</button>
+          </div>
+          <div class="hint">默认按频道名自动生成；可手填，创建后不可修改</div></div>
+        <div class="field full"><label for="new-channel-url">输入地址 *</label>
+          <input id="new-channel-url" name="url" type="text" value="' . self::e($prefillUrl) . '" required placeholder="rtsp://… / http://… / 本地文件路径">
+          <div class="hint">只填一个主源地址，协议自动识别</div></div>
+        <div class="field"><label for="new-channel-profile">编码配置 *</label>
+          <select id="new-channel-profile">' . $profileOptions . '</select>
+          <div class="hint"><a href="/profiles">管理编码参数</a></div></div>
+        <div class="field"><label for="new-channel-desc">描述</label>
+          <input id="new-channel-desc" name="description" type="text" value="' . self::e($prefillDesc) . '" maxlength="200" placeholder="可选，最多 200 字">
+          <div class="hint">仅备注与展示，不影响运行、不改动其他配置</div></div>
+      </div>
+      <div class="config-actions" style="margin-top:14px">
+        <button class="btn btn-primary" type="submit" data-action="quick-create">创建频道</button>
+        <button class="btn" type="button" data-action="quick-expand-advanced">展开高级配置</button>
+        <a class="btn" href="/channels">取消</a>
+        <span class="hint">创建后默认停用；不会自动发布</span>
+      </div>
+      <div id="quick-create-result"></div>
+    </form>
+  </div>
+</section>';
+        return self::layout('新建频道', 'channels', $quick, $ctx + ['crumb' => '频道 / 新建', 'sub' => '快速配置']);
     }
 
     /**
@@ -488,7 +611,7 @@ final class View
     {
         $map = [];
         $desc = '';
-        foreach (preg_split('/\R/', $raw) ?: [] as $line) {
+        foreach (preg_split('/\r\n|\n|\r/', $raw) ?: [] as $line) {
             $line = trim($line);
             if ($line === '') {
                 continue;
@@ -568,6 +691,7 @@ final class View
         }
 
         $enabled = $map['enabled'] ?? 'false';
+        $desc = trim((string)($map['description'] ?? $desc));
         return [
             'channel' => '',
             'type' => $map['type'] ?? 'transcode',
@@ -651,8 +775,8 @@ final class View
             <select id="wiz-type"><option value="transcode"' . ($v['type'] === 'transcode' ? ' selected' : '') . '>transcode</option><option value="hls"' . ($v['type'] === 'hls' ? ' selected' : '') . '>hls（legacy）</option></select></div>
           <div class="field"><label for="wiz-enabled">启用状态</label>
             <select id="wiz-enabled"><option value="false"' . ($v['enabled'] !== 'true' ? ' selected' : '') . '>停用（推荐，创建后手动启动）</option><option value="true"' . ($v['enabled'] === 'true' ? ' selected' : '') . '>启用</option></select></div>
-          <div class="field"><label for="wiz-desc">描述（写入注释，不参与解析）</label>
-            <input id="wiz-desc" type="text" value="' . self::e((string)$v['desc']) . '" placeholder="可选"></div>
+          <div class="field"><label for="wiz-desc">描述（可选，最多 200 字，仅展示）</label>
+            <input id="wiz-desc" type="text" value="' . self::e((string)$v['desc']) . '" maxlength="200" placeholder="可选"></div>
         </div>
       </div>
 
@@ -770,11 +894,23 @@ final class View
         foreach ($tabs as $key => $label) {
             $tabHtml .= '<a class="tab' . ($tab === $key ? ' active' : '') . '" href="/channels/' . rawurlencode($name) . '?tab=' . $key . '">' . $label . '</a>';
         }
+        $advLinks = '<a class="btn btn-sm' . ($tab === 'overview' ? ' active' : '') . '" href="/channels/' . rawurlencode($name) . '">基本视图</a>';
+        foreach ($tabs as $key => $label) {
+            if ($key === 'overview') {
+                continue;
+            }
+            $advLinks .= '<a class="btn btn-sm' . ($tab === $key ? ' active' : '') . '" href="/channels/' . rawurlencode($name) . '?tab=' . $key . '">' . $label . '</a>';
+        }
+        $advInfo = '<details class="card adv-info simple-only" id="adv-info" style="margin-top:16px"><summary class="card-hd"><div><h3 class="card-title">高级信息</h3>'
+            . '<div class="card-sub">输入源 / 转码 / 输出 / 运行实例 / 日志 / 预览 / 事件 / 健康 / 质量 / 配置 — 点击展开</div></div></summary>'
+            . '<div class="card-bd"><div class="config-actions">' . $advLinks . '</div></div></details>';
 
+        // T4-89/T4-90：简单模式默认显示「服务基本视图」；高级模式标签页保留，概览 = 基本视图 + 原概览内容。
+        $overviewContent = self::serviceBasicView($data) . '<div class="adv-only">' . self::detailOverview($data) . '</div>';
         $content = match ($tab) {
             'health' => self::detailHealth($data),
             'quality' => self::detailQuality($data),
-            'config' => self::detailConfig($data),
+            'config' => self::detailConfig($data, $ctx),
             'sources' => self::detailSources($data),
             'transcode' => self::detailTranscode($data),
             'outputs' => self::detailOutputs($data),
@@ -782,8 +918,27 @@ final class View
             'logs' => self::detailLogs($data),
             'preview' => self::detailPreview($data),
             'events' => self::detailEvents($data),
-            default => self::detailOverview($data),
+            default => $overviewContent,
         };
+        $backNote = $tab === 'overview' ? '' : '<div class="inline-note" style="margin-bottom:12px">高级信息 · '
+            . self::e((string)($tabs[$tab] ?? $tab)) . ' <a href="/channels/' . rawurlencode($name) . '">返回基本视图</a></div>';
+
+        // 头部基础信息：输入地址摘要、编码配置、描述（T4-89/T4-90）。
+        $sourceSummary = '';
+        foreach ((array)($data['config']['inputs'] ?? []) as $cfgInput) {
+            if (is_array($cfgInput) && (string)($cfgInput['url'] ?? '') !== '') {
+                $sourceSummary = (string)$cfgInput['url'];
+                break;
+            }
+        }
+        $profileSummary = '';
+        foreach ((array)($data['config']['outputs'] ?? []) as $cfgOutput) {
+            if (is_array($cfgOutput) && (string)($cfgOutput['profile'] ?? '') !== '') {
+                $profileSummary = (string)$cfgOutput['profile'];
+                break;
+            }
+        }
+        $description = (string)($data['description'] ?? ($data['config']['description'] ?? ''));
 
         $body = '
 <div class="detail-head">
@@ -800,17 +955,26 @@ final class View
       <span>目标 <b>' . self::e(self::desiredLabel($desired)) . '</b></span>
       <span>实际 <b>' . self::e(self::stateLabel($observed)) . '</b></span>
       ' . $idMeta . '
+      ' . ($sourceSummary !== '' ? '<span>输入 <b class="mono">' . self::e($sourceSummary) . '</b></span>' : '') . '
+      ' . ($profileSummary !== '' ? '<span>编码配置 <b>' . self::e($profileSummary) . '</b></span>' : '') . '
+      ' . ($description !== '' ? '<span>描述 <b>' . self::e($description) . '</b></span>' : '') . '
     </div>
   </div>
   <div class="page-actions">
     ' . self::actionButtons($name, $observed, $desired)
-    . '<a class="btn" href="/channels/' . rawurlencode($name) . '/edit">编辑</a>'
-    . '<button class="btn" data-action="quality-check" data-channel="' . self::e($name) . '">质量检查</button>'
-    . '<button class="btn btn-danger" data-action="config-delete" data-channel="' . self::e($name) . '">删除频道</button>'
+    . '<a class="btn simple-only" href="/channels/' . rawurlencode($name) . '?tab=config">编辑</a>'
+    . '<a class="btn adv-only" href="/channels/' . rawurlencode($name) . '/edit">编辑</a>'
+    . '<a class="btn" href="/services">服务访问</a>'
+    . '<button class="btn adv-only" data-action="quality-check" data-channel="' . self::e($name) . '">质量检查</button>'
+    . '<button class="btn btn-danger adv-only" data-action="config-delete" data-channel="' . self::e($name) . '">删除频道</button>'
     . '</div>
 </div>
-<div class="tabs">' . $tabHtml . '</div>
-<div id="tab-content">' . $content . '</div>';
+<div class="tabs adv-only">' . $tabHtml . '</div>
+<div id="tab-content">' . $backNote . $content . '</div>
+' . ($tab === 'overview' ? $advInfo : '');
+        if ($tab !== 'overview') {
+            $body .= $advInfo;
+        }
 
         return self::layout($name, 'channels', $body, $ctx + ['crumb' => '频道 / ' . $name, 'sub' => $type]);
     }
@@ -1715,7 +1879,7 @@ final class View
     /**
      * @param array<string,mixed> $data
      */
-    private static function detailConfig(array $data): string
+    private static function detailConfig(array $data, array $ctx = []): string
     {
         $name = (string)$data['name'];
         $config = $data['config'] ?? [];
@@ -1723,6 +1887,58 @@ final class View
         $raw = (string)($config['raw'] ?? '');
         $digest = (string)($config['digest'] ?? '');
         $exists = (bool)($config['exists'] ?? false);
+
+        // T4-85：编辑时「配置」tab 顶部固定显示基础字段（快速修改，只作用于基础字段，不重置高级配置）。
+        $description = (string)($data['description'] ?? ($config['description'] ?? ''));
+        $channelRow = is_array($data['channel'] ?? null) ? $data['channel'] : [];
+        $channelId = (string)($channelRow['channel_id'] ?? '');
+        $sourceUrl = '';
+        foreach ((array)($config['inputs'] ?? []) as $cfgInput) {
+            if (is_array($cfgInput) && (string)($cfgInput['url'] ?? '') !== '') {
+                $sourceUrl = (string)$cfgInput['url'];
+                break;
+            }
+        }
+        $profileName = '';
+        foreach ((array)($config['outputs'] ?? []) as $cfgOutput) {
+            if (is_array($cfgOutput) && (string)($cfgOutput['profile'] ?? '') !== '') {
+                $profileName = (string)$cfgOutput['profile'];
+                break;
+            }
+        }
+        $profileOptions = '';
+        $seenProfiles = [];
+        foreach ((array)($ctx['profiles'] ?? []) as $profileRow) {
+            if (!is_array($profileRow) || (string)($profileRow['name'] ?? '') === '') {
+                continue;
+            }
+            $pName = (string)$profileRow['name'];
+            $seenProfiles[$pName] = true;
+            $profileOptions .= '<option value="' . self::e($pName) . '"' . ($pName === $profileName ? ' selected' : '') . '>' . self::e($pName) . '</option>';
+        }
+        if ($profileName !== '' && !isset($seenProfiles[$profileName])) {
+            $profileOptions .= '<option value="' . self::e($profileName) . '" selected>' . self::e($profileName) . '</option>';
+        }
+        $quickEdit = '<section class="card" style="margin-bottom:16px" id="basic-edit-card">
+  <div class="card-hd"><div><h3 class="card-title">快速修改</h3><div class="card-sub">只改基础字段（输入地址 / 编码配置 / 描述），不重置高级配置</div></div></div>
+  <div class="card-bd">
+    <form id="basic-edit-form" data-channel="' . self::e($name) . '" data-digest="' . self::e($digest) . '" autocomplete="off">
+      <div class="form-grid">
+        <div class="field"><label>频道名</label><input type="text" value="' . self::e($name) . '" readonly></div>
+        <div class="field"><label>频道 ID</label><input type="text" value="' . self::e($channelId) . '" readonly></div>
+        <div class="field full"><label for="basic-input-url">输入地址</label><input id="basic-input-url" type="text" value="' . self::e($sourceUrl) . '" placeholder="rtsp://… / http://… / 本地文件路径"></div>
+        <div class="field"><label for="basic-profile">编码配置</label><select id="basic-profile">' . $profileOptions . '</select></div>
+        <div class="field"><label for="basic-desc">描述</label><input id="basic-desc" type="text" value="' . self::e($description) . '" maxlength="200" placeholder="可选，最多 200 字"></div>
+      </div>
+      <div class="config-actions" style="margin-top:12px">
+        <button class="btn btn-primary" type="submit" data-action="basic-save" data-channel="' . self::e($name) . '">保存基础修改</button>
+        <a class="btn" href="/channels/' . rawurlencode($name) . '/edit">高级配置</a>
+        <span class="hint">改地址或编码配置会按规则重启；改描述不重启</span>
+      </div>
+      <div id="basic-feedback"></div>
+    </form>
+  </div>
+</section>';
 
         $warnings = '';
         foreach (($plan['warnings'] ?? []) as $warning) {
@@ -1747,7 +1963,7 @@ final class View
             ? '<details class="diag"><summary>诊断信息（进程 argv / labels）</summary><div class="diag-body">' . $processDiag . '</div></details>'
             : '';
 
-        return '
+        return $quickEdit . '
 <div class="inline-note">
   <div style="flex:1">保存前会校验配置并预览转码计划；若配置已被他人修改，会提示冲突。</div>
 </div>
@@ -2064,8 +2280,8 @@ final class View
                 : (str_contains($kind, 'degraded') || str_contains($kind, 'stall') || str_contains($kind, 'high') ? 'warn' : 'idle');
             $levelText = $level === 'bad' ? '严重' : ($level === 'warn' ? '警告' : '信息');
             $detail = (string)($event['detail'] ?? ($event['reason'] ?? ''));
-            // 技术性明细（digest= / archive= / used= 等）不进页面，只留可读原因。
-            if (preg_match('/^[a-z_]+=/i', $detail) === 1 || str_contains($detail, 'digest=')) {
+            // 技术性明细（digest= / archive= / used= / restart with new digest 等）不进页面，只留可读原因。
+            if (preg_match('/^[a-z_]+=/i', $detail) === 1 || stripos($detail, 'digest') !== false) {
                 $detail = '';
             }
             $desc = trim(self::e((string)($event['channel'] ?? '')) . ' · ' . self::e($detail), ' ·');
@@ -2336,5 +2552,277 @@ final class View
         $fill = $name === 'play' ? 'currentColor' : 'none';
         $extra = $name === 'play' ? '' : ' stroke="currentColor" stroke-width="1.8"';
         return '<svg viewBox="0 0 24 24" fill="' . $fill . '"' . $extra . '>' . $path . '</svg>';
+    }
+
+    /**
+     * T4-89/T4-90：频道详情「服务基本视图」——按固定顺序：切片情况 → 缓存大小 → 更新情况 → 更新历史记录。
+     * 数据来自真实服务汇总；缺失显示「—」/空态，不编造。
+     */
+    private static function serviceBasicView(array $data): string
+    {
+        $name = (string)($data['name'] ?? '');
+        $summary = is_array($data['service_summary'] ?? null) ? $data['service_summary'] : null;
+        $slices = is_array($summary['slices'] ?? null) ? $summary['slices'] : null;
+        $cache = is_array($summary['cache'] ?? null) ? $summary['cache'] : null;
+        $update = is_array($summary['update'] ?? null) ? $summary['update'] : null;
+        $history = is_array($data['update_history'] ?? null) ? $data['update_history'] : [];
+        $now = time();
+
+        // 1) 切片情况
+        if ($slices === null || empty($slices['available'])) {
+            $slicesBody = '<div class="empty" id="svc-slices-empty">尚未生成切片</div>';
+        } else {
+            $target = $slices['target_duration'] ?? null;
+            $actual = $slices['actual_duration'] ?? null;
+            $latestSeq = $slices['latest_seq'] ?? null;
+            $latestAt = $slices['latest_at'] ?? null;
+            $window = $slices['window_seconds'] ?? null;
+            $playlistAt = $slices['playlist_updated_at'] ?? null;
+            $slicesBody = '<div class="kv" id="svc-slices">'
+                . '<div class="k">列表切片数</div><div class="v" id="svc-slices-entries">' . (int)($slices['entries'] ?? 0) . '</div>'
+                . '<div class="k">目标 / 实际平均时长</div><div class="v" id="svc-slices-duration">'
+                . ($target !== null ? self::e(self::formatSeconds((float)$target)) . ' 秒' : '—') . ' / '
+                . ($actual !== null ? self::e(self::formatSeconds((float)$actual)) . ' 秒' : '—') . '</div>'
+                . '<div class="k">最新切片</div><div class="v" id="svc-slices-latest">'
+                . ($latestSeq !== null ? '#' . (int)$latestSeq : '—') . ' · ' . self::e(self::formatAge($latestAt !== null ? (int)$latestAt : null, $now)) . '</div>'
+                . '<div class="k">列表窗口时长</div><div class="v" id="svc-slices-window">'
+                . ($window !== null ? self::e(self::formatSeconds((float)$window)) . ' 秒' : '—') . '</div>'
+                . '<div class="k">播放列表最近更新</div><div class="v" id="svc-slices-playlist">'
+                . self::e(self::formatAge($playlistAt !== null ? (int)$playlistAt : null, $now)) . '</div>'
+                . '</div>';
+        }
+
+        // 2) 缓存大小
+        if ($cache === null) {
+            $cacheBody = '<div class="empty">暂无缓存</div>';
+        } else {
+            $bytes = (int)($cache['bytes'] ?? 0);
+            $quota = $cache['quota'] ?? null;
+            $ratio = $cache['ratio'] ?? null;
+            $cacheText = self::formatBytes($bytes);
+            if ($quota !== null) {
+                $cacheText .= ' / ' . self::formatBytes((int)$quota) . ($ratio !== null ? ' · ' . number_format((float)$ratio * 100, 1) . '%' : '');
+            }
+            $cacheBody = '<div class="kv" id="svc-cache">'
+                . '<div class="k">当前占用</div><div class="v" id="svc-cache-bytes">' . self::e($cacheText) . '</div>';
+            if (($cache['kind'] ?? 'disk') === 'memory') {
+                $protMap = [
+                    'ok' => ['正常', 'ok'], 'warn' => ['预警（≥80%）', 'warn'],
+                    'high' => ['清理（≥90%）', 'warn'], 'emergency' => ['暂停（≥95%）', 'bad'],
+                    'unknown' => ['未知', 'idle'],
+                ];
+                $prot = (string)($cache['protection'] ?? 'unknown');
+                [$pLabel, $pCls] = $protMap[$prot] ?? [$prot, 'idle'];
+                if (!empty($cache['paused'])) {
+                    $pLabel = '已暂停（等待自动恢复）';
+                    $pCls = 'bad';
+                }
+                $cacheBody .= '<div class="k">内存盘</div><div class="v" id="svc-cache-memory">'
+                    . self::e((string)($cache['mount'] ?? '—'))
+                    . ' · 总量 ' . self::e(self::formatBytes((int)($cache['total'] ?? 0)))
+                    . ' · 可用 ' . self::e(self::formatBytes((int)($cache['free'] ?? 0)))
+                    . ' · 本频道 ' . self::e(self::formatBytes($bytes)) . '</div>'
+                    . '<div class="k">保护状态</div><div class="v" id="svc-cache-protection"><span class="pill ' . $pCls . '">' . self::e($pLabel) . '</span></div>';
+            } else {
+                $cacheBody .= '<div class="k">存储</div><div class="v">磁盘</div>';
+            }
+            $cacheBody .= '</div>';
+        }
+
+        // 3) 更新情况
+        $uState = (string)($update['state'] ?? 'unknown');
+        $age = $update['age_ms'] ?? null;
+        $expected = $update['expected_interval_ms'] ?? null;
+        $ageText = '—';
+        if (in_array($uState, ['stopped', 'paused', 'idle'], true)) {
+            $ageText = self::updateStateLabel($uState);
+        } elseif ($age !== null) {
+            $ageText = self::formatDurationMs((int)$age) . '前';
+        }
+        $updateBody = '<div class="kv" id="svc-update">'
+            . '<div class="k">更新状态</div><div class="v" id="svc-update-state">' . self::updateStatePill($uState) . '</div>'
+            . '<div class="k">最近更新</div><div class="v" id="svc-update-age">' . self::e($ageText) . '</div>'
+            . '<div class="k">预计更新间隔</div><div class="v" id="svc-update-interval">'
+            . ($expected !== null ? self::e(self::formatSeconds((int)$expected / 1000)) . ' 秒' : '—') . '</div>'
+            . '</div>';
+
+        // 4) 更新历史记录
+        $historyBody = '<div id="svc-history" data-channel="' . self::e($name) . '" data-limit="10" data-kind="">'
+            . '<div class="config-actions" style="margin-bottom:8px">'
+            . '<select id="svc-history-kind" aria-label="按类型筛选"><option value="">全部类型</option>';
+        foreach (['segment' => '切片更新', 'playlist' => '播放列表更新', 'anomaly' => '异常', 'restart' => '重启', 'cleanup' => '清理', 'pause' => '暂停', 'resume' => '恢复', 'source.switch' => '源切换', 'sample' => '采样'] as $hKey => $hLabel) {
+            $historyBody .= '<option value="' . $hKey . '">' . $hLabel . '</option>';
+        }
+        $historyBody .= '</select>'
+            . '<button class="btn btn-sm" type="button" data-action="svc-history-more">展开近 50 条</button>'
+            . '<button class="btn btn-sm" type="button" data-action="svc-history-next" style="display:none">下一页</button>'
+            . '<button class="btn btn-sm" type="button" data-action="svc-history-refresh">刷新</button>'
+            . '<span class="hint" id="svc-history-hint"></span></div>'
+            . '<div id="svc-history-list">' . self::historyRows($history, $name) . '</div></div>';
+
+        return '<div id="svc-basic" data-channel="' . self::e($name) . '" data-time="' . $now . '">'
+            . '<section class="card svc-card"><div class="card-hd"><div><h3 class="card-title">切片情况</h3><div class="card-sub">列表切片数、时长、最新切片与播放列表</div></div></div><div class="card-bd">' . $slicesBody . '</div></section>'
+            . '<section class="card svc-card"><div class="card-hd"><div><h3 class="card-title">缓存大小</h3><div class="card-sub">当前输出占用与配额</div></div></div><div class="card-bd">' . $cacheBody . '</div></section>'
+            . '<section class="card svc-card"><div class="card-hd"><div><h3 class="card-title">更新情况</h3><div class="card-sub">最近更新与预计间隔</div></div></div><div class="card-bd">' . $updateBody . '</div></section>'
+            . '<section class="card svc-card"><div class="card-hd"><div><h3 class="card-title">更新历史记录</h3><div class="card-sub">最近 10 条，可展开、筛选；保留 24 小时 / 最多 500 条</div></div></div><div class="card-bd">' . $historyBody . '</div></section>'
+            . '</div>';
+    }
+
+    /**
+     * @param list<array<string,mixed>> $items
+     */
+    private static function historyRows(array $items, string $channel = ''): string
+    {
+        if ($items === []) {
+            return '<div class="empty">暂无更新记录</div>';
+        }
+        $rows = '';
+        $now = time();
+        foreach ($items as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $kind = (string)($item['kind'] ?? 'sample');
+            $status = (string)($item['status'] ?? 'unknown');
+            $at = (int)($item['at'] ?? 0);
+            $bad = in_array($kind, ['anomaly'], true) || in_array($status, ['bad', 'stalled'], true);
+            $note = (string)($item['note'] ?? '');
+            $noteCell = self::e($note !== '' ? $note : '—');
+            if ($kind === 'anomaly' && $channel !== '') {
+                // 异常行关联事件列表（退出原因面板属 T4-78 待实现，此处先链到事件页）。
+                $noteCell .= ' <a class="btn btn-sm" href="/channels/' . rawurlencode($channel) . '?tab=events">查看事件</a>';
+            }
+            $rows .= '<tr' . ($bad ? ' class="row-bad"' : '') . '>'
+                . '<td class="mono">' . self::e($at > 0 ? date('m-d H:i:s', $at) : '—') . '</td>'
+                . '<td>' . self::e(self::historyKindLabel($kind)) . '</td>'
+                . '<td>' . (($item['latest_seq'] ?? null) !== null ? '#' . (int)$item['latest_seq'] : '—') . '</td>'
+                . '<td>' . (($item['actual_segment_duration'] ?? null) !== null ? self::e(self::formatSeconds((float)$item['actual_segment_duration'])) . ' 秒' : '—') . '</td>'
+                . '<td>' . self::e(self::formatAge($at > 0 ? $at : null, $now)) . '</td>'
+                . '<td>' . (($item['cache_bytes'] ?? null) !== null ? self::e(self::formatBytes((int)$item['cache_bytes'])) : '—') . '</td>'
+                . '<td>' . self::updateStatePill($status) . '</td>'
+                . '<td>' . $noteCell . '</td>'
+                . '</tr>';
+        }
+        return '<div class="table-wrap"><table><thead><tr><th>时间</th><th>类型</th><th>最新切片</th><th>切片时长</th><th>距今</th><th>缓存</th><th>状态</th><th>备注</th></tr></thead><tbody>' . $rows . '</tbody></table></div>';
+    }
+
+    public static function updateStateLabel(string $state): string
+    {
+        return match ($state) {
+            'normal' => '正常',
+            'slow' => '偏慢',
+            'bad' => '异常',
+            'stalled' => '停更',
+            'stopped' => '已停止',
+            'paused' => '已暂停',
+            'idle' => '按需待机',
+            'unknown' => '未知',
+            default => $state,
+        };
+    }
+
+    public static function updateStatePill(string $state): string
+    {
+        $pill = match ($state) {
+            'normal' => 'ok',
+            'slow' => 'warn',
+            'bad', 'stalled' => 'bad',
+            default => 'idle',
+        };
+        return '<span class="pill ' . $pill . '">' . self::e(self::updateStateLabel($state)) . '</span>';
+    }
+
+    public static function historyKindLabel(string $kind): string
+    {
+        return match ($kind) {
+            'sample' => '采样',
+            'segment' => '切片更新',
+            'playlist' => '播放列表更新',
+            'anomaly' => '异常',
+            'restart' => '重启',
+            'cleanup' => '清理',
+            'pause' => '暂停',
+            'resume' => '恢复',
+            'source.switch' => '源切换',
+            default => $kind,
+        };
+    }
+
+    private static function eventKindLabel(string $kind): string
+    {
+        $labels = [
+            'config.saved' => '配置已保存', 'config.applied' => '配置已生效', 'config.deleted' => '频道已删除',
+            'config.invalid' => '配置校验失败', 'plan.failed' => '计划生成失败', 'channel.missing' => '频道配置缺失',
+            'stream.stalled' => '输出停滞', 'stream.recovered' => '输出恢复', 'quality.failed' => '质量检查未通过',
+            'task.started' => '已启动', 'task.stopped' => '已停止', 'task.exited' => '进程退出', 'task.recovered' => '运行恢复',
+            'task.spawn_failed' => '启动失败', 'restart.scheduled' => '计划重启', 'task.restart' => '健康重启',
+            'storage.high' => '存储空间偏高', 'storage.warn' => '存储空间预警', 'storage.emergency' => '存储空间紧张',
+            'storage.cleaned' => '已清理旧文件', 'storage.sweep' => '已兜底清理', 'storage.preview_sweep' => '已清理预览',
+            'storage.pause' => '内存盘保护暂停', 'storage.resume' => '内存盘恢复', 'source.switch' => '源切换',
+            'publish.saved' => '发布入口已保存', 'publish.applied' => '发布入口已生效', 'publish.deleted' => '发布入口已删除',
+            'publish.apply_failed' => '发布入口生效失败', 'task.quarantined' => '多次失败隔离', 'task.backoff' => '失败退避',
+            'task.retry' => '人工重试',
+        ];
+        return $labels[$kind] ?? '系统事件';
+    }
+
+    private static function formatSeconds(float $seconds): string
+    {
+        $text = rtrim(rtrim(number_format($seconds, 2, '.', ''), '0'), '.');
+        return $text === '' ? '0' : $text;
+    }
+
+    private static function formatBytes(int $bytes): string
+    {
+        return \Streaming\Infrastructure\StorageGuard::formatBytes($bytes);
+    }
+
+    private static function formatDurationMs(int $ms): string
+    {
+        if ($ms < 1000) {
+            return max(0, (int)round($ms / 100)) / 10 . ' 秒';
+        }
+        return self::formatDurationSeconds((int)round($ms / 1000));
+    }
+
+    private static function formatDurationSeconds(int $seconds): string
+    {
+        if ($seconds < 60) {
+            return $seconds . ' 秒';
+        }
+        if ($seconds < 3600) {
+            return (int)round($seconds / 60) . ' 分钟';
+        }
+        if ($seconds < 86400) {
+            return (int)round($seconds / 3600) . ' 小时';
+        }
+        return (int)round($seconds / 86400) . ' 天';
+    }
+
+    private static function formatAge(?int $at, ?int $now = null): string
+    {
+        if ($at === null || $at <= 0) {
+            return '—';
+        }
+        $now ??= time();
+        $diff = max(0, $now - $at);
+        if ($diff < 1) {
+            return '刚刚';
+        }
+        return self::formatDurationSeconds($diff) . '前';
+    }
+
+    private static function cacheCellText(?array $cache): string
+    {
+        if ($cache === null) {
+            return '—';
+        }
+        $bytes = (int)($cache['bytes'] ?? 0);
+        $quota = $cache['quota'] ?? null;
+        $text = self::formatBytes($bytes);
+        if ($quota !== null) {
+            $text .= ' / ' . self::formatBytes((int)$quota);
+        }
+        return $text;
     }
 }

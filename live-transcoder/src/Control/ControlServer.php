@@ -445,7 +445,7 @@ final class ControlServer
         // 新建频道时把 ID 作为人工备注写进 tvlist（`#id <id>`）：解析器不回读，
         // 权威始终是状态库；在计算 digest 之前注入，保证响应 digest 与文件一致。
         if ($previousDigest === null && preg_match('/^#id\s+\S+/m', $raw) !== 1) {
-            $lines = preg_split('/\R/', $raw) ?: [];
+            $lines = preg_split('/\r\n|\n|\r/', $raw) ?: [];
             $directive = '#id ' . $channelId;
             if (isset($lines[0]) && preg_match('/^#type\s+/', $lines[0]) === 1) {
                 array_splice($lines, 1, 0, [$directive]);
@@ -805,7 +805,7 @@ final class ControlServer
             throw new ControlError('config.not_found', "配置不存在: {$channel}", 404);
         }
         $raw = (string)file_get_contents($path);
-        $lines = preg_split('/\R/', $raw) ?: [];
+        $lines = preg_split('/\r\n|\n|\r/', $raw) ?: [];
 
         $indexes = [];
         foreach ($outputs as $output) {

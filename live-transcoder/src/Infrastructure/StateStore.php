@@ -484,6 +484,108 @@ final class StateStore
         return $stmt->fetchAll();
     }
 
+    /**
+     * T4-90：频道更新历史（轻量）。
+     *
+     * @param array{latest_seq?:?int,playlist_entries?:?int,actual_segment_duration?:?float,update_age_ms?:?int,cache_bytes?:?int,status?:string,note?:string} $data
+     */
+    public function addUpdateHistory(string $channel, int $at, string $kind, array $data = []): void
+    {
+        $stmt = $this->pdo->prepare(
+            'INSERT INTO stream_update_history
+                (channel, at, kind, latest_seq, playlist_entries, actual_segment_duration, update_age_ms, cache_bytes, status, note)
+             VALUES (:channel, :at, :kind, :seq, :entries, :duration, :age, :cache, :status, :note)'
+        );
+        $stmt->execute([
+            ':channel' => $channel,
+            ':at' => $at,
+            ':kind' => $kind,
+            ':seq' => $data['latest_seq'] ?? null,
+            ':entries' => $data['playlist_entries'] ?? null,
+            ':duration' => $data['actual_segment_duration'] ?? null,
+            ':age' => $data['update_age_ms'] ?? null,
+            ':cache' => $data['cache_bytes'] ?? null,
+            ':status' => (string)($data['status'] ?? 'unknown'),
+            ':note' => (string)($data['note'] ?? ''),
+        ]);
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    public function listUpdateHistory(string $channel, int $limit = 50, ?int $since = null, ?string $kind = null, int $offset = 0): array
+    {
+        $limit = max(1, min(500, $limit));
+        $offset = max(0, $offset);
+        $where = ['channel = :channel'];
+        $params = [':channel' => $channel];
+        if ($since !== null && $since > 0) {
+            $where[] = 'at >= :since';
+            $params[':since'] = $since;
+        }
+        if ($kind !== null && $kind !== '') {
+            $where[] = 'kind = :kind';
+            $params[':kind'] = $kind;
+        }
+        $sql = 'SELECT * FROM stream_update_history WHERE ' . implode(' AND ', $where)
+            . ' ORDER BY at DESC, id DESC LIMIT ' . $limit . ' OFFSET ' . $offset;
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->execute($params);
+        return $stmt->fetchAll();
+    }
+
+    /** T4-90：每频道保留最近 24 小时且最多 500 条（先到先删）。 */
+    public function pruneUpdateHistory(string $channel, int $retentionSeconds = 86400, int $keep = 500, ?int $now = null): int
+    {
+        $now ??= $this->now();
+        $deleted = 0;
+        if ($retentionSeconds > 0) {
+            $stmt = $this->pdo->prepare('DELETE FROM stream_update_history WHERE channel = :channel AND at < :cutoff');
+            $stmt->execute([':channel' => $channel, ':cutoff' => $now - $retentionSeconds]);
+            $deleted += $stmt->rowCount();
+        }
+        $keep = max(1, $keep);
+        $stmt = $this->pdo->prepare(
+            'DELETE FROM stream_update_history WHERE channel = :channel AND id NOT IN (
+                SELECT id FROM stream_update_history WHERE channel = :channel2 ORDER BY at DESC, id DESC LIMIT ' . $keep . '
+            )'
+        );
+        $stmt->execute([':channel' => $channel, ':channel2' => $channel]);
+        $deleted += $stmt->rowCount();
+        return $deleted;
+    }
+
+    /**
+     * @return array{retained_since:?int,count:int}
+     */
+    public function updateHistoryStats(string $channel): array
+    {
+        $stmt = $this->pdo->prepare('SELECT MIN(at) AS oldest, COUNT(*) AS total FROM stream_update_history WHERE channel = :channel');
+        $stmt->execute([':channel' => $channel]);
+        $row = $stmt->fetch();
+        return [
+            'retained_since' => ($row !== false && $row['oldest'] !== null) ? (int)$row['oldest'] : null,
+            'count' => (int)($row['total'] ?? 0),
+        ];
+    }
+
+    public function maxEventId(): int
+    {
+        $value = $this->pdo->query('SELECT MAX(id) FROM task_events')->fetchColumn();
+        return ($value === false || $value === null) ? 0 : (int)$value;
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    public function listEventsAfterId(int $afterId, int $limit = 200): array
+    {
+        $limit = max(1, min(1000, $limit));
+        $stmt = $this->pdo->prepare('SELECT * FROM task_events WHERE id > :after ORDER BY id ASC LIMIT ' . $limit);
+        $stmt->execute([':after' => $afterId]);
+        return $stmt->fetchAll();
+    }
+
     public function savePlanSnapshot(string $channel, string $digest, array $plan): void
     {
         $stmt = $this->pdo->prepare(

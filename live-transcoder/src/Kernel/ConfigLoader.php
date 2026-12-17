@@ -21,7 +21,7 @@ final class ConfigLoader
     {
         $data = [];
         $bareInputs = [];
-        $lines = preg_split('/\R/', $raw) ?: [];
+        $lines = preg_split('/\r\n|\n|\r/', $raw) ?: [];
 
         foreach ($lines as $lineNo => $line) {
             $trimmed = trim($line);
@@ -56,8 +56,11 @@ final class ConfigLoader
         }
 
         $type = isset($data['type']) && is_string($data['type']) ? $data['type'] : '';
+        // T4-85：描述仅展示与备注，不参与配置摘要判定（只改描述不触发重启）。
+        $digestData = $data;
+        unset($digestData['description']);
         $digest = hash('sha256', json_encode(
-            $this->normalize($data),
+            $this->normalize($digestData),
             JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
         ) ?: '');
 
@@ -76,6 +79,10 @@ final class ConfigLoader
 
         // 该字段的合法值是 "off"/"on"/"0" 字符串，不能按布尔值或整数解析。
         if (in_array($key, ['lifecycle.restartInterval', 'lifecycle.onDemand', 'preview.retention', 'hls.initTime', 'storage.maxAge'], true)) {
+            return $value;
+        }
+        // T4-85：描述为自由文本（即使内容是数字/布尔字样也原样保留）。
+        if ($key === 'description') {
             return $value;
         }
 

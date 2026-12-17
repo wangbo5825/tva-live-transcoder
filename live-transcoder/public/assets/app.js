@@ -668,8 +668,8 @@
     const buildRaw = () => {
       const lines = [];
       const desc = (document.getElementById("wiz-desc") || {}).value || "";
-      if (desc.trim()) lines.push("// " + desc.trim());
       lines.push("#type " + ((document.getElementById("wiz-type") || {}).value || "transcode"));
+      if (desc.trim()) lines.push("#description " + desc.trim());
       lines.push("#enabled " + ((document.getElementById("wiz-enabled") || {}).value || "false"));
       inputs.forEach((row, i) => {
         if (row.kind === "test") {
@@ -1772,6 +1772,328 @@
       if (action === "tool-probe") probe();
       else if (action === "tool-capture") capture();
     });
+  }
+
+  // T4-89：简单模式 / 高级模式（只改界面呈现；浏览器记住偏好；可随时切换、不丢配置）。
+  const applyUiMode = (mode) => {
+    const advanced = mode === "advanced";
+    document.documentElement.className = advanced ? "mode-advanced" : "mode-simple";
+    const toggle = document.querySelector('[data-action="toggle-ui-mode"]');
+    if (toggle) toggle.textContent = advanced ? "简单模式" : "高级模式";
+  };
+  try { applyUiMode(localStorage.getItem("tva_ui_mode") === "advanced" ? "advanced" : "simple"); } catch (e) { applyUiMode("simple"); }
+  document.addEventListener("click", (event) => {
+    const toggle = event.target.closest('[data-action="toggle-ui-mode"]');
+    if (!toggle) return;
+    const next = document.documentElement.classList.contains("mode-advanced") ? "simple" : "advanced";
+    try { localStorage.setItem("tva_ui_mode", next); } catch (e) { /* 隐私模式忽略 */ }
+    applyUiMode(next);
+  });
+
+  // T4-85：快速创建频道（5 项）与「展开高级配置」。
+  const quickForm = document.getElementById("quick-create-form");
+  if (quickForm) {
+    quickForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const box = document.getElementById("quick-create-result");
+      const button = quickForm.querySelector('[data-action="quick-create"]');
+      const name = String((document.getElementById("new-channel-name") || {}).value || "").trim();
+      const channelId = String((document.getElementById("new-channel-id") || {}).value || "").trim();
+      const url = String((document.getElementById("new-channel-url") || {}).value || "").trim();
+      const profile = String((document.getElementById("new-channel-profile") || {}).value || "");
+      const description = String((document.getElementById("new-channel-desc") || {}).value || "").trim();
+      if (!name) { feedback(box, "warn", "请填写频道名"); return; }
+      if (!url) { feedback(box, "warn", "请填写输入地址"); return; }
+      if (button) button.disabled = true;
+      try {
+        const { response, data } = await api("/api/v1/channels", { method: "POST", body: JSON.stringify({ name, channel_id: channelId, inputs: [{ url }], profile, description }) });
+        if (response.ok && data && data.ok) {
+          const created = data.data || {};
+          const createdName = String(created.channel || name);
+          const createdId = String(created.channel_id || channelId || "");
+          if (box) {
+            box.innerHTML = '<div class="inline-note ok"><div style="flex:1">已创建（停用）' + (createdId ? " · 频道 ID #" + escapeHtml(createdId) : "") + "</div></div>"
+              + '<div class="config-actions" style="margin-top:8px">'
+              + '<button class="btn btn-primary btn-sm" type="button" data-action="quick-start" data-channel="' + escapeHtml(createdName) + '">启动</button>'
+              + '<a class="btn btn-sm" href="' + appBase + "/channels/" + encodeURIComponent(createdName) + '/edit">进入高级配置</a>'
+              + '<a class="btn btn-sm" href="' + appBase + '/services">去服务访问发布</a>'
+              + '<a class="btn btn-sm" href="' + appBase + "/channels/" + encodeURIComponent(createdName) + '">查看频道</a>'
+              + "</div>";
+          }
+          toast("频道已创建（停用）", "ok");
+          return;
+        }
+        const errors = errorText(data);
+        feedback(box, "bad", ((data && data.message) || "创建失败") + (errors ? " — " + errors : ""));
+      } catch (e) {
+        feedback(box, "bad", "请求失败：" + e.message);
+      } finally {
+        if (button) button.disabled = false;
+      }
+    });
+    const expand = quickForm.querySelector('[data-action="quick-expand-advanced"]');
+    if (expand) {
+      expand.addEventListener("click", () => {
+        const params = new URLSearchParams();
+        params.set("advanced", "1");
+        const fieldMap = { name: "new-channel-name", channel_id: "new-channel-id", url: "new-channel-url", profile: "new-channel-profile", description: "new-channel-desc" };
+        Object.keys(fieldMap).forEach((key) => {
+          const el = document.getElementById(fieldMap[key]);
+          if (el && String(el.value || "").trim() !== "") params.set(key, String(el.value).trim());
+        });
+        window.location.href = appBase + "/channels/new?" + params.toString();
+      });
+    }
+  }
+  document.addEventListener("click", async (event) => {
+    const btn = event.target.closest('[data-action="quick-start"]');
+    if (!btn) return;
+    btn.disabled = true;
+    const name = btn.getAttribute("data-channel") || "";
+    try {
+      const { response, data } = await api(channelUrl(name) + "/actions/start", { method: "POST" });
+      if (response.ok && data && data.ok) {
+        toast("已提交启动", "ok");
+        setTimeout(() => { window.location.href = appBase + "/channels/" + encodeURIComponent(name); }, 600);
+        return;
+      }
+      toast((data && data.message) || "启动失败", "error");
+    } catch (e) {
+      toast("请求失败：" + e.message, "error");
+    }
+    btn.disabled = false;
+  });
+
+  // T4-85：频道「配置」tab 顶部快速修改（基础字段；不重置高级配置）。
+  const basicForm = document.getElementById("basic-edit-form");
+  if (basicForm) {
+    basicForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const box = document.getElementById("basic-feedback");
+      const btn = basicForm.querySelector('[data-action="basic-save"]');
+      const name = basicForm.getAttribute("data-channel") || "";
+      const digest = basicForm.getAttribute("data-digest") || "";
+      const urlEl = document.getElementById("basic-input-url");
+      const profileEl = document.getElementById("basic-profile");
+      const descEl = document.getElementById("basic-desc");
+      const body = { if_digest: digest, description: descEl ? descEl.value.trim() : "" };
+      if (urlEl && urlEl.value.trim() !== "") body.inputUrl = urlEl.value.trim();
+      if (profileEl && profileEl.value) body.profile = profileEl.value;
+      if (btn) btn.disabled = true;
+      try {
+        const { response, data } = await api(channelUrl(name) + "/basic", { method: "PATCH", body: JSON.stringify(body) });
+        if (response.ok && data && data.ok) {
+          const newDigest = String((data.data || {}).digest || "");
+          if (newDigest) {
+            basicForm.setAttribute("data-digest", newDigest);
+            const rawForm = document.getElementById("config-form");
+            if (rawForm) rawForm.setAttribute("data-digest", newDigest);
+          }
+          feedback(box, "ok", "基础字段已保存");
+          toast("已保存", "ok");
+        } else {
+          const errors = errorText(data);
+          feedback(box, "bad", ((data && data.message) || "保存失败") + (errors ? " — " + errors : ""));
+        }
+      } catch (e) {
+        feedback(box, "bad", "请求失败：" + e.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+  }
+
+  // T4-90：详情「服务基本视图」5 秒刷新（页面隐藏暂停）与更新历史按需加载/筛选。
+  const svcBox = document.getElementById("svc-basic");
+  if (svcBox) {
+    const svcChannel = svcBox.getAttribute("data-channel") || "";
+    const svcFmtBytes = (n) => {
+      n = Number(n || 0);
+      if (n < 1024) return n + " B";
+      if (n < 1048576) return (n / 1024).toFixed(1) + " KiB";
+      if (n < 1073741824) return (n / 1048576).toFixed(1) + " MiB";
+      return (n / 1073741824).toFixed(1) + " GiB";
+    };
+    const svcFmtSec = (n) => {
+      const v = Number(n || 0);
+      const t = v.toFixed(2).replace(/\.?0+$/, "");
+      return t === "" ? "0" : t;
+    };
+    const svcFmtAge = (ms) => {
+      ms = Number(ms || 0);
+      if (ms < 1000) return (Math.round(ms / 100) / 10) + " 秒";
+      const s = Math.round(ms / 1000);
+      if (s < 60) return s + " 秒";
+      if (s < 3600) return Math.round(s / 60) + " 分钟";
+      if (s < 86400) return Math.round(s / 3600) + " 小时";
+      return Math.round(s / 86400) + " 天";
+    };
+    const svcStateLabel = (s) => ({ normal: "正常", slow: "偏慢", bad: "异常", stalled: "停更", stopped: "已停止", paused: "已暂停", idle: "按需待机", unknown: "未知" }[s] || s || "未知");
+    const svcStatePill = (s) => {
+      const cls = s === "normal" ? "ok" : (s === "slow" ? "warn" : ((s === "bad" || s === "stalled") ? "bad" : "idle"));
+      return '<span class="pill ' + cls + '">' + escapeHtml(svcStateLabel(s)) + "</span>";
+    };
+    const svcKindLabel = (k) => ({ sample: "采样", segment: "切片更新", playlist: "播放列表更新", anomaly: "异常", restart: "重启", cleanup: "清理", pause: "暂停", resume: "恢复", "source.switch": "源切换" }[k] || k || "—");
+    const svcSetText = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+    const svcEventsUrl = appBase + "/channels/" + encodeURIComponent(svcChannel) + "?tab=events";
+    const svcRenderHistory = (items) => {
+      if (!Array.isArray(items) || items.length === 0) return '<div class="empty">暂无更新记录</div>';
+      const now = Date.now() / 1000;
+      let rows = "";
+      items.forEach((it) => {
+        const kind = String(it.kind || "sample");
+        const status = String(it.status || "unknown");
+        const at = Number(it.at || 0);
+        const bad = kind === "anomaly" || status === "bad" || status === "stalled";
+        const ageSec = at > 0 ? Math.max(0, now - at) : 0;
+        let noteCell = escapeHtml(it.note || "—");
+        if (kind === "anomaly") {
+          noteCell += ' <a class="btn btn-sm" href="' + svcEventsUrl + '">查看事件</a>';
+        }
+        rows += "<tr" + (bad ? ' class="row-bad"' : "") + ">"
+          + '<td class="mono">' + escapeHtml(at > 0 ? new Date(at * 1000).toLocaleString("zh-CN", { hour12: false }) : "—") + "</td>"
+          + "<td>" + escapeHtml(svcKindLabel(kind)) + "</td>"
+          + "<td>" + (it.latest_seq != null ? "#" + Number(it.latest_seq) : "—") + "</td>"
+          + "<td>" + (it.actual_segment_duration != null ? escapeHtml(svcFmtSec(it.actual_segment_duration)) + " 秒" : "—") + "</td>"
+          + "<td>" + (at > 0 ? escapeHtml(svcFmtAge(ageSec * 1000)) + "前" : "—") + "</td>"
+          + "<td>" + (it.cache_bytes != null ? escapeHtml(svcFmtBytes(it.cache_bytes)) : "—") + "</td>"
+          + "<td>" + svcStatePill(status) + "</td>"
+          + "<td>" + noteCell + "</td></tr>";
+      });
+      return '<div class="table-wrap"><table><thead><tr><th>时间</th><th>类型</th><th>最新切片</th><th>切片时长</th><th>距今</th><th>缓存</th><th>状态</th><th>备注</th></tr></thead><tbody>' + rows + "</tbody></table></div>";
+    };
+    const svcRowsHtml = (items) => {
+      if (!Array.isArray(items) || items.length === 0) return "";
+      const now = Date.now() / 1000;
+      let rows = "";
+      items.forEach((it) => {
+        const kind = String(it.kind || "sample");
+        const status = String(it.status || "unknown");
+        const at = Number(it.at || 0);
+        const bad = kind === "anomaly" || status === "bad" || status === "stalled";
+        const ageSec = at > 0 ? Math.max(0, now - at) : 0;
+        let noteCell = escapeHtml(it.note || "—");
+        if (kind === "anomaly") {
+          noteCell += ' <a class="btn btn-sm" href="' + svcEventsUrl + '">查看事件</a>';
+        }
+        rows += "<tr" + (bad ? ' class="row-bad"' : "") + ">"
+          + '<td class="mono">' + escapeHtml(at > 0 ? new Date(at * 1000).toLocaleString("zh-CN", { hour12: false }) : "—") + "</td>"
+          + "<td>" + escapeHtml(svcKindLabel(kind)) + "</td>"
+          + "<td>" + (it.latest_seq != null ? "#" + Number(it.latest_seq) : "—") + "</td>"
+          + "<td>" + (it.actual_segment_duration != null ? escapeHtml(svcFmtSec(it.actual_segment_duration)) + " 秒" : "—") + "</td>"
+          + "<td>" + (at > 0 ? escapeHtml(svcFmtAge(ageSec * 1000)) + "前" : "—") + "</td>"
+          + "<td>" + (it.cache_bytes != null ? escapeHtml(svcFmtBytes(it.cache_bytes)) : "—") + "</td>"
+          + "<td>" + svcStatePill(status) + "</td>"
+          + "<td>" + noteCell + "</td></tr>";
+      });
+      return rows;
+    };
+    let svcHistoryLimit = 10;
+    let svcHistoryOffset = 0;
+    let svcHistoryTotal = 0;
+    const svcHistoryNextBtn = document.querySelector('[data-action="svc-history-next"]');
+    const svcLoadHistory = async (limit, offset, append) => {
+      const kindEl = document.getElementById("svc-history-kind");
+      const kind = kindEl ? kindEl.value : "";
+      const listBox = document.getElementById("svc-history-list");
+      const hint = document.getElementById("svc-history-hint");
+      const off = Math.max(0, Number(offset || 0));
+      try {
+        const qs = "?limit=" + encodeURIComponent(String(limit)) + (off > 0 ? "&offset=" + encodeURIComponent(String(off)) : "") + (kind ? "&kind=" + encodeURIComponent(kind) : "");
+        const { response, data } = await api(channelUrl(svcChannel) + "/update-history" + qs);
+        if (!(response.ok && data && data.ok)) {
+          if (hint) hint.textContent = (data && data.message) || "加载失败";
+          return;
+        }
+        const d = data.data || {};
+        const items = Array.isArray(d.items) ? d.items : [];
+        svcHistoryTotal = Number(d.total || 0);
+        if (append && off > 0) {
+          svcHistoryOffset = off + items.length;
+          const tbody = listBox ? listBox.querySelector("tbody") : null;
+          if (tbody && items.length > 0) {
+            tbody.insertAdjacentHTML("beforeend", svcRowsHtml(items));
+          } else if (listBox && items.length > 0) {
+            listBox.innerHTML = svcRenderHistory(items);
+          }
+        } else {
+          svcHistoryOffset = items.length;
+          if (listBox) listBox.innerHTML = svcRenderHistory(items);
+        }
+        if (hint) hint.textContent = items.length === 0 && off === 0
+          ? "暂无更新记录"
+          : "已加载 " + svcHistoryOffset + " / " + svcHistoryTotal + " 条（保留 24 小时 / 最多 500 条）";
+        if (svcHistoryNextBtn) {
+          svcHistoryNextBtn.style.display = svcHistoryOffset > 0 && svcHistoryOffset < svcHistoryTotal ? "" : "none";
+        }
+      } catch (e) {
+        if (hint) hint.textContent = "请求失败：" + e.message;
+      }
+    };
+    const svcKindEl = document.getElementById("svc-history-kind");
+    if (svcKindEl) svcKindEl.addEventListener("change", () => svcLoadHistory(svcHistoryLimit, 0, false));
+    document.addEventListener("click", (event) => {
+      const more = event.target.closest('[data-action="svc-history-more"]');
+      if (more) {
+        svcHistoryLimit = 50;
+        more.textContent = "近 50 条";
+        svcLoadHistory(50, 0, false);
+        return;
+      }
+      const nextPage = event.target.closest('[data-action="svc-history-next"]');
+      if (nextPage) {
+        svcLoadHistory(svcHistoryLimit, svcHistoryOffset, true);
+        return;
+      }
+      const refreshHistory = event.target.closest('[data-action="svc-history-refresh"]');
+      if (refreshHistory) {
+        svcLoadHistory(svcHistoryLimit, 0, false);
+      }
+    });
+    const svcRefresh = async () => {
+      try {
+        const { response, data } = await api(channelUrl(svcChannel) + "/service-summary");
+        if (!(response.ok && data && data.ok)) return;
+        const d = data.data || {};
+        const slices = d.slices || null;
+        const cache = d.cache || null;
+        const update = d.update || null;
+        const nowMs = Date.now();
+        if (slices && slices.available) {
+          svcSetText("svc-slices-entries", String(slices.entries != null ? slices.entries : "—"));
+          svcSetText("svc-slices-duration", (slices.target_duration != null ? svcFmtSec(slices.target_duration) + " 秒" : "—") + " / " + (slices.actual_duration != null ? svcFmtSec(slices.actual_duration) + " 秒" : "—"));
+          svcSetText("svc-slices-latest", (slices.latest_seq != null ? "#" + slices.latest_seq : "—") + " · " + (slices.latest_at ? svcFmtAge(nowMs - slices.latest_at * 1000) + "前" : "—"));
+          svcSetText("svc-slices-window", slices.window_seconds != null ? svcFmtSec(slices.window_seconds) + " 秒" : "—");
+          svcSetText("svc-slices-playlist", slices.playlist_updated_at ? svcFmtAge(nowMs - slices.playlist_updated_at * 1000) + "前" : "—");
+        }
+        if (cache) {
+          let ctext = svcFmtBytes(cache.bytes || 0);
+          if (cache.quota != null) ctext += " / " + svcFmtBytes(cache.quota) + (cache.ratio != null ? " · " + (Number(cache.ratio) * 100).toFixed(1) + "%" : "");
+          svcSetText("svc-cache-bytes", ctext);
+          if (cache.kind === "memory") {
+            svcSetText("svc-cache-memory", (cache.mount || "—") + " · 总量 " + svcFmtBytes(cache.total || 0) + " · 可用 " + svcFmtBytes(cache.free || 0) + " · 本频道 " + svcFmtBytes(cache.bytes || 0));
+            const prot = document.getElementById("svc-cache-protection");
+            if (prot) {
+              const map = { ok: ["正常", "ok"], warn: ["预警（≥80%）", "warn"], high: ["清理（≥90%）", "warn"], emergency: ["暂停（≥95%）", "bad"], unknown: ["未知", "idle"] };
+              let pair = map[cache.protection] || [cache.protection || "未知", "idle"];
+              if (cache.paused) pair = ["已暂停（等待自动恢复）", "bad"];
+              prot.innerHTML = '<span class="pill ' + pair[1] + '">' + escapeHtml(pair[0]) + "</span>";
+            }
+          }
+        }
+        if (update) {
+          const st = document.getElementById("svc-update-state");
+          if (st) st.innerHTML = svcStatePill(update.state || "unknown");
+          let ageText = "—";
+          if (["stopped", "paused", "idle"].includes(update.state)) ageText = svcStateLabel(update.state);
+          else if (update.age_ms != null) ageText = svcFmtAge(update.age_ms) + "前";
+          svcSetText("svc-update-age", ageText);
+          svcSetText("svc-update-interval", update.expected_interval_ms != null ? svcFmtSec(Number(update.expected_interval_ms) / 1000) + " 秒" : "—");
+        }
+      } catch (e) { /* 轮询失败保留上次显示 */ }
+    };
+    setInterval(() => { if (!document.hidden) svcRefresh(); }, 5000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) svcRefresh(); });
   }
 
   // 监控页 10 秒自动刷新；页面隐藏时不刷新。总览/频道页保留手动刷新，避免打断筛选与输入。

@@ -13,6 +13,8 @@ final class Schema
     {
         return new ConfigSchema([
             new ConfigField('enabled', 'bool', false, false, null, null, null, null, '启用', 'general'),
+            // T4-85：可选描述（≤200 字，仅展示，不参与计划与配置摘要）。
+            new ConfigField('description', 'string', '', false, null, null, null, null, '描述', 'general'),
             new ConfigField('inputs', 'array', [], true, null, null, null, null, '输入源', 'input'),
             new ConfigField('outputs', 'array', [], true, null, null, null, null, '输出', 'output'),
             new ConfigField('execution.mode', 'enum', 'encode-unit', false, ['per-output', 'encode-unit', 'single-process'], null, null, null, '执行模式', 'output'),

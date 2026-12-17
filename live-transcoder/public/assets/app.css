@@ -293,3 +293,16 @@ textarea { min-height: 88px; resize: vertical; font-family: ui-monospace, SFMono
 .cap-badge{display:inline-block;margin-left:8px;padding:1px 6px;border-radius:10px;font-size:11px;line-height:18px;background:#fef3c7;color:#92400e;border:1px solid #fcd34d;vertical-align:middle}
 .cap-toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%) translateY(12px);max-width:520px;padding:10px 16px;border-radius:8px;background:#111827;color:#f9fafb;font-size:13px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:9999}
 .cap-toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+
+/* T4-89：简单模式（默认）/ 高级模式——只改界面呈现，不改后端、配置与校验。 */
+html.mode-simple .adv-only { display: none !important; }
+html.mode-advanced .simple-only { display: none !important; }
+html:not(.mode-advanced) .adv-only { display: none !important; }
+.mode-toggle { min-width: 84px; }
+.svc-card { margin-top: 12px; }
+.svc-card:first-child { margin-top: 0; }
+#tab-content > .adv-only { margin-top: 16px; }
+.adv-info > summary { cursor: pointer; list-style: none; margin: 0; }
+.adv-info > summary::-webkit-details-marker { display: none; }
+.adv-info[open] > summary { border-bottom: 1px solid var(--line, #e5e7eb); }
+.row-bad td { background: rgba(220, 38, 38, 0.06); }

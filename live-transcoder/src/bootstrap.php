@@ -77,6 +77,8 @@ require_once __DIR__ . '/Kernel/IncidentRecorder.php';
 require_once __DIR__ . '/Kernel/AlertEvaluator.php';
 require_once __DIR__ . '/Kernel/QualityProbe.php';
 require_once __DIR__ . '/Kernel/QualityEngine.php';
+require_once __DIR__ . '/Kernel/StreamSummary.php';
+require_once __DIR__ . '/Kernel/StreamHistoryCollector.php';
 require_once __DIR__ . '/Kernel/HostSampler.php';
 require_once __DIR__ . '/Kernel/AccessRule.php';
 require_once __DIR__ . '/Kernel/PublishRegistry.php';

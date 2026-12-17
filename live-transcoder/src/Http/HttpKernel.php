@@ -249,6 +249,16 @@ final class HttpKernel
             return;
         }
         if ($path === '/channels/new') {
+            // T4-85/T4-89：默认快速配置（5 项）；advanced=1 进入原完整向导并带入已填 5 项。
+            $advanced = in_array((string)($_GET['advanced'] ?? ''), ['1', 'true', 'yes'], true);
+            $ctx['advanced'] = $advanced;
+            $ctx['prefill'] = [
+                'name' => trim((string)($_GET['name'] ?? '')),
+                'channel_id' => strtolower(trim((string)($_GET['channel_id'] ?? ''))),
+                'url' => trim((string)($_GET['url'] ?? '')),
+                'profile' => trim((string)($_GET['profile'] ?? '')),
+                'description' => str_replace(["\r", "\n"], ' ', trim((string)($_GET['description'] ?? ''))),
+            ];
             $this->htmlResponse(View::newChannel($ctx));
             return;
         }
@@ -700,6 +710,21 @@ final class HttpKernel
             return;
         }
 
+        // T4-85：快速创建频道（5 项载荷，其余补默认；与高级配置共用校验/计划预演/预检/原子保存）。
+        if ($method === 'POST' && $path === '/api/v1/channels') {
+            $this->handleQuickCreate();
+            return;
+        }
+
+        // T4-85：编辑时快速修改基础字段（输入地址/编码配置/描述），不重置高级配置，需 if_digest。
+        if (preg_match('#^/api/v1/channels/([^/]+)/basic$#', $path, $m) === 1) {
+            if ($method !== 'PATCH') {
+                throw new HttpError(405, '请使用 PATCH');
+            }
+            $this->handleBasicPatch($this->safeName(rawurldecode($m[1])));
+            return;
+        }
+
         // T4-31/32：按当前占用集合派生频道 ID（向导「重新生成」与自动填充用，规则只在服务端）。
         if ($method === 'GET' && $path === '/api/v1/channels/id/suggest') {
             $name = (string)($_GET['channel'] ?? '');
@@ -883,7 +908,7 @@ final class HttpKernel
             return;
         }
 
-        if (preg_match('#^/api/v1/channels/([^/]+)/(plan|health|quality|events|runs|logs|previews|playlist|sources|outputs)$#', $path, $m) === 1) {
+        if (preg_match('#^/api/v1/channels/([^/]+)/(plan|health|quality|events|runs|logs|previews|playlist|sources|outputs|service-summary|update-history)$#', $path, $m) === 1) {
             if ($method !== 'GET') {
                 throw new HttpError(405, '请使用 GET');
             }
@@ -1003,7 +1028,7 @@ final class HttpKernel
     {
         $fields = [];
         $bare = 0;
-        foreach (preg_split('/\R/', $raw) ?: [] as $line) {
+        foreach (preg_split('/\r\n|\n|\r/', $raw) ?: [] as $line) {
             $trimmed = trim($line);
             if ($trimmed === '' || str_starts_with($trimmed, '//')) {
                 continue;
@@ -1138,6 +1163,35 @@ final class HttpKernel
             return;
         }
 
+        // T4-90：服务基本视图汇总（切片情况 / 缓存大小 / 更新情况）与更新历史分页/筛选。
+        if ($resource === 'service-summary') {
+            $info = $this->configInfo($name);
+            $row = $this->store->getChannel($name);
+            if (!$info['exists'] && $row === null) {
+                throw new HttpError(404, "频道不存在: {$name}");
+            }
+            $data = $this->serviceSummaryFor($name, $info, $row ?? []);
+            $this->json(['ok' => true, 'data' => $data + ['channel' => $name, 'time' => time()]]);
+            return;
+        }
+        if ($resource === 'update-history') {
+            $limit = (int)($_GET['limit'] ?? 50);
+            $offset = (int)($_GET['offset'] ?? 0);
+            $since = isset($_GET['since']) && $_GET['since'] !== '' ? (int)$_GET['since'] : null;
+            $kind = isset($_GET['kind']) && is_string($_GET['kind']) && $_GET['kind'] !== '' ? trim((string)$_GET['kind']) : null;
+            $items = $this->store->listUpdateHistory($name, $limit, $since, $kind, $offset);
+            $stats = $this->store->updateHistoryStats($name);
+            $this->json(['ok' => true, 'data' => [
+                'channel' => $name,
+                'items' => $items,
+                'retainedSince' => $stats['retained_since'] ?? (time() - 86400),
+                'total' => $stats['count'],
+                'limit' => max(1, min(500, $limit)),
+                'offset' => max(0, $offset),
+            ]]);
+            return;
+        }
+
         if ($resource === 'sources') {
             $info = $this->configInfo($name);
             $info['name'] = $name;
@@ -1206,6 +1260,9 @@ final class HttpKernel
         return [
             'channel' => $row,
             'config' => $info,
+            'description' => (string)($info['description'] ?? ''),
+            'service_summary' => $this->serviceSummaryFor($name, $info, $row),
+            'update_history' => $this->store->listUpdateHistory($name, 10),
             'lifecycle' => self::lifecycleStateFor(
                 $row,
                 (bool)($lifecycleInfo['on_demand'] ?? false),
@@ -1272,11 +1329,323 @@ final class HttpKernel
         $quality = $this->store->latestQualityByChannel();
         $channels = [];
         foreach ($this->collectChannels() as $row) {
-            $summary = $this->summary($row, $this->configInfo((string)$row['name']));
-            $summary['quality'] = $this->qualitySummary($quality[(string)$row['name']] ?? null);
+            $name = (string)$row['name'];
+            $info = $this->configInfo($name);
+            $summary = $this->summary($row, $info);
+            $summary['quality'] = $this->qualitySummary($quality[$name] ?? null);
+            // T4-89/T4-90：列表简单列（最近更新、缓存大小）与高级列（描述、重启次数、运行时长、最近事件、码率）。
+            $tasks = $this->store->listTasks($name);
+            $service = $this->serviceSummaryFor($name, $info, $row, $tasks);
+            $summary['description'] = (string)($info['description'] ?? '');
+            $summary['recent_update'] = $service['update'];
+            $summary['cache'] = $service['cache'];
+            $summary['slices'] = $service['slices'];
+            $summary['uptime_seconds'] = $this->channelUptime($tasks);
+            $restarts = 0;
+            foreach ($tasks as $task) {
+                $restarts += (int)($task['attempts'] ?? 0);
+            }
+            $summary['restarts'] = $restarts;
+            $lastEvent = $this->store->listEvents($name, 1);
+            $summary['last_event'] = $lastEvent[0] ?? null;
+            $latestHealth = $this->store->latestHealth($name);
+            $summary['bitrate_kbps'] = is_array($latestHealth) ? ($latestHealth['bitrate_kbps'] ?? null) : null;
             $channels[] = $summary;
         }
         return ['channels' => $channels];
+    }
+
+    /**
+     * T4-90：频道服务基本视图数据（切片情况 / 缓存大小 / 更新情况）。
+     *
+     * @param array<string,mixed> $info
+     * @param array<string,mixed>|null $row
+     * @param list<array<string,mixed>>|null $tasks
+     * @return array<string,mixed>
+     */
+    private function serviceSummaryFor(string $name, array $info, ?array $row = null, ?array $tasks = null): array
+    {
+        $row ??= $this->store->getChannel($name) ?? [];
+        $tasks ??= $this->store->listTasks($name);
+        $mainTask = null;
+        foreach ($tasks as $task) {
+            if ((string)($task['role'] ?? '') === 'main') {
+                $mainTask = $task;
+                break;
+            }
+        }
+        if ($mainTask === null && $tasks !== []) {
+            $mainTask = $tasks[0];
+        }
+        $configData = [];
+        if ((string)($info['raw'] ?? '') !== '') {
+            try {
+                $configData = (new \Streaming\Kernel\ConfigLoader())->loadString((string)$info['raw'], $name)->data;
+            } catch (\Throwable $e) {
+                $configData = [];
+            }
+        }
+        return \Streaming\Kernel\StreamSummary::build(
+            $configData,
+            $mainTask,
+            (string)($row['observed_state'] ?? 'STOPPED'),
+            (int)($row['storage_paused'] ?? 0) === 1
+        );
+    }
+
+    /**
+     * @param list<array<string,mixed>> $tasks
+     */
+    private function channelUptime(array $tasks): ?int
+    {
+        $best = null;
+        foreach ($tasks as $task) {
+            if (!in_array(strtoupper((string)($task['state'] ?? '')), ['RUNNING', 'STARTING', 'DEGRADED'], true)) {
+                continue;
+            }
+            $run = $this->store->latestRun((string)($task['id'] ?? ''));
+            $started = (int)($run['started_at'] ?? 0);
+            if ($started > 0) {
+                $up = max(0, time() - $started);
+                $best = $best === null ? $up : max($best, $up);
+            }
+        }
+        return $best;
+    }
+
+    /**
+     * T4-85：快速创建频道（5 项载荷）；其余全部补默认生成标准 tvlist。
+     */
+    private function handleQuickCreate(): void
+    {
+        $body = $this->jsonBody();
+        if (!is_array($body)) {
+            throw new HttpError(400, 'JSON 请求体无效');
+        }
+        $name = trim((string)($body['name'] ?? ''));
+        if ($name === '') {
+            throw new HttpError(422, '频道名必填');
+        }
+        $name = $this->safeName($name);
+        if (is_file($this->tvlistPath($name)) || $this->store->getChannel($name) !== null) {
+            throw new HttpError(422, '频道名已存在');
+        }
+        $inputs = is_array($body['inputs'] ?? null) ? $body['inputs'] : [];
+        $url = '';
+        if (isset($inputs[0]) && is_array($inputs[0]) && isset($inputs[0]['url'])) {
+            $url = trim((string)$inputs[0]['url']);
+        }
+        if ($url === '') {
+            $url = trim((string)($body['inputUrl'] ?? ($body['url'] ?? '')));
+        }
+        if ($url === '') {
+            throw new HttpError(422, '输入地址必填');
+        }
+        if (preg_match('/\s/', $url) === 1) {
+            throw new HttpError(422, '输入地址不能包含空白字符');
+        }
+        $description = str_replace(["\r", "\n"], ' ', trim((string)($body['description'] ?? '')));
+        if ($description !== '') {
+            $len = function_exists('mb_strlen') ? mb_strlen($description) : strlen($description);
+            if ($len > 200) {
+                throw new HttpError(422, '描述不能超过 200 字');
+            }
+        }
+        $profile = trim((string)($body['profile'] ?? ''));
+        if ($profile === '') {
+            $profile = $this->quickDefaultProfile();
+        }
+        $requestedId = strtolower(trim((string)($body['channel_id'] ?? '')));
+        $pathId = \Streaming\Kernel\ChannelId::isValid($requestedId)
+            ? $requestedId
+            : \Streaming\Kernel\ChannelIdResolver::suggest($this->store, $this->tvlistDir(), $name);
+        $mediaRoot = rtrim((string)($this->config['paths']['media'] ?? ''), '/\\');
+        $outDir = $mediaRoot !== '' ? $mediaRoot . '/hls/' . $pathId : '';
+        $lines = ['#type transcode', '#enabled false'];
+        if ($description !== '') {
+            $lines[] = '#description ' . $description;
+        }
+        $lines[] = '#inputs.0.url ' . $url;
+        $lines[] = '#outputs.0.name hls';
+        $lines[] = '#outputs.0.type hls';
+        $lines[] = '#outputs.0.profile ' . $profile;
+        if ($outDir !== '') {
+            $lines[] = '#outputs.0.path ' . $outDir;
+        }
+        $lines[] = '#outputs.0.segment 2';
+        $lines[] = '#outputs.0.list 6';
+        $lines[] = '#outputs.0.deleteThreshold 3';
+        $lines[] = '#hls.initTime 1s';
+        $raw = implode("\n", $lines) . "\n";
+        try {
+            $this->engine->planRaw($name, $raw, true);
+        } catch (ConfigException $e) {
+            $errors = [];
+            foreach ($e->errors as $error) {
+                $errors[] = ['field' => $error->field, 'message' => $error->message];
+            }
+            $this->json(['ok' => false, 'code' => 'config.invalid', 'message' => $e->getMessage(), 'errors' => $errors], 422);
+            return;
+        } catch (\Streaming\Kernel\PreflightException $e) {
+            $errors = [];
+            foreach ((array)$e->results as $result) {
+                if (is_array($result) && empty($result['ok'])) {
+                    $errors[] = [
+                        'field' => (string)($result['check'] ?? ''),
+                        'message' => (string)($result['message'] ?? '预检失败'),
+                    ];
+                }
+            }
+            $this->json([
+                'ok' => false,
+                'code' => 'preflight.failed',
+                'message' => '预检失败，未创建频道；请检查输入地址或输出目录，或进入高级配置',
+                'errors' => $errors,
+            ], 422);
+            return;
+        } catch (\Throwable $e) {
+            $this->json(['ok' => false, 'code' => 'config.invalid', 'message' => $e->getMessage()], 422);
+            return;
+        }
+        $response = $this->forward('config.save', [
+            'channel' => $name,
+            'raw' => $raw,
+            ApiKeys::IF_DIGEST => '',
+            'force' => false,
+            'channel_id' => $requestedId,
+        ]);
+        if (($response['ok'] ?? false) === true && is_array($response['data'] ?? null)) {
+            // T4-85：快速创建返回频道摘要（channel_id / description / digest）。
+            $response['data']['description'] = $description;
+        }
+        $this->respondControl($response);
+    }
+
+    /**
+     * T4-85：快速修改基础字段（输入地址/编码配置/描述）；只改基础字段，其余行原样保留；必须带正确 if_digest。
+     */
+    private function handleBasicPatch(string $name): void
+    {
+        $info = $this->configInfo($name);
+        if (!$info['exists']) {
+            throw new HttpError(404, "配置不存在: {$name}");
+        }
+        $body = $this->jsonBody();
+        $ifDigest = trim((string)($body[ApiKeys::IF_DIGEST] ?? ''));
+        $current = (string)($info['digest'] ?? '');
+        if ($ifDigest === '' || $current === '' || !hash_equals($current, $ifDigest)) {
+            throw new HttpError(409, '配置已被外部修改，请刷新后再保存');
+        }
+        $raw = (string)$info['raw'];
+        $changes = [];
+        if (array_key_exists('inputUrl', $body)) {
+            $url = trim((string)$body['inputUrl']);
+            if ($url === '' || preg_match('/\s/', $url) === 1) {
+                throw new HttpError(422, '输入地址不能为空且不能包含空白字符');
+            }
+            $changes['inputUrl'] = $url;
+        }
+        if (array_key_exists('profile', $body)) {
+            $profile = trim((string)$body['profile']);
+            if ($profile === '') {
+                throw new HttpError(422, '编码配置不能为空');
+            }
+            $changes['profile'] = $profile;
+        }
+        if (array_key_exists('description', $body)) {
+            $description = str_replace(["\r", "\n"], ' ', trim((string)$body['description']));
+            $len = function_exists('mb_strlen') ? mb_strlen($description) : strlen($description);
+            if ($len > 200) {
+                throw new HttpError(422, '描述不能超过 200 字');
+            }
+            $changes['description'] = $description;
+        }
+        if ($changes === []) {
+            throw new HttpError(422, '没有可修改的字段');
+        }
+        $lines = preg_split('/\r\n|\n|\r/', $raw) ?: [];
+        $replaceLine = static function (array $lines, string $prefix, string $newLine): array {
+            foreach ($lines as $i => $line) {
+                if (str_starts_with(trim($line), $prefix)) {
+                    $lines[$i] = $newLine;
+                    return [$lines, true];
+                }
+            }
+            return [$lines, false];
+        };
+        if (isset($changes['inputUrl'])) {
+            [$lines, $found] = $replaceLine($lines, '#inputs.0.url ', '#inputs.0.url ' . $changes['inputUrl']);
+            if (!$found) {
+                $replaced = false;
+                foreach ($lines as $i => $line) {
+                    $trimmed = trim($line);
+                    if ($trimmed !== '' && !str_starts_with($trimmed, '#') && !str_starts_with($trimmed, '//')) {
+                        $lines[$i] = $changes['inputUrl'];
+                        $replaced = true;
+                        break;
+                    }
+                }
+                if (!$replaced) {
+                    $lines[] = '#inputs.0.url ' . $changes['inputUrl'];
+                }
+            }
+        }
+        if (isset($changes['profile'])) {
+            $profileIndex = 0;
+            foreach ($lines as $line) {
+                if (preg_match('/^#outputs\.(\d+)\.type\s+(hls|dash)\s*$/i', trim($line), $m) === 1) {
+                    $profileIndex = (int)$m[1];
+                    break;
+                }
+            }
+            $prefix = '#outputs.' . $profileIndex . '.profile ';
+            [$lines, $found] = $replaceLine($lines, $prefix, $prefix . $changes['profile']);
+            if (!$found) {
+                $lines[] = $prefix . $changes['profile'];
+            }
+        }
+        if (isset($changes['description'])) {
+            if ($changes['description'] === '') {
+                $lines = array_values(array_filter($lines, static fn (string $line): bool => !str_starts_with(trim($line), '#description ')));
+            } else {
+                [$lines, $found] = $replaceLine($lines, '#description ', '#description ' . $changes['description']);
+                if (!$found) {
+                    array_splice($lines, 1, 0, ['#description ' . $changes['description']]);
+                }
+            }
+        }
+        $newRaw = implode("\n", $lines) . (str_ends_with($raw, "\n") ? "\n" : '');
+        $response = $this->forward('config.save', [
+            'channel' => $name,
+            'raw' => $newRaw,
+            ApiKeys::IF_DIGEST => $ifDigest,
+            'force' => false,
+            'channel_id' => '',
+        ]);
+        if (($response['ok'] ?? false) === true && is_array($response['data'] ?? null)) {
+            $response['data']['description'] = $changes['description'] ?? (string)($this->configInfo($name)['description'] ?? '');
+        }
+        $this->respondControl($response);
+    }
+
+    /** 快速配置默认编码参数：优先 h264-720，其次 h264-360，否则第一个可用参数。 */
+    private function quickDefaultProfile(): string
+    {
+        $names = [];
+        try {
+            $registry = new \Streaming\Infrastructure\ProfileRegistry((string)($this->config['paths']['encoding_params'] ?? ''));
+            foreach ($registry->all() as $item) {
+                $names[] = (string)($item['name'] ?? '');
+            }
+        } catch (\Throwable $e) {
+            $names = [];
+        }
+        foreach (['h264-720', 'h264-360'] as $candidate) {
+            if (in_array($candidate, $names, true)) {
+                return $candidate;
+            }
+        }
+        return $names[0] ?? 'h264-720';
     }
 
     /**
@@ -1853,6 +2222,7 @@ final class HttpKernel
             'digest' => (string)($row['digest'] ?? ($info['digest'] ?? '')),
             'source' => $source,
             'outputs' => $outputs,
+            'description' => (string)($info['description'] ?? ''),
             'updated_at' => (int)($row['updated_at'] ?? 0),
         ];
     }
@@ -1873,6 +2243,7 @@ final class HttpKernel
                 'inputs' => [],
                 'outputs' => [],
                 'lifecycle' => ['on_demand' => false, 'idle_timeout' => \Streaming\Kernel\Lifecycle::DEFAULT_IDLE_TIMEOUT],
+                'description' => '',
                 'error' => null,
             ];
         }
@@ -1894,6 +2265,7 @@ final class HttpKernel
                     'on_demand' => \Streaming\Kernel\Lifecycle::onDemand($config),
                     'idle_timeout' => \Streaming\Kernel\Lifecycle::idleTimeoutSeconds($config),
                 ],
+                'description' => (string)$config->get('description', ''),
                 'error' => null,
             ];
         } catch (\Throwable $e) {
@@ -1906,6 +2278,7 @@ final class HttpKernel
                 'inputs' => [],
                 'outputs' => [],
                 'lifecycle' => ['on_demand' => false, 'idle_timeout' => \Streaming\Kernel\Lifecycle::DEFAULT_IDLE_TIMEOUT],
+                'description' => '',
                 'error' => $e->getMessage(),
             ];
         }

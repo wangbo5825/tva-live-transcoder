@@ -123,7 +123,7 @@ $scheduler->every('storage.hot', 5, static function () use ($cleanup, $superviso
 // 各频道是否清理由 preview.retention 决定，off/0 不清理）。启动后先跑一次，再按间隔周期跑。
 $sweepSeconds = \Streaming\Infrastructure\CleanupManager::sweepIntervalSeconds($config);
 $cleanupInterval = $sweepSeconds > 0 ? $sweepSeconds : 300;
-$scheduler->every('cleanup.segments', $cleanupInterval, static function () use ($cleanup, $log, $sweepSeconds): void {
+$scheduler->every('cleanup.segments', $cleanupInterval, static function () use ($cleanup, $log, $sweepSeconds, $store): void {
     if ($sweepSeconds > 0) {
         $result = $cleanup->sweepSegments();
         if (((int)($result['deleted'] ?? 0)) > 0) {
@@ -133,6 +133,19 @@ $scheduler->every('cleanup.segments', $cleanupInterval, static function () use (
     $previews = $cleanup->sweepPreviews();
     if (((int)($previews['deleted'] ?? 0)) > 0) {
         $log('info', 'storage.preview_sweep ' . (string)json_encode($previews, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+    }
+    // T4-90：更新历史每频道保留 24h/500 条，随周期清理一并修剪（跨频道互不影响）。
+    foreach ($store->listChannels() as $historyChannel) {
+        $store->pruneUpdateHistory((string)($historyChannel['name'] ?? ''), 86400, 500);
+    }
+}, true);
+// T4-90：频道更新历史采集（5s）：切片/播放列表更新合并写一条，停更/异常 10s 采样，事件流映射重启/清理/暂停恢复/源切换。
+$historyCollector = new \Streaming\Kernel\StreamHistoryCollector($store, new ConfigLoader(), $config['paths']['tvlist']);
+$scheduler->every('history.collect', 5, static function () use ($historyCollector, $log): void {
+    try {
+        $historyCollector->collect();
+    } catch (\Throwable $e) {
+        $log('warn', 'history.collect failed: ' . $e->getMessage());
     }
 }, true);
 // T3-02/T3-06：源池体检——非当前源在预算内探测，状态变化写事件（不切换，切换由 reconcile 决策）。

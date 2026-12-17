@@ -107,6 +107,15 @@ final class Plugin implements PluginInterface
         // T4-46/W70：存储类型（disk/tmpfs）、根目录、配额与保留期；tmpfs 必须设置 maxBytes>0。
         $storage = $this->normalizeStorageOptions($config, $context, $errors, $warnings);
 
+        // T4-85：描述仅展示与备注（≤200 字），不参与计划与配置摘要。
+        $description = (string)$config->get('description', '');
+        if ($description !== '') {
+            $descLen = function_exists('mb_strlen') ? mb_strlen($description) : strlen($description);
+            if ($descLen > 200) {
+                $errors[] = 'description 不能超过 200 字';
+            }
+        }
+
         // T4-35：文件型输出默认落到发布根目录（tmpfs 时优先 storage.root），目录名用频道 ID；T4-36 极简模式补默认切片参数。
         $mediaRoot = rtrim((string)($context->paths['media'] ?? ''), '/\\');
         $pathBase = $storage['root'] !== '' ? rtrim((string)$storage['root'], '/\\') : $mediaRoot;
