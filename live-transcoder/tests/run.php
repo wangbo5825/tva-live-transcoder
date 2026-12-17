@@ -4678,6 +4678,10 @@ TV;
         str_contains($verifySh, 'bin/recorderctl') && str_contains($verifySh, 'CLI_REL_SET'),
         'w41 verify detects subsystem CLI'
     );
+    // 录制子系统：verify CLI 候选含 bin/tvarec，init-dirs 创建 var/recordings。
+    check(str_contains($verifySh, 'bin/tvarec'), 'verify CLI candidates include tvarec');
+    $initDirsSh = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/init-dirs.sh');
+    check(str_contains($initDirsSh, 'var/recordings'), 'init-dirs creates var/recordings for recorder');
 
     // W45：upgrade.sh 支持多子系统（状态库 / 配置目录与扩展名 / 未知子系统不默认 transcoder）。
     $upgradeSh2 = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/upgrade.sh');

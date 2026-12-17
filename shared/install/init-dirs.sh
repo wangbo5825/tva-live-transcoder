@@ -102,11 +102,14 @@ for entry in "${DIRS_MODE[@]}"; do
   fi
 done
 
-# var 下的子目录：state / log / media / run
+# var 下的子目录：state / log / media / run（录制子系统另有 recordings）
 if [ "$CHECK" -eq 1 ]; then
   for sub in state log media run; do
     [ -d "$PREFIX/var/$sub" ] && echo "  [OK]   var/$sub" || { echo "  [FAIL] var/$sub 不存在"; FAIL=1; }
   done
+  if [ "$SUBSYSTEM" = "live-recorder" ] || [ "$SUBSYSTEM" = "recorder" ]; then
+    [ -d "$PREFIX/var/recordings" ] && echo "  [OK]   var/recordings" || { echo "  [FAIL] var/recordings 不存在"; FAIL=1; }
+  fi
 else
   for sub in state log media run; do
     d="$PREFIX/var/$sub"
@@ -114,6 +117,12 @@ else
       mkdir -p "$d" && chmod 0700 "$d" && to_root "$d" && CHANGED=$((CHANGED+1)) && echo "  [NEW]  var/$sub"
     fi
   done
+  if [ "$SUBSYSTEM" = "live-recorder" ] || [ "$SUBSYSTEM" = "recorder" ]; then
+    d="$PREFIX/var/recordings"
+    if [ ! -d "$d" ]; then
+      mkdir -p "$d" && chmod 0700 "$d" && to_root "$d" && CHANGED=$((CHANGED+1)) && echo "  [NEW]  var/recordings"
+    fi
+  fi
 fi
 
 # API 令牌（T4-50b）：live-transcoder 首次安装生成随机令牌；已存在不覆盖，避免升级换 token。

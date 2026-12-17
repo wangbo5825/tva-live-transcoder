@@ -47,7 +47,7 @@ done
 
 # 子系统的运维 CLI 名称不同（转码 bin/tvatask）：未显式给 --cli 时按实际文件探测。
 if [ "$CLI_REL_SET" -eq 0 ] && [ ! -f "$PREFIX/$CLI_REL" ]; then
-  for candidate in bin/tvatask bin/recordertask bin/recorderctl bin/recorder bin/live-recorder; do
+  for candidate in bin/tvatask bin/tvarec bin/recordertask bin/recorderctl bin/recorder bin/live-recorder; do
     if [ -f "$PREFIX/$candidate" ]; then
       CLI_REL="$candidate"
       break
