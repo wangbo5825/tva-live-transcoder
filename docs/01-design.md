@@ -161,7 +161,7 @@
 | 发布 | `publish.apply_failed` | 回滚旧规则，保留错误 |
 
 - 所有错误必须落事件或日志，禁止只返回空响应。
-- 对外响应不含堆栈、绝对路径、SQL/表名、组件版本；管理端错误页只给原因与错误码，详细信息只进日志。
+- 对外响应不含堆栈、绝对路径、SQL/表名、组件版本；管理端错误页只给原因与错误码，详细信息只进日志。**唯一例外**：高级模式「运行输出」诊断接口/视图可返回并显示本次运行的服务器日志文件位置（T4-77，未实现）。
 - 可重试错误带 `retryable=true` 与建议等待时间；不可重试错误带修复建议。
 - HTTP 状态码只表达协议语义，具体原因在 `code` 与事件中。
 
@@ -1214,15 +1214,17 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 
 - 路径：`var/log/instances/<channel>/<role>.<instanceId>.log`。
 - 捕获：ffmpeg 的 stdout/stderr 全部重定向到实例日志（`ProcessBackend` 已实现），不遗漏错误输出。
-- **ffmpeg 日志级别**：默认 `-loglevel warning`；排障时临时提高，不长期开 `debug`。**实现口径（T4-76，`3dc8296`，已验证）**：运行设置键为 `log_ffmpeg_level`（五档 `error/warning/info/verbose/debug`，默认 `warning`），经 `RuntimeContext::logFfmpegLevel` 注入 argv；**当前只有全局设置，按频道单独设级别未实现**；预览图进程固定 `error`；`info` 及以上保留 `Input #0` 输入流分析与每秒统计，可用于判断节目源状态。
+- **ffmpeg 日志级别与完整输出记录**：0.6.3 默认 `-loglevel warning`、运行设置 `log_ffmpeg_level` 五档（`error/warning/info/verbose/debug`）只全局可改（T4-76，`3dc8296`，已验证）；`info` 及以上保留 `Input #0` 输入流分析与每秒统计；预览图进程固定 `error`。**新设计（T4-77 起，未实现，2026-12-18 按用户要求调整）**：①级别扩展为 `error/warning/info/verbose/debug/trace`（`trace` 为最高程度），默认由 `warning` 调为 `info`；②新增全局 `log_ffmpeg_full`（默认 `true`）与频道级覆盖 `#log.ffmpegLevel`（`inherit` 或具体级别）、`#log.fullOutput`（`inherit`/`true`/`false`）；③`fullOutput=true` 时每个运行把 stdout/stderr **原始全量**写入独立日志文件，**不截断、不抽样**，不传 `-hide_banner`/`-nostats` 等抑制输出的参数（进度统计保留），`-loglevel` 按所选级别；④每次运行记录最终执行的完整命令（`task_runs.argv`）与日志文件路径（`task_runs.log_path`），日志同目录写脱敏后的 `<日志文件>.cmd` 命令文本；⑤系统设置/高级模式可修改这些设置，按频道改动触发现有滚动重启、重启后生效。
 - 轮转：大小 + 保留数 + 压缩；写入与轮转命名一致；默认保留 7 天、单频道 ≤500MB。
 - 日志元数据（实例、起止、退出码）写入 `task_runs`，UI 可按频道/实例检索。
-- **运行诊断数据（规划，未实现；T4-77~T4-79）**：排障需要查「本次运行的实际完整指令、完整输出、退出原因」：
-  - **完整指令**：`task_runs.argv` 记录启动实例前由运行时渲染后的最终 argv（JSON 数组；**不是** `argv_digest` 也不是模板）；升级前的历史运行该列为空 → 接口标 `argv_recorded=false`，页面说明未记录，**不得用 `plan_snapshots` 当前计划冒充历史指令**；前端口径见 03 §5.4.1。
-  - **完整输出**：实例日志文件即 stdout/stderr 全量（`LogManager` 写入）；新增只读分块读取：按字节 `offset`/`limit` 返回 chunk 及 `next_offset`/`total_bytes`，另给总行数与时间范围；大日志不整文件载入；运行中可读已写入部分；日志按保留策略清理后返回明确标记，不返回旧内容或假数据。
-  - **退出原因**：组合 `task_runs.exit_code/exit_signal/state` + `exit_reason`（或用最近 `task_events` 的 `reason` 兜底）+ 任务级 `attempts/next_attempt_at/quarantined` + `incident_logs` 首尾快照；无原因记录时显式「无具体原因记录」；正常计划内停止不算异常退出。接口与页面不返回 `log_path` 绝对路径；退出码/信号/原因码只在该诊断视图内呈现。
-  - **脱敏与保留**：argv、完整输出、下载与错误详情共用现有脱敏规则（URL 口令、`token=`/`password=` 等）；掩码后保留参数结构。argv 与运行记录、日志同一保留/清理周期，清理后条目仍可显示历史元数据但标 `log_available=false`。
-  - **接口**：`GET /api/v1/channels/{name}/runs` 补 `has_argv`/`exit_reason`；新增 `GET /api/v1/channels/{name}/runs/{run_id}`（单次运行详情：argv、退出原因、日志元数据）、`GET /api/v1/channels/{name}/runs/{run_id}/log?offset=&limit=`（分块全文，`download=1` 下载）、`GET /api/v1/channels/{name}/exit-summary`（最近一次异常退出摘要，正常停止返回空）。
+- **运行诊断数据与完整输出（规划，未实现；T4-77~T4-79；需求调整 2026-12-18）**：高级模式的常用功能，用于分析流异常，用户需能获得**实际执行的完整命令**与**完整输出日志**，并能在服务器上找到对应文件：
+  - **完整指令**：`task_runs.argv` 记录启动实例前由运行时渲染后的最终 argv（JSON 数组；**不是** `argv_digest` 也不是模板），包含最终 `-loglevel` 与其他已解析参数、实际执行路径；同时在该次日志同目录写脱敏后的 `<日志文件>.cmd`（0600，清理时随日志一起删）。升级前的历史运行该列为空 → 接口标 `argv_recorded=false`，页面说明未记录，**不得用 `plan_snapshots` 当前计划冒充历史指令**。
+  - **完整输出**：`fullOutput=true` 的实例日志文件即 stdout/stderr **原始全量**（`ProcessBackend` 直接重定向写入，不截断/不抽样）；`fullOutput=false` 时仍写普通实例日志，但不保证完整。新增只读分块读取（`offset`/`limit` 的 `next_offset`/`total_bytes`、总行数、时间范围）；大日志不整文件载入；运行中可读已写入部分；日志按保留策略清理后返回明确标记，不返回旧内容或假数据。
+  - **输出记录设置**：全局 `log_ffmpeg_level`（`error/warning/info/verbose/debug/trace`，默认 `info`）与 `log_ffmpeg_full`（默认 `true`）；频道级 `#log.ffmpegLevel`（`inherit` 或具体级别）、`#log.fullOutput`（`inherit`/`true`/`false`）。按频道设置改动使配置摘要变化，触发既有滚动重启，下次运行生效；`trace` 输出量很大，界面明确提示磁盘占用。
+  - **文件位置**：每次运行的 `task_runs.log_path` 记录实际日志文件位置；`runs/{run_id}` 返回日志文件路径（服务器上的位置）、级别、是否完整输出。该绝对路径**仅在高级模式「运行输出」诊断视图及其接口中提供**，其他页面/概览/列表/健康/监控不显示。
+  - **退出原因**：组合 `task_runs.exit_code/exit_signal/state` + `exit_reason`（或用最近 `task_events` 的 `reason` 兜底）+ 任务级 `attempts/next_attempt_at/quarantined` + `incident_logs` 首尾快照；无原因记录时显式「无具体原因记录」；正常计划内停止不算异常退出。退出码/信号/原因码只在该诊断视图内呈现。
+  - **脱敏与保留**：argv、`<日志文件>.cmd`、完整输出、下载与错误详情共用现有脱敏规则（URL 口令、`token=`/`password=` 等）；掩码后保留参数结构；磁盘上的原始实例日志不改写（供本机分析），接口与页面输出统一脱敏。日志保留沿用 `log_keep_days`（默认 7 天）与 `log_max_bytes_per_channel`（默认 500MB）；清理按最旧优先，**不删运行中的日志**，最新一次完成运行与最近一次异常运行的完整日志在保留天数内优先保留（容量上限过小时页面提示调大，不静默截断当前文件）；argv 与侧写命令随运行/日志一同清理，清理后条目仍可显示历史元数据但标 `log_available=false`。
+  - **接口**：`GET /api/v1/channels/{name}/runs` 补 `has_argv`/`exit_reason`/`log_available`/`log_bytes`；新增 `GET /api/v1/channels/{name}/runs/{run_id}`（单次运行详情：脱敏 argv、退出原因、日志元数据与服务器日志文件路径、级别、是否完整输出）、`GET /api/v1/channels/{name}/runs/{run_id}/log?offset=&limit=`（分块全文，`download=1` 下载脱敏全文）、`GET /api/v1/channels/{name}/exit-summary`（最近一次异常退出摘要，正常停止返回空）；设置沿用 `POST /api/v1/system/settings`（`log_ffmpeg_level`/`log_ffmpeg_full`）与频道配置保存（`log.ffmpegLevel`/`log.fullOutput`）。
 
 **故障日志快照（incident）**：每次异常必须留下“最初的记录 + 最后面的记录”，避免日志被轮转/覆盖后失去现场。
 
@@ -1549,7 +1551,8 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 | `health.quality.recoverBelow` | 2.25 / 1.5 / 0.8 | 逐级恢复下界（critical→bad / bad→warn / warn→ok） |
 | `health.quality.upgradeAfter` / `recoverAfter` | 3 / 2 | 连续 N 次升级/恢复 |
 | `health.aggregate.windows` / `retention` | `1m,1h` / `7d,90d` | 长期历史桶与保留 |
-| `log.ffmpegLevel` | `warning` | error/warning/info/verbose/debug |
+| `log.ffmpegLevel` | `warning`（0.6.3 现状；**T4-77 规划改为 `info`**） | 全局：`error/warning/info/verbose/debug/trace`（`trace` 最高程度）；频道级 `#log.ffmpegLevel`：`inherit` 或具体级别 |
+| `log.fullOutput` | 0.6.3 无此开关（始终写实例日志）；**T4-77 规划默认 `true`** | 全局 `log_ffmpeg_full` / 频道级 `#log.fullOutput`（`inherit`/`true`/`false`）；`true`=原始 stdout/stderr 全量保存、不截断不抽样、不传 `-hide_banner`/`-nostats`；`false`=普通实例日志（允许裁剪，不保证完整） |
 | `log.incidentHeadLines` / `incidentTailLines` | 50 / 200 | 故障快照首尾行数；单条 ≤64KB |
 | `log.incidentKeep` | 50 条 / 30d | 每频道快照保留 |
 | `failover.failbackSuppress` / `probeTimeout` / `rwTimeout` | 600s / 1s / 5s | |
@@ -1684,9 +1687,11 @@ CREATE TABLE task_runs (
     exit_code       INTEGER,
     exit_signal     INTEGER,
     argv_digest     TEXT,
-    argv            TEXT,             -- 规划（未实现，T4-77）：本次运行渲染后的最终 argv，JSON 数组；返回前脱敏
+    argv            TEXT,             -- 规划（未实现，T4-77）：本次运行渲染后的最终 argv，JSON 数组；返回前脱敏；同目录写 <日志文件>.cmd
     exit_reason     TEXT,             -- 规划（未实现，T4-77）：本次退出原因码（如 task.exited/spawn.failed/preflight.failed/task.stopped），缺失时关联 task_events
-    log_path        TEXT
+    log_path        TEXT,             -- 本次实例日志文件（服务器位置；高级模式「运行输出」诊断视图/接口返回）
+    log_level       TEXT,             -- 规划（未实现，T4-77）：本次运行实际使用的日志级别（error..trace）
+    log_full        INTEGER           -- 规划（未实现，T4-77）：本次运行是否完整输出（1/0）
 );
 
 CREATE TABLE task_events (
@@ -1871,8 +1876,8 @@ transcoderd run [--interval=1000]
 | GET | `/api/v1/channels/{name}/quality` | 深度质量检查结果与最近样本 |
 | GET | `/api/v1/channels/{name}/previews` | 预览图列表（时间、尺寸、URL） |
 | POST | `/api/v1/channels/{name}/actions/quality-check` | 手动触发一次质量检查 |
-| GET | `/api/v1/channels/{name}/runs` | 实例列表（规划未实现：含 `has_argv`/`exit_reason`） |
-| GET | `/api/v1/channels/{name}/runs/{run_id}` | 单次运行详情（规划，未实现，T4-77）：脱敏后完整 argv、退出原因、日志元数据（总字节/行数/可用性/运行中） |
+| GET | `/api/v1/channels/{name}/runs` | 实例列表（规划未实现：含 `has_argv`/`exit_reason`/`log_available`/`log_bytes`） |
+| GET | `/api/v1/channels/{name}/runs/{run_id}` | 单次运行详情（规划，未实现，T4-77）：脱敏后完整 argv、退出原因、日志元数据（总字节/行数/可用性/运行中、级别、是否完整输出、服务器日志文件路径） |
 | GET | `/api/v1/channels/{name}/runs/{run_id}/log?offset=&limit=` | 完整输出分块读取（规划，未实现，T4-77）；`download=1` 下载，均走脱敏 |
 | GET | `/api/v1/channels/{name}/exit-summary` | 最近一次异常退出摘要（规划，未实现，T4-77）；正常停止返回空 |
 | POST | `/api/v1/channels` | 新建（默认停用）；**已实现（未发版），`a245f77`（T4-85）**：支持快速载荷（`name` 必填；`channel_id?`、`inputs[0].url`、`profile?`、`description?`，其余取默认） |
@@ -1880,7 +1885,7 @@ transcoderd run [--interval=1000]
 | PUT | `/api/v1/channels/{name}` | 编辑；必须带 `if_digest`，冲突返回 409 |
 | DELETE | `/api/v1/channels/{name}` | REMOVED → 等待停止 → 归档 → 清源池 |
 | POST | `/api/v1/channels/{name}/actions/enable\|disable\|restart\|duplicate` | 控制动作 |
-| GET | `/api/v1/channels/{name}/logs` | 日志尾部（完整输出见 `runs/{run_id}/log`，规划未实现） |
+| GET | `/api/v1/channels/{name}/logs` | 日志尾部（完整输出见 `runs/{run_id}/log` 与高级模式「运行输出」，规划未实现） |
 | GET | `/api/v1/events` | 全局事件（支持 type/channel/since） |
 | GET/POST | `/api/v1/profiles` | 编码参数列表/新建 |
 | GET/POST | `/api/v1/profiles/{name}/versions` | 版本列表/新增版本 |
