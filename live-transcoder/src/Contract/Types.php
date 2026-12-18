@@ -171,6 +171,8 @@ final class RuntimeContext
         public readonly string $logFfmpegLevel = self::DEFAULT_FFMPEG_LOG_LEVEL,
         /** 子系统自身的 PHP 解释器（批处理脚本如 bin/tva-sprite 用；空表示未知）。 */
         public readonly string $php = '',
+        /** T4-80~T4-82：全局 storage 配置（tmpfs.serviceRoot/preferMount、memorySweepSeconds/memoryHotInterval）。 */
+        public readonly array $storage = [],
     ) {}
 }
 

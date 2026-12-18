@@ -499,6 +499,30 @@ final class View
         }
         $prefillDesc = (string)($prefill['description'] ?? '');
         $advanced = (bool)($ctx['advanced'] ?? false);
+        // T4-81：有可用内存盘时新配置默认输出存储为 memory（deleteThreshold 1）；否则磁盘并提示。
+        $tmpfs = is_array($ctx['tmpfs'] ?? null) ? $ctx['tmpfs'] : [];
+        $tmpfsDefaultMount = (string)($tmpfs['default'] ?? '');
+        $tmpfsDefaultFree = 0;
+        foreach ((array)($tmpfs['mounts'] ?? []) as $entry) {
+            if (is_array($entry) && (string)($entry['mount'] ?? '') === $tmpfsDefaultMount) {
+                $tmpfsDefaultFree = (int)($entry['free'] ?? 0);
+                break;
+            }
+        }
+        $tmpfsDefaultQuota = 0;
+        if ($tmpfsDefaultMount !== '') {
+            $tmpfsDefaultQuota = (int)min(1073741824, floor($tmpfsDefaultFree * 0.5));
+            $tmpfsDefaultQuota = max(min($tmpfsDefaultQuota, (int)floor($tmpfsDefaultFree * 0.8)), min(16777216, (int)floor($tmpfsDefaultFree * 0.8)));
+        }
+        $useMemoryDefault = $tmpfsDefaultMount !== '';
+        $serviceRoot = (string)($tmpfs['serviceRoot'] ?? 'streaming2026/live-transcoder');
+        $quickStorageHint = $useMemoryDefault
+            ? '默认输出存储：内存盘（挂载点 ' . self::e($tmpfsDefaultMount) . '，可用 '
+                . self::e(\Streaming\Infrastructure\StorageGuard::formatBytes($tmpfsDefaultFree)) . '，默认配额 '
+                . self::e(\Streaming\Infrastructure\StorageGuard::formatBytes($tmpfsDefaultQuota))
+                . '）；停止或删除频道会清空内存输出；需要磁盘或调整配额请展开高级配置'
+            : '默认输出存储：磁盘（当前未检测到可用内存盘'
+                . (((string)($tmpfs['hint'] ?? '')) !== '' ? '；' . self::e((string)$tmpfs['hint']) : '') . '）';
 
         if ($advanced) {
             // T4-85/T4-89：展开高级配置（原完整步骤向导），带入已填的 5 项。
@@ -506,16 +530,28 @@ final class View
                 'channel' => $prefillName, 'type' => 'transcode', 'enabled' => 'false', 'desc' => $prefillDesc,
                 'channel_id' => $prefillId,
                 'inputs' => [['url' => $prefillUrl !== '' ? $prefillUrl : 'rtsp://127.0.0.1/live/new-channel', 'proto' => 'auto', 'priority' => '10']],
-                'outputs' => [['name' => 'hls', 'type' => 'hls', 'profile' => $prefillProfile,
-                    'target' => $defaultTarget, 'segment' => '2', 'list' => '6', 'deleteThreshold' => '3']],
-                // W70/T4-46：存储类型与内存盘配额/保留期/根目录（默认磁盘，行为不变）。
-                'storage' => ['type' => 'disk', 'root' => '', 'maxBytes' => '', 'maxAge' => '0'],
+                'outputs' => [[
+                    'name' => 'hls', 'type' => 'hls', 'profile' => $prefillProfile,
+                    'target' => $useMemoryDefault ? '' : $defaultTarget, 'segment' => '2', 'list' => '6',
+                    'deleteThreshold' => $useMemoryDefault ? '1' : '3',
+                    'storageMode' => $useMemoryDefault ? 'memory' : 'disk',
+                    'storageMount' => $useMemoryDefault ? $tmpfsDefaultMount : '',
+                    'storageRoot' => '',
+                ]],
+                // W70/T4-46：存储类型与内存盘配额/保留期/根目录（新配置默认 disk/无 type；内存输出用配额）。
+                'storage' => [
+                    'type' => 'disk', 'root' => '',
+                    'maxBytes' => $useMemoryDefault ? (string)$tmpfsDefaultQuota : '',
+                    'maxAge' => $useMemoryDefault ? '10m' : '0',
+                ],
             ];
             $template = "#type transcode\n#enabled false\n"
                 . ($prefillDesc !== '' ? "#description {$prefillDesc}\n" : '')
                 . '#inputs.0.url ' . ($prefillUrl !== '' ? $prefillUrl : 'rtsp://127.0.0.1/live/new-channel') . "\n"
                 . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile " . $prefillProfile . "\n"
-                . ($defaultTarget !== '' ? "#outputs.0.path {$defaultTarget}\n" : '');
+                . ($useMemoryDefault
+                    ? "#outputs.0.storage.mode memory\n#outputs.0.storage.mount {$tmpfsDefaultMount}\n#storage.maxBytes {$tmpfsDefaultQuota}\n#storage.maxAge 10m\n#outputs.0.deleteThreshold 1\n"
+                    : "#outputs.0.storage.mode disk\n" . ($defaultTarget !== '' ? "#outputs.0.path {$defaultTarget}\n" : '') . "#outputs.0.deleteThreshold 3\n");
             return self::layout('新建频道（高级配置）', 'channels', self::wizard('new', $values, $template, '', $ctx),
                 $ctx + ['crumb' => '频道 / 新建 / 高级配置', 'sub' => '高级配置与预检']);
         }
@@ -556,6 +592,7 @@ final class View
           <input id="new-channel-desc" name="description" type="text" value="' . self::e($prefillDesc) . '" maxlength="200" placeholder="可选，最多 200 字">
           <div class="hint">仅备注与展示，不影响运行、不改动其他配置</div></div>
       </div>
+      <div class="inline-note" id="quick-storage-hint" style="margin-top:8px">' . $quickStorageHint . '</div>
       <div class="config-actions" style="margin-top:14px">
         <button class="btn btn-primary" type="submit" data-action="quick-create">创建频道</button>
         <button class="btn" type="button" data-action="quick-expand-advanced">展开高级配置</button>
@@ -676,7 +713,11 @@ final class View
                 'target' => (string)($row['path'] ?? ($row['url'] ?? '')),
                 'segment' => (string)($row['segment'] ?? '2'),
                 'list' => (string)($row['list'] ?? '6'),
-                'deleteThreshold' => (string)($row['deleteThreshold'] ?? '3'),
+                'deleteThreshold' => (string)($row['deleteThreshold'] ?? ''),
+                // T4-81：输出级存储（memory/disk、mount、root）回填到向导。
+                'storageMode' => strtolower(trim((string)($row['storage.mode'] ?? ''))),
+                'storageMount' => (string)($row['storage.mount'] ?? ''),
+                'storageRoot' => (string)($row['storage.root'] ?? ''),
             ];
         }
         if ($inList === []) {
@@ -687,7 +728,7 @@ final class View
             ];
         }
         if ($outList === []) {
-            $outList[] = ['name' => 'hls', 'type' => 'hls', 'profile' => '', 'target' => '', 'segment' => '2', 'list' => '6', 'deleteThreshold' => '3'];
+            $outList[] = ['name' => 'hls', 'type' => 'hls', 'profile' => '', 'target' => '', 'segment' => '2', 'list' => '6', 'deleteThreshold' => '', 'storageMode' => '', 'storageMount' => '', 'storageRoot' => ''];
         }
 
         $enabled = $map['enabled'] ?? 'false';
@@ -733,10 +774,28 @@ final class View
         }
         $media = rtrim((string)($ctx['media'] ?? ''), '/\\');
         $storage = is_array($v['storage'] ?? null) ? $v['storage'] : ['type' => 'disk', 'root' => '', 'maxBytes' => '', 'maxAge' => '0'];
+        $tmpfs = is_array($ctx['tmpfs'] ?? null) ? $ctx['tmpfs'] : ['mounts' => [], 'default' => null, 'serviceRoot' => '', 'hint' => '', 'memorySweepSeconds' => 15, 'memoryHotInterval' => 1];
+        $tmpfsInit = [
+            'mounts' => array_values((array)($tmpfs['mounts'] ?? [])),
+            'default' => $tmpfs['default'] ?? null,
+            'serviceRoot' => (string)($tmpfs['serviceRoot'] ?? ''),
+            'hint' => (string)($tmpfs['hint'] ?? ''),
+            'memorySweepSeconds' => (int)($tmpfs['memorySweepSeconds'] ?? 15),
+            'memoryHotInterval' => (int)($tmpfs['memoryHotInterval'] ?? 1),
+        ];
+        $useMemory = $isEdit ? false : ((string)($tmpfsInit['default'] ?? '') !== '');
+        $defaultOutputStorage = [
+            'mode' => $useMemory ? 'memory' : 'disk',
+            'mount' => $useMemory ? (string)$tmpfsInit['default'] : '',
+            'threshold' => $useMemory ? '1' : '3',
+        ];
         $init = json_encode(
-            ['inputs' => $v['inputs'], 'outputs' => $v['outputs'], 'profiles' => $profiles, 'media' => $media, 'storage' => $storage],
+            [
+                'inputs' => $v['inputs'], 'outputs' => $v['outputs'], 'profiles' => $profiles, 'media' => $media,
+                'storage' => $storage, 'tmpfs' => $tmpfsInit, 'defaultOutputStorage' => $defaultOutputStorage,
+            ],
             JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP
-        ) ?: '{"inputs":[],"outputs":[],"profiles":[],"media":"","storage":{"type":"disk","root":"","maxBytes":"","maxAge":"0"}}';
+        ) ?: '{"inputs":[],"outputs":[],"profiles":[],"media":"","storage":{"type":"disk","root":"","maxBytes":"","maxAge":"0"},"tmpfs":{"mounts":[],"default":null},"defaultOutputStorage":{"mode":"disk","mount":"","threshold":"3"}}';
 
         return '
 <div class="page-head">
@@ -1313,7 +1372,7 @@ final class View
   </section>
 </div>
 ' . self::gpuCard((array)($data['gpu'] ?? [])) . '
-' . self::storageCard((array)($data['storage'] ?? [])) . '
+' . self::storageCard((array)($data['storage'] ?? []), (array)($data['tmpfs'] ?? [])) . '
 <section class="card" style="margin-top:16px">
   <div class="card-hd"><div><h3 class="card-title">运行设置</h3><div class="card-sub">修改后重新启动服务生效</div></div></div>
   <div class="card-bd">
@@ -1369,7 +1428,7 @@ final class View
      *
      * @param list<array<string,mixed>> $rows
      */
-    private static function storageCard(array $rows): string
+    private static function storageCard(array $rows, array $tmpfs = []): string
     {
         $levelLabels = [
             'ok' => ['正常', 'ok'],
@@ -1413,10 +1472,46 @@ final class View
                 . '<div class="hint" style="margin-top:8px">估算上限 = 挂载总量 × 90% ÷ 每频道容量上限（storage.maxBytes）；'
                 . '创建或启动时超过上限或使用率达到 95% 会被拒绝准入并记录原因。</div>';
         }
+        $tmpfsSection = '';
+        if ($tmpfs !== []) {
+            $rowsHtml = '';
+            foreach ((array)($tmpfs['mounts'] ?? []) as $entry) {
+                if (!is_array($entry)) {
+                    continue;
+                }
+                $label = !empty($entry['recommended'])
+                    ? '<span class="pill ok">推荐</span>'
+                    : (!empty($entry['writable']) ? '<span class="pill idle">可选</span>' : '<span class="pill bad">不可用</span>');
+                $srState = !empty($entry['serviceRootExists']) ? '已初始化' : '未初始化';
+                $rowsHtml .= '<tr>'
+                    . '<td class="mono">' . self::e((string)($entry['mount'] ?? '')) . '</td>'
+                    . '<td>' . self::e(\Streaming\Infrastructure\StorageGuard::formatBytes((int)($entry['total'] ?? 0))) . '</td>'
+                    . '<td>' . self::e(\Streaming\Infrastructure\StorageGuard::formatBytes((int)($entry['free'] ?? 0))) . '</td>'
+                    . '<td>' . (!empty($entry['writable']) ? '可写' : '不可写') . '</td>'
+                    . '<td>' . $label . ' <span class="sub">' . self::e((string)($entry['reason'] ?? '')) . '</span></td>'
+                    . '<td>' . self::e($srState) . ' · ' . (int)($entry['channelDirs'] ?? 0) . ' 个频道目录 · '
+                    . self::e(\Streaming\Infrastructure\StorageGuard::formatBytes((int)($entry['used'] ?? 0))) . '</td>'
+                    . '</tr>';
+            }
+            if ($rowsHtml === '') {
+                $rowsHtml = '<tr><td colspan="6"><div class="empty">当前系统未检测到可写内存盘（容器部署可预留共享内存 --shm-size，或输出改用磁盘）</div></td></tr>';
+            }
+            $tmpfsSection = '<div style="margin-top:14px"><div class="card-sub" style="margin-bottom:6px">系统内存盘探测（服务目录：'
+                . self::e((string)($tmpfs['serviceRoot'] ?? '')) . '；内存输出兜底清理 '
+                . (int)($tmpfs['memorySweepSeconds'] ?? 15) . ' 秒、健康检查 ' . (int)($tmpfs['memoryHotInterval'] ?? 1) . ' 秒）</div>'
+                . '<div class="table-wrap"><table><thead><tr><th>挂载点</th><th>总量</th><th>可用</th><th>可写</th><th>状态</th><th>服务目录 / 频道目录 / 占用</th></tr></thead><tbody>'
+                . $rowsHtml . '</tbody></table></div>'
+                . (((string)($tmpfs['hint'] ?? '')) !== '' ? '<div class="inline-note" style="margin-top:8px">' . self::e((string)$tmpfs['hint']) . '</div>' : '')
+                . '<div class="config-actions" style="margin-top:8px">'
+                . '<button class="btn btn-sm" type="button" data-action="tmpfs-refresh">重新检测</button>'
+                . '<button class="btn btn-sm" type="button" data-action="tmpfs-prepare">初始化服务目录</button>'
+                . '<button class="btn btn-sm" type="button" data-action="tmpfs-cleanup">清理未引用目录</button>'
+                . '<span class="hint" id="tmpfs-hint">初始化服务目录幂等；清理只删除服务目录下无对应频道的残留目录</span></div></div>';
+        }
         return '<section class="card" style="margin-top:16px">'
             . '<div class="card-hd"><div><h3 class="card-title">内存盘存储保护</h3>'
             . '<div class="card-sub">80% 预警 · 90% 自动清理 · 95% 暂停低优先级频道</div></div></div>'
-            . '<div class="card-bd">' . $html . '</div></section>';
+            . '<div class="card-bd">' . $html . $tmpfsSection . '</div></section>';
     }
 
     /**

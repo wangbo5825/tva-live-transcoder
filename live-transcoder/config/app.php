@@ -63,6 +63,18 @@ return [
     'activity' => [
         'access_log' => getenv('TVA_ACCESS_LOG') ?: '',
     ],
+    // T4-80~T4-82：内存盘优先输出——tmpfs 探测、服务子目录与更严格清理。
+    'storage' => [
+        'tmpfs' => [
+            // 各 tmpfs 挂载点下的服务专属根目录；频道目录 = <mount>/<serviceRoot>/<channelId>。
+            'serviceRoot' => getenv('TVA_TMPFS_SERVICE_ROOT') ?: 'streaming2026/live-transcoder',
+            // 可选首选挂载点；空则自动（/dev/shm 优先，其次按可用空间降序）。
+            'preferMount' => getenv('TVA_TMPFS_PREFER_MOUNT') ?: '',
+        ],
+        // 含内存输出的频道：兜底清理间隔（5–60 秒，不可关闭）与存储热检查间隔（1–5 秒）。
+        'memorySweepSeconds' => 15,
+        'memoryHotInterval' => 1,
+    ],
     // 发布片段与访问规则（T2-22/T4-45）：控制面生成站点受管区块 + 规则文件，
     // validate 通过后重启 frankenphp 生效，失败自动回滚。
     'publish' => [

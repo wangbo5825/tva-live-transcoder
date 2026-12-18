@@ -328,7 +328,7 @@ final class StateStore
             'quality_factor', 'quality_updated_at', 'quality_high', 'quality_low',
             'active_source_id', 'failover_count', 'source_down_since', 'passlog', 'batch',
             'list_size', 'delete_threshold',
-            'storage_max_age', 'priority',
+            'storage_max_age', 'priority', 'preview_dir',
         ];
         $sets = [];
         $params = [':id' => $id, ':now' => $this->now()];

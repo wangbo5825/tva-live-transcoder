@@ -123,6 +123,7 @@ final class App
             capabilities: $capabilities,
             logFfmpegLevel: $level,
             php: (string)($config['php'] ?? ''),
+            storage: is_array($config['storage'] ?? null) ? (array)$config['storage'] : [],
         );
     }
 

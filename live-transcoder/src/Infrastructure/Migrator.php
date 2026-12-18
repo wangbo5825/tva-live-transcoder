@@ -414,6 +414,8 @@ SQL);
             // W70/T4-46：tmpfs 存储保留期（秒）与频道优先级（低优先级频道在 95% 保护时先暂停）。
             'storage_max_age' => 'INTEGER',
             'priority' => 'INTEGER',
+            // T4-82：预览/雪碧图目录（内存输出默认落磁盘，清理任务据此定位）。
+            'preview_dir' => 'TEXT',
         ];
         foreach ($columns as $name => $definition) {
             if (!isset($existing[$name])) {

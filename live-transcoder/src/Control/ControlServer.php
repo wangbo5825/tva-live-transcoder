@@ -276,9 +276,30 @@ final class ControlServer
     {
         $this->requireChannel($channelName);
         $this->store->setDesiredState($channelName, 'off');
-        $result = $this->supervisor->stopChannel($channelName, $this->channelConfig($channelName));
+        $config = $this->channelConfig($channelName);
+        $result = $this->supervisor->stopChannel($channelName, $config);
         $this->store->setObservedState($channelName, 'STOPPED');
+        // T4-82：普通停止时清空内存输出目录内容（目录保留；重启不触发清理）。
+        if ($config !== null) {
+            foreach (\Streaming\Infrastructure\TmpfsManager::channelMemoryOutputs($this->config, $config->data, $this->channelIdOf($channelName)) as $memOut) {
+                \Streaming\Infrastructure\TmpfsManager::clearChannelDir($this->config, $memOut['mount'], $this->channelIdOf($channelName));
+            }
+        }
         return ['stopped' => $result['stopped'], 'channel' => $this->store->getChannel($channelName)];
+    }
+
+    private function channelIdOf(string $channelName): string
+    {
+        $row = $this->store->getChannel($channelName);
+        $id = is_array($row) ? (string)($row['channel_id'] ?? '') : '';
+        if ($id !== '') {
+            return $id;
+        }
+        $config = $this->channelConfig($channelName);
+        if ($config !== null) {
+            return \Streaming\Kernel\ChannelId::derive($channelName, static fn (string $c): bool => false);
+        }
+        return \Streaming\Kernel\ChannelIdResolver::suggest($this->store, (string)$this->config['paths']['tvlist'], $channelName);
     }
 
     private function restart(string $channelName): array
@@ -464,7 +485,21 @@ final class ControlServer
         } catch (ConfigException $e) {
             throw $e;
         } catch (\Throwable $e) {
-            throw new ControlError('config.invalid', $e->getMessage(), 422);
+            throw new ControlError(\Streaming\Kernel\ErrorCodes::fromMessage($e->getMessage()), $e->getMessage(), 422);
+        }
+
+        // T4-80：含内存输出（现代 storage.mode=memory）时初始化 <mount>/<serviceRoot>/<channelId>/（幂等；失败 422 不落盘）。
+        $preparedTmpfs = [];
+        foreach (\Streaming\Infrastructure\TmpfsManager::channelMemoryOutputs($this->config, $validation['config']->data, $channelId) as $memOut) {
+            if ($memOut['legacy'] && \Streaming\Infrastructure\StorageGuard::isTmpfs($memOut['root']) !== true) {
+                continue; // 0.6.2 兼容：旧 storage.type=tmpfs 配置沿用原目录（不强制挂载点探测）
+            }
+            $prep = \Streaming\Infrastructure\TmpfsManager::prepareChannelDir($this->config, $memOut['mount'], $channelId);
+            if (!$prep['ok']) {
+                $code = $prep['code'] !== '' ? $prep['code'] : 'storage.tmpfs.unavailable';
+                throw new ControlError($code, $code . ': ' . $prep['error'], 422);
+            }
+            $preparedTmpfs[] = ['mount' => $memOut['mount'], 'dir' => (string)$prep['dir'], 'created' => $prep['created']];
         }
 
         $dir = dirname($path);
@@ -487,6 +522,18 @@ final class ControlServer
         }
 
         $this->store->addEvent(null, $channel, 'config.saved', null, null, 'control', 'digest=' . $validation['config']->digest);
+        foreach ($preparedTmpfs as $prepared) {
+            // T4-80：保存配置时初始化服务目录，事件留痕（幂等）。
+            $this->store->addEvent(
+                null,
+                $channel,
+                'storage.tmpfs.prepared',
+                null,
+                null,
+                'save',
+                sprintf('mount=%s dir=%s created=%d', $prepared['mount'], $prepared['dir'], $prepared['created'] ? 1 : 0)
+            );
+        }
 
         // #enabled 显式变化时同步期望状态；其余情况保持管理员手工 start/stop 的意图。
         $current = $existingRow;
@@ -556,6 +603,7 @@ final class ControlServer
             throw new ControlError('config.archive_failed', '无法创建归档目录', 500);
         }
         $target = $archiveDir . DIRECTORY_SEPARATOR . $channel . '.' . date('YmdHis') . '.tvlist';
+        $deletedConfig = $this->channelConfig($channel);
         if (!@rename($path, $target)) {
             throw new ControlError('config.archive_failed', '归档配置文件失败', 500);
         }
@@ -564,6 +612,13 @@ final class ControlServer
         $this->supervisor->stopChannel($channel);
         $this->store->setObservedState($channel, 'STOPPED');
         $this->store->addEvent(null, $channel, 'config.deleted', null, 'STOPPED', 'control', 'archive=' . basename($target));
+        // T4-80：频道删除时只删 <mount>/<serviceRoot>/<channelId>/（内存输出目录）。
+        if ($deletedConfig !== null) {
+            $deletedId = $this->channelIdOf($channel);
+            foreach (\Streaming\Infrastructure\TmpfsManager::channelMemoryOutputs($this->config, $deletedConfig->data, $deletedId) as $memOut) {
+                \Streaming\Infrastructure\TmpfsManager::removeChannelDir($this->config, $memOut['mount'], $deletedId);
+            }
+        }
         $summary = $this->reconcile->reconcileOnce((int)($this->config['runtime']['max_spawn_per_cycle'] ?? 3));
 
         return [

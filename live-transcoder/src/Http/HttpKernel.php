@@ -690,6 +690,64 @@ final class HttpKernel
             return;
         }
 
+        // T4-80：系统 tmpfs 探测与初始化（幂等；仅已认证管理员）。
+        if ($method === 'GET' && $path === '/api/v1/system/tmpfs') {
+            $detect = \Streaming\Infrastructure\TmpfsManager::detect($this->config);
+            $storageSettings = \Streaming\Infrastructure\TmpfsManager::settings($this->config);
+            $detect['memorySweepSeconds'] = $storageSettings['memorySweepSeconds'];
+            $detect['memoryHotInterval'] = $storageSettings['memoryHotInterval'];
+            $this->json(['ok' => true, 'data' => $detect]);
+            return;
+        }
+        if ($method === 'POST' && $path === '/api/v1/system/tmpfs/prepare') {
+            $body = $this->jsonBody();
+            $mount = trim((string)($body['mount'] ?? ''));
+            $detect = \Streaming\Infrastructure\TmpfsManager::detect($this->config);
+            $targets = [];
+            if ($mount !== '') {
+                $targets[$mount] = true;
+            } else {
+                foreach ($detect['mounts'] as $entry) {
+                    if (!empty($entry['writable'])) {
+                        $targets[(string)$entry['mount']] = true;
+                    }
+                }
+            }
+            $results = [];
+            foreach (array_keys($targets) as $targetMount) {
+                $prep = \Streaming\Infrastructure\TmpfsManager::prepareServiceRoot($this->config, (string)$targetMount);
+                $results[] = [
+                    'mount' => (string)$targetMount, 'ok' => $prep['ok'], 'dir' => $prep['dir'],
+                    'code' => $prep['code'], 'error' => $prep['error'],
+                ];
+            }
+            $ok = $results !== [] && !in_array(false, array_column($results, 'ok'), true);
+            $this->json([
+                'ok' => $ok,
+                'code' => $ok ? 'ok' : (\Streaming\Infrastructure\TmpfsManager::detect($this->config)['mounts'] === [] ? 'storage.tmpfs.unavailable' : 'storage.tmpfs.invalid'),
+                'message' => $ok ? '服务目录已初始化' : '服务目录初始化失败',
+                'data' => ['results' => $results, 'tmpfs' => \Streaming\Infrastructure\TmpfsManager::detect($this->config)],
+            ], $ok ? 200 : 422);
+            return;
+        }
+        if ($method === 'POST' && $path === '/api/v1/system/tmpfs/cleanup') {
+            $body = $this->jsonBody();
+            $mount = trim((string)($body['mount'] ?? ''));
+            $activeIds = [];
+            foreach ($this->store->listChannels() as $channelRow) {
+                $cid = (string)($channelRow['channel_id'] ?? '');
+                if ($cid !== '') {
+                    $activeIds[] = $cid;
+                }
+            }
+            foreach (glob(rtrim($this->tvlistDir(), '/\\') . '/*.tvlist') ?: [] as $tvFile) {
+                $activeIds[] = \Streaming\Kernel\ChannelId::derive(basename($tvFile, '.tvlist'), static fn (string $c): bool => false);
+            }
+            $res = \Streaming\Infrastructure\TmpfsManager::cleanupUnreferenced($this->config, array_values(array_unique($activeIds)), $mount);
+            $this->json(['ok' => true, 'data' => $res]);
+            return;
+        }
+
         if ($method === 'POST' && $path === '/api/v1/system/settings') {
             $this->respondControl($this->forward('settings.save', $this->jsonBody()));
             return;
@@ -964,7 +1022,7 @@ final class HttpKernel
             ], 422);
             return;
         } catch (\Throwable $e) {
-            $this->json(['ok' => false, 'code' => 'config.invalid', 'message' => $e->getMessage()], 422);
+            $this->json(['ok' => false, 'code' => \Streaming\Kernel\ErrorCodes::fromMessage($e->getMessage()), 'message' => $e->getMessage()], 422);
             return;
         }
 
@@ -1461,6 +1519,17 @@ final class HttpKernel
             : \Streaming\Kernel\ChannelIdResolver::suggest($this->store, $this->tvlistDir(), $name);
         $mediaRoot = rtrim((string)($this->config['paths']['media'] ?? ''), '/\\');
         $outDir = $mediaRoot !== '' ? $mediaRoot . '/hls/' . $pathId : '';
+        // T4-80/T4-81：新配置默认输出存储——检测到可用内存盘时 memory（推荐，deleteThreshold 1），否则 disk。
+        $storageModeRequest = strtolower(trim((string)($body['storageMode'] ?? '')));
+        $defaultTmpfs = \Streaming\Infrastructure\TmpfsManager::defaultChoice($this->config, $pathId);
+        $useMemory = false;
+        if ($storageModeRequest === 'disk') {
+            $useMemory = false;
+        } elseif ($storageModeRequest === 'memory') {
+            $useMemory = true;
+        } else {
+            $useMemory = $defaultTmpfs['mount'] !== null;
+        }
         $lines = ['#type transcode', '#enabled false'];
         if ($description !== '') {
             $lines[] = '#description ' . $description;
@@ -1469,12 +1538,24 @@ final class HttpKernel
         $lines[] = '#outputs.0.name hls';
         $lines[] = '#outputs.0.type hls';
         $lines[] = '#outputs.0.profile ' . $profile;
-        if ($outDir !== '') {
-            $lines[] = '#outputs.0.path ' . $outDir;
+        if ($useMemory) {
+            $lines[] = '#outputs.0.storage.mode memory';
+            if (($defaultTmpfs['mount'] ?? null) !== null) {
+                $lines[] = '#outputs.0.storage.mount ' . $defaultTmpfs['mount'];
+                $lines[] = '#outputs.0.storage.root ' . $defaultTmpfs['root'];
+                $lines[] = '#storage.maxBytes ' . max(1, (int)$defaultTmpfs['quota']);
+                $lines[] = '#storage.maxAge 10m';
+            }
+            $lines[] = '#outputs.0.deleteThreshold 1';
+        } else {
+            $lines[] = '#outputs.0.storage.mode disk';
+            if ($outDir !== '') {
+                $lines[] = '#outputs.0.path ' . $outDir;
+            }
+            $lines[] = '#outputs.0.deleteThreshold 3';
         }
         $lines[] = '#outputs.0.segment 2';
         $lines[] = '#outputs.0.list 6';
-        $lines[] = '#outputs.0.deleteThreshold 3';
         $lines[] = '#hls.initTime 1s';
         $raw = implode("\n", $lines) . "\n";
         try {
@@ -1504,7 +1585,11 @@ final class HttpKernel
             ], 422);
             return;
         } catch (\Throwable $e) {
-            $this->json(['ok' => false, 'code' => 'config.invalid', 'message' => $e->getMessage()], 422);
+            $this->json([
+                'ok' => false,
+                'code' => \Streaming\Kernel\ErrorCodes::fromMessage($e->getMessage()),
+                'message' => $e->getMessage(),
+            ], 422);
             return;
         }
         $response = $this->forward('config.save', [
@@ -1776,6 +1861,8 @@ final class HttpKernel
             'api_token' => ['source' => (string)($this->config['api']['token_source'] ?? '')],
             // W70/T4-46：内存盘（tmpfs）使用率、可用频道数估算与阈值状态。
             'storage' => $this->storageOverview(),
+            // T4-80：系统 tmpfs 探测（挂载点/容量/推荐/serviceRoot 初始化状态/占用）。
+            'tmpfs' => \Streaming\Infrastructure\TmpfsManager::detect($this->config),
         ];
     }
 
@@ -3184,6 +3271,8 @@ final class HttpKernel
             'profiles' => $profiles,
             'navItems' => $this->extensions?->navItems() ?? [],
             'caps' => $this->extensions?->capabilityStates() ?? \Streaming\Kernel\CapabilityCatalog::states(),
+            // T4-80/T4-81：内存盘探测结果（向导/系统页默认存储与提示用）。
+            'tmpfs' => \Streaming\Infrastructure\TmpfsManager::detect($this->config),
         ];
     }
 

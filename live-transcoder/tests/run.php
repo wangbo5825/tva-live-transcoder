@@ -333,7 +333,7 @@ try {
     check(in_array('-f', $argv, true) && in_array('hls', $argv, true), 'plan hls args');
     // W68：默认 initTime=1s 生效时 hls_flags 不再含 append_list（ffmpeg 的 append_list 与 hls_init_time 不兼容）。
     check(
-        in_array('omit_endlist+delete_segments', $argv, true)
+        in_array('omit_endlist+delete_segments+temp_file+independent_segments', $argv, true)
             && in_array('-hls_init_time', $argv, true)
             && in_array('-force_key_frames', $argv, true),
         'plan hls fast start default'
@@ -3378,7 +3378,7 @@ TV;
     check(
         $hlsTail === [
             '-f', 'hls', '-hls_time', '2', '-hls_init_time', '1', '-hls_list_size', '6',
-            '-hls_flags', 'omit_endlist+delete_segments',
+            '-hls_flags', 'omit_endlist+delete_segments+temp_file+independent_segments',
             '-hls_delete_threshold', '3',
             '-hls_start_number_source', 'epoch',
             '-hls_segment_filename', $tmp . '/w38-hls/%06d.ts', $tmp . '/w38-hls/playlist.m3u8',
@@ -3394,7 +3394,7 @@ TV;
     check(
         $fmp4Tail === [
             '-f', 'hls', '-hls_time', '2', '-hls_init_time', '1', '-hls_list_size', '6',
-            '-hls_flags', 'omit_endlist+delete_segments',
+            '-hls_flags', 'omit_endlist+delete_segments+temp_file+independent_segments',
             '-hls_delete_threshold', '3',
             '-hls_start_number_source', 'epoch',
             '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', 'init.mp4',
@@ -4344,6 +4344,76 @@ TV;
             'w74 http quick create writes standard tvlist with defaults',
             $quickRaw
         );
+        // W77/T4-80/T4-81：系统 tmpfs API、prepare 幂等、快速创建默认存储（有内存盘 memory + deleteThreshold 1，否则 disk）。
+        $tmpfsResp = httpRequest('GET', $httpBase . '/api/v1/system/tmpfs', $apiHeaders);
+        $tmpfsJson = json_decode($tmpfsResp['body'], true);
+        $tmpfsDefault = (string)($tmpfsJson['data']['default'] ?? '');
+        $tmpfsServiceRoot = (string)($tmpfsJson['data']['serviceRoot'] ?? '');
+        check(
+            $tmpfsResp['status'] === 200 && ($tmpfsJson['ok'] ?? false) === true
+                && is_array($tmpfsJson['data']['mounts'] ?? null)
+                && $tmpfsServiceRoot !== ''
+                && ($tmpfsJson['data']['memorySweepSeconds'] ?? 0) === 15
+                && ($tmpfsJson['data']['memoryHotInterval'] ?? 0) === 1,
+            'w77 http system tmpfs detect api',
+            'status=' . $tmpfsResp['status'] . ' body=' . substr($tmpfsResp['body'], 0, 200)
+        );
+        if ($tmpfsDefault !== '') {
+            check(
+                str_contains($quickRaw, '#outputs.0.storage.mode memory') && str_contains($quickRaw, '#outputs.0.deleteThreshold 1')
+                    && str_contains($quickRaw, '#outputs.0.storage.mount ' . $tmpfsDefault)
+                    && str_contains($quickRaw, '#storage.maxBytes '),
+                'w77 http quick create defaults to memory output with deleteThreshold 1',
+                $quickRaw
+            );
+        } else {
+            check(
+                str_contains($quickRaw, '#outputs.0.storage.mode disk') && str_contains($quickRaw, '#outputs.0.deleteThreshold 3')
+                    && str_contains($quickRaw, '#outputs.0.path '),
+                'w77 http quick create defaults to disk output with deleteThreshold 3 when no tmpfs',
+                $quickRaw
+            );
+        }
+        $quickDisk = httpRequest(
+            'POST',
+            $httpBase . '/api/v1/channels',
+            ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf],
+            (string)json_encode([
+                'name' => 'quick2',
+                'inputs' => [['url' => 'rtsp://127.0.0.1/live/q2']],
+                'profile' => 'h264-360',
+                'storageMode' => 'disk',
+            ]),
+            $jar
+        );
+        $quickDiskRaw = (string)@file_get_contents($httpRoot . '/config/tvlist/quick2.tvlist');
+        check(
+            $quickDisk['status'] === 200 && str_contains($quickDiskRaw, '#outputs.0.storage.mode disk')
+                && str_contains($quickDiskRaw, '#outputs.0.deleteThreshold 3')
+                && str_contains($quickDiskRaw, '#outputs.0.path ' . $httpRoot . '/var/media/hls/quick2'),
+            'w77 http quick create storageMode disk fallback',
+            'status=' . $quickDisk['status'] . ' raw=' . substr($quickDiskRaw, 0, 200)
+        );
+        $prep1 = httpRequest('POST', $httpBase . '/api/v1/system/tmpfs/prepare', $apiHeaders, '{}');
+        $prep1Json = json_decode($prep1['body'], true);
+        $prep2 = httpRequest('POST', $httpBase . '/api/v1/system/tmpfs/prepare', $apiHeaders, '{}');
+        $prep2Json = json_decode($prep2['body'], true);
+        $prepOk = ($prep1['status'] === 200 && ($prep1Json['ok'] ?? false) === true && ($prep2['status'] === 200 && ($prep2Json['ok'] ?? false) === true))
+            || ($prep1['status'] === 422 && ($prep1Json['code'] ?? '') === 'storage.tmpfs.unavailable');
+        check(
+            $prepOk,
+            'w77 http system tmpfs prepare idempotent (or unavailable without tmpfs)',
+            'p1=' . $prep1['status'] . ' ' . substr($prep1['body'], 0, 160) . ' p2=' . $prep2['status']
+        );
+        $cleanupResp = httpRequest('POST', $httpBase . '/api/v1/system/tmpfs/cleanup', $apiHeaders, '{}');
+        $cleanupJson = json_decode($cleanupResp['body'], true);
+        check(
+            $cleanupResp['status'] === 200 && ($cleanupJson['ok'] ?? false) === true && is_array($cleanupJson['data']['removed'] ?? null),
+            'w77 http system tmpfs cleanup unreferenced',
+            'status=' . $cleanupResp['status'] . ' ' . substr($cleanupResp['body'], 0, 160)
+        );
+        // 快速修改只允许 inputUrl/profile/description；内存通道配额等高级字段不受 PATCH 影响（PATCH 不重置高级配置）。
+        $quick2RawBefore = (string)@file_get_contents($httpRoot . '/config/tvlist/quick2.tvlist');
         $quickEmpty = httpRequest(
             'POST',
             $httpBase . '/api/v1/channels',
@@ -5199,7 +5269,7 @@ TV;
     $w65Argv = $planner->plan($loader->loadString($w65Base, 'w65a'), $context)->processes[0]->argv;
     $w65FlagsAt = array_search('-hls_flags', $w65Argv, true);
     check(
-        $w65FlagsAt !== false && (string)($w65Argv[$w65FlagsAt + 1] ?? '') === 'omit_endlist+delete_segments',
+        $w65FlagsAt !== false && (string)($w65Argv[$w65FlagsAt + 1] ?? '') === 'omit_endlist+delete_segments+temp_file+independent_segments',
         'w65 hls flags include delete_segments'
     );
     $w65ThAt = array_search('-hls_delete_threshold', $w65Argv, true);
@@ -5239,7 +5309,7 @@ TV;
     $w65AbrFlags = array_search('-hls_flags', $w65AbrArgv, true);
     $w65AbrTh = array_search('-hls_delete_threshold', $w65AbrArgv, true);
     check(
-        $w65AbrFlags !== false && (string)($w65AbrArgv[$w65AbrFlags + 1] ?? '') === 'omit_endlist+delete_segments'
+        $w65AbrFlags !== false && (string)($w65AbrArgv[$w65AbrFlags + 1] ?? '') === 'omit_endlist+delete_segments+temp_file+independent_segments'
             && $w65AbrTh !== false && (string)($w65AbrArgv[$w65AbrTh + 1] ?? '') === '3',
         'w65 abr hls flags include delete_segments'
     );
@@ -5296,7 +5366,7 @@ TV;
         @mkdir($w65Dir, 0700, true);
         $w65Cmd = '/usr/bin/ffmpeg -hide_banner -loglevel error -y -re -f lavfi -i testsrc2=size=320x180:rate=25 '
             . '-c:v libx264 -preset ultrafast -g 25 -pix_fmt yuv420p '
-            . '-f hls -hls_time 1 -hls_list_size 3 -hls_flags append_list+omit_endlist+delete_segments '
+            . '-f hls -hls_time 1 -hls_list_size 3 -hls_flags append_list+omit_endlist+delete_segments+temp_file+independent_segments '
             . '-hls_delete_threshold 2 -hls_start_number_source epoch '
             . '-hls_segment_filename ' . escapeshellarg($w65Dir . '/%06d.ts') . ' '
             . escapeshellarg($w65Dir . '/playlist.m3u8');
@@ -5696,7 +5766,7 @@ TV;
         $w68InitAt !== false && (string)($w68Argv[$w68InitAt + 1] ?? '') === '1'
             && $w68TimeAt !== false && (string)($w68Argv[$w68TimeAt + 1] ?? '') === '6'
             && $w68InitAt === $w68TimeAt + 2
-            && $w68FlagsAt !== false && (string)($w68Argv[$w68FlagsAt + 1] ?? '') === 'omit_endlist+delete_segments',
+            && $w68FlagsAt !== false && (string)($w68Argv[$w68FlagsAt + 1] ?? '') === 'omit_endlist+delete_segments+temp_file+independent_segments',
         'w68 default initTime 1s argv',
         implode(' ', array_slice($w68Argv, -14))
     );
@@ -5729,7 +5799,7 @@ TV;
             !in_array('-hls_init_time', $w68OffArgv, true)
                 && !in_array('-force_key_frames', $w68OffArgv, true)
                 && $w68OffFlags !== false
-                && (string)($w68OffArgv[$w68OffFlags + 1] ?? '') === 'append_list+omit_endlist+delete_segments',
+                && (string)($w68OffArgv[$w68OffFlags + 1] ?? '') === 'append_list+omit_endlist+delete_segments+temp_file+independent_segments',
             'w68 initTime ' . $w68OffValue . ' disables fast start',
             implode(' ', array_slice($w68OffArgv, -12))
         );
@@ -5740,7 +5810,7 @@ TV;
     )->processes[0]->argv;
     check(
         !in_array('-hls_init_time', $w68GeArgv, true)
-            && in_array('append_list+omit_endlist+delete_segments', $w68GeArgv, true),
+            && in_array('append_list+omit_endlist+delete_segments+temp_file+independent_segments', $w68GeArgv, true),
         'w68 initTime >= segment has no effect'
     );
     foreach (['abc', '999s', '-1s'] as $w68BadValue) {
@@ -5775,7 +5845,7 @@ TV;
     $w68AbrFlags = array_search('-hls_flags', $w68AbrArgv, true);
     check(
         $w68AbrInit !== false && (string)($w68AbrArgv[$w68AbrInit + 1] ?? '') === '1'
-            && $w68AbrFlags !== false && (string)($w68AbrArgv[$w68AbrFlags + 1] ?? '') === 'omit_endlist+delete_segments'
+            && $w68AbrFlags !== false && (string)($w68AbrArgv[$w68AbrFlags + 1] ?? '') === 'omit_endlist+delete_segments+temp_file+independent_segments'
             && in_array('-force_key_frames:v:0', $w68AbrArgv, true)
             && in_array('-force_key_frames:v:1', $w68AbrArgv, true),
         'w68 abr fast start per rendition'
@@ -5789,7 +5859,7 @@ TV;
     $w68TeeSpec = (string)end($w68TeeArgv);
     check(
         str_contains($w68TeeSpec, 'hls_init_time=1')
-            && str_contains($w68TeeSpec, 'hls_flags=omit_endlist+delete_segments')
+            && str_contains($w68TeeSpec, 'hls_flags=omit_endlist+delete_segments+temp_file+independent_segments')
             && !str_contains($w68TeeSpec, 'append_list')
             && in_array('-force_key_frames', $w68TeeArgv, true),
         'w68 tee hls fast start',
@@ -5802,7 +5872,7 @@ TV;
     $w68TeeOffSpec = (string)end($w68TeeOffArgv);
     check(
         !str_contains($w68TeeOffSpec, 'hls_init_time=')
-            && str_contains($w68TeeOffSpec, 'hls_flags=append_list+omit_endlist+delete_segments')
+            && str_contains($w68TeeOffSpec, 'hls_flags=append_list+omit_endlist+delete_segments+temp_file+independent_segments')
             && !in_array('-force_key_frames', $w68TeeOffArgv, true),
         'w68 tee hls initTime off restores append_list'
     );
@@ -6806,6 +6876,349 @@ TV;
         file_put_contents($w55Dir . '/playlist.m3u8', "#EXTM3U\n");
         $w55PurgeSup->stopChannel('pd');
         check(is_file($w55Dir . '/playlist.m3u8'), 'w55 plain stop does not purge output');
+    }
+
+    // ===== W77/T4-80~T4-84：内存盘优先输出、tmpfs 探测/初始化、更严清理、HLS 选项补齐 =====
+    $bTmp = $tmp . '/w77';
+    @mkdir($bTmp . '/media', 0700, true);
+    $bServiceRoot = 'tva-b-' . bin2hex(random_bytes(4));
+    $bStorageCfg = ['tmpfs' => ['serviceRoot' => $bServiceRoot, 'preferMount' => ''], 'memorySweepSeconds' => 15, 'memoryHotInterval' => 1];
+    $bPaths = ['config' => $root . '/config', 'encoding_params' => $root . '/config/encoding-params', 'tvlist' => $root . '/config/tvlist', 'media' => $bTmp . '/media'];
+    $bContext = new RuntimeContext(
+        root: $root,
+        paths: $bPaths,
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: null,
+        storage: $bStorageCfg,
+    );
+    $bBase = "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+        . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n";
+    $bApp = ['storage' => $bStorageCfg];
+    $bLinux = DIRECTORY_SEPARATOR === '/' && is_dir('/dev/shm') && is_writable('/dev/shm')
+        && \Streaming\Infrastructure\StorageGuard::isTmpfs('/dev/shm') === true;
+    $bDetect = \Streaming\Infrastructure\TmpfsManager::detect($bApp);
+    check(
+        is_array($bDetect['mounts']) && $bDetect['serviceRoot'] === $bServiceRoot
+            && !in_array('/', array_column($bDetect['mounts'], 'mount'), true)
+            && \Streaming\Infrastructure\TmpfsManager::settings($bApp)['memorySweepSeconds'] === 15
+            && \Streaming\Infrastructure\TmpfsManager::settings($bApp)['memoryHotInterval'] === 1,
+        'w77 tmpfs detect filters root and defaults sweep/hot intervals'
+    );
+    @file_put_contents($bTmp . '/no-mounts', "none / ext4 rw 0 0\n");
+    $bNoMountApp = ['storage' => ['tmpfs' => ['serviceRoot' => $bServiceRoot, 'preferMount' => '', 'procMounts' => $bTmp . '/no-mounts']]];
+    $bNoMountDetect = \Streaming\Infrastructure\TmpfsManager::detect($bNoMountApp);
+    check(
+        $bNoMountDetect['mounts'] === [] && $bNoMountDetect['default'] === null,
+        'w77 tmpfs detect empty mount table'
+    );
+    $bSelNone = \Streaming\Infrastructure\TmpfsManager::selectMount($bNoMountApp, '');
+    check(
+        !$bSelNone['ok'] && $bSelNone['code'] === 'storage.tmpfs.unavailable',
+        'w77 selectMount unavailable without tmpfs'
+    );
+    $bSelInvalid = \Streaming\Infrastructure\TmpfsManager::selectMount($bApp, $bTmp . '/not-a-mount');
+    check(
+        !$bSelInvalid['ok'] && $bSelInvalid['code'] === 'storage.tmpfs.invalid',
+        'w77 selectMount invalid explicit mount'
+    );
+    $bCtxNone = new RuntimeContext(
+        root: $root,
+        paths: $bPaths,
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: null,
+        storage: ['tmpfs' => ['serviceRoot' => $bServiceRoot, 'preferMount' => '', 'procMounts' => $bTmp . '/no-mounts'], 'memorySweepSeconds' => 15, 'memoryHotInterval' => 1],
+    );
+    $bUnavailMsg = '';
+    try {
+        $planner->plan($loader->loadString($bBase . "#outputs.0.storage.mode memory\n#storage.maxBytes 1048576\n", 'w77unavail'), $bCtxNone);
+    } catch (\Throwable $e) {
+        $bUnavailMsg = $e->getMessage();
+    }
+    check(
+        str_contains($bUnavailMsg, 'storage.tmpfs.unavailable'),
+        'w77 plan memory output without tmpfs fails with unavailable code',
+        $bUnavailMsg
+    );
+    $bInvalidMsg = '';
+    try {
+        $planner->plan($loader->loadString($bBase . "#outputs.0.storage.mode memory\n#outputs.0.storage.mount {$bTmp}/nope\n#storage.maxBytes 1048576\n", 'w77inv'), $bContext);
+    } catch (\Throwable $e) {
+        $bInvalidMsg = $e->getMessage();
+    }
+    check(
+        str_contains($bInvalidMsg, 'storage.tmpfs.invalid'),
+        'w77 plan memory output with invalid mount fails with invalid code',
+        $bInvalidMsg
+    );
+    $bDiskPlan = $planner->plan($loader->loadString($bBase . "#outputs.0.storage.mode disk\n", 'w77disk'), $bContext);
+    $bDiskId = \Streaming\Kernel\ChannelId::derive('w77disk', static fn (string $c): bool => false);
+    check(
+        $bDiskPlan->processes[0]->labels['storageMode'] === 'disk'
+            && $bDiskPlan->processes[0]->labels['storageType'] === 'disk'
+            && $bDiskPlan->processes[0]->labels['hlsDeleteThreshold'] === '3'
+            && $bDiskPlan->processes[0]->labels['outputTarget'] === $bTmp . '/media/hls/' . $bDiskId
+            && in_array('omit_endlist+delete_segments+temp_file+independent_segments', $bDiskPlan->processes[0]->argv, true),
+        'w77 declared disk output defaults media/hls/id, deleteThreshold 3 and default hls flags'
+    );
+    $bT0 = '';
+    try {
+        $planner->plan($loader->loadString($bBase . "#outputs.0.deleteThreshold 0\n", 'w77t0'), $bContext);
+    } catch (\Throwable $e) {
+        $bT0 = $e->getMessage();
+    }
+    check(str_contains($bT0, 'deleteThreshold'), 'w77 deleteThreshold 0 rejected');
+    $bT50 = $planner->plan($loader->loadString($bBase . "#outputs.0.deleteThreshold 50\n", 'w77t50'), $bContext);
+    check($bT50->processes[0]->labels['hlsDeleteThreshold'] === '50', 'w77 deleteThreshold 50 accepted');
+    $bPdt = $planner->plan($loader->loadString($bBase . "#hls.flags program_date_time\n", 'w77pdt'), $bContext);
+    check(
+        in_array('omit_endlist+delete_segments+temp_file+independent_segments+program_date_time', $bPdt->processes[0]->argv, true),
+        'w77 hls.flags program_date_time optional'
+    );
+    $bSf = '';
+    try {
+        $planner->plan($loader->loadString($bBase . "#hls.flags single_file\n", 'w77sf'), $bContext);
+    } catch (\Throwable $e) {
+        $bSf = $e->getMessage();
+    }
+    check(
+        str_contains($bSf, 'hls.flag.unsupported') && str_contains($bSf, 'temp_file'),
+        'w77 hls.flags single_file rejected with supported list',
+        $bSf
+    );
+    $bSs = '';
+    try {
+        $planner->plan($loader->loadString($bBase . "#hls.segmentSize 1048576\n", 'w77ss'), $bContext);
+    } catch (\Throwable $e) {
+        $bSs = $e->getMessage();
+    }
+    check(str_contains($bSs, 'hls.flag.unsupported'), 'w77 hls.segmentSize rejected');
+    $bLegacyRoot = $bTmp . '/legacy-root';
+    @mkdir($bLegacyRoot, 0700, true);
+    $bLegacy = $planner->plan($loader->loadString(
+        $bBase . "#storage.type tmpfs\n#storage.root {$bLegacyRoot}\n#storage.maxBytes 1048576\n#preview.enabled true\n",
+        'w77legacy'
+    ), $bContext);
+    $bLegacyPreviewTarget = '';
+    foreach ($bLegacy->processes as $bProc) {
+        if ($bProc->role === 'preview') {
+            $bLegacyPreviewTarget = (string)$bProc->labels['outputTarget'];
+        }
+    }
+    check(
+        $bLegacy->processes[0]->labels['storageType'] === 'tmpfs'
+            && $bLegacy->processes[0]->labels['storageMode'] === 'memory'
+            && $bLegacy->processes[0]->labels['hlsDeleteThreshold'] === '1'
+            && $bLegacy->processes[0]->labels['storageRoot'] === $bLegacyRoot
+            && $bLegacyPreviewTarget === $bTmp . '/media/preview/' . \Streaming\Kernel\ChannelId::derive('w77legacy', static fn (string $c): bool => false),
+        'w77 legacy storage.type tmpfs maps to memory (threshold 1) with disk preview default',
+        'preview=' . $bLegacyPreviewTarget
+    );
+    if ($bLinux) {
+        $bMemBase = $bBase . "#outputs.0.storage.mode memory\n#outputs.0.storage.mount /dev/shm\n#storage.maxBytes 1048576\n";
+        $bMemPlan = $planner->plan($loader->loadString($bMemBase, 'w77mem'), $bContext);
+        $bMemId = \Streaming\Kernel\ChannelId::derive('w77mem', static fn (string $c): bool => false);
+        $bMemRoot = '/dev/shm/' . $bServiceRoot . '/' . $bMemId;
+        check(
+            $bMemPlan->processes[0]->labels['storageType'] === 'tmpfs'
+                && $bMemPlan->processes[0]->labels['storageMode'] === 'memory'
+                && $bMemPlan->processes[0]->labels['storageMount'] === '/dev/shm'
+                && $bMemPlan->processes[0]->labels['hlsDeleteThreshold'] === '1'
+                && $bMemPlan->processes[0]->labels['outputTarget'] === $bMemRoot,
+            'w77 memory output default root under serviceRoot and deleteThreshold 1',
+            (string)$bMemPlan->processes[0]->labels['outputTarget']
+        );
+        $bMemPrev = $planner->plan($loader->loadString($bMemBase . "#preview.enabled true\n#preview.retention 6h\n", 'w77memp'), $bContext);
+        $bMemPrevTarget = '';
+        foreach ($bMemPrev->processes as $bProc) {
+            if ($bProc->role === 'preview') {
+                $bMemPrevTarget = (string)$bProc->labels['outputTarget'];
+            }
+        }
+        check(
+            $bMemPrevTarget === $bTmp . '/media/preview/' . \Streaming\Kernel\ChannelId::derive('w77memp', static fn (string $c): bool => false),
+            'w77 memory output preview defaults to disk media/preview',
+            $bMemPrevTarget
+        );
+        $bInsuff = '';
+        try {
+            $planner->plan($loader->loadString($bBase . "#outputs.0.storage.mode memory\n#outputs.0.storage.mount /dev/shm\n#storage.maxBytes 999999999999999\n", 'w77ins'), $bContext);
+        } catch (\Throwable $e) {
+            $bInsuff = $e->getMessage();
+        }
+        check(str_contains($bInsuff, 'storage.tmpfs.insufficient'), 'w77 memory quota over 80% available fails with insufficient code', $bInsuff);
+        $bPvErr = '';
+        try {
+            $planner->plan($loader->loadString($bMemBase . "#preview.enabled true\n#preview.path /dev/shm/{$bServiceRoot}-pv\n#preview.retention 35m\n", 'w77pv'), $bContext);
+        } catch (\Throwable $e) {
+            $bPvErr = $e->getMessage();
+        }
+        check(str_contains($bPvErr, 'preview.retention.too_long_for_tmpfs'), 'w77 preview on tmpfs rejects retention over 30m', $bPvErr);
+        try {
+            $bPvOk = $planner->plan($loader->loadString($bMemBase . "#preview.enabled true\n#preview.path /dev/shm/{$bServiceRoot}-pv\n#preview.retention 10m\n", 'w77pv2'), $bContext);
+        } catch (\Throwable $e) {
+            $bPvOk = null;
+        }
+        check($bPvOk !== null, 'w77 preview on tmpfs accepts retention <= 30m');
+        $bPrep = \Streaming\Infrastructure\TmpfsManager::prepareChannelDir($bApp, '/dev/shm', 'w77a1');
+        check(
+            $bPrep['ok'] && $bPrep['created'] && is_dir('/dev/shm/' . $bServiceRoot . '/w77a1'),
+            'w77 prepare channel dir creates dir'
+        );
+        $bPrep2 = \Streaming\Infrastructure\TmpfsManager::prepareChannelDir($bApp, '/dev/shm', 'w77a1');
+        check($bPrep2['ok'] && !$bPrep2['created'], 'w77 prepare channel dir idempotent');
+        if (is_dir('/dev/shm/' . $bServiceRoot)) {
+            @symlink('/tmp', '/dev/shm/' . $bServiceRoot . '/w77s1');
+            $bSym = \Streaming\Infrastructure\TmpfsManager::prepareChannelDir($bApp, '/dev/shm', 'w77s1');
+            check(!$bSym['ok'] && $bSym['code'] === 'storage.tmpfs.invalid', 'w77 prepare rejects symlink escape');
+            @unlink('/dev/shm/' . $bServiceRoot . '/w77s1');
+        }
+        file_put_contents('/dev/shm/' . $bServiceRoot . '/w77a1/x.ts', 'x');
+        $bClear = \Streaming\Infrastructure\TmpfsManager::clearChannelDir($bApp, '/dev/shm', 'w77a1');
+        check(
+            $bClear['ok'] && $bClear['removed'] >= 1 && is_dir('/dev/shm/' . $bServiceRoot . '/w77a1')
+                && !is_file('/dev/shm/' . $bServiceRoot . '/w77a1/x.ts'),
+            'w77 clear channel dir empties content and keeps dir'
+        );
+        $bUnref = \Streaming\Infrastructure\TmpfsManager::prepareChannelDir($bApp, '/dev/shm', 'w77zz');
+        $bClean = \Streaming\Infrastructure\TmpfsManager::cleanupUnreferenced($bApp, ['w77a1']);
+        check(
+            $bUnref['ok'] && in_array('/dev/shm/' . $bServiceRoot . '/w77zz', $bClean['removed'], true)
+                && is_dir('/dev/shm/' . $bServiceRoot . '/w77a1'),
+            'w77 cleanup removes only unreferenced channel dirs'
+        );
+        $bRem = \Streaming\Infrastructure\TmpfsManager::removeChannelDir($bApp, '/dev/shm', 'w77a1');
+        check($bRem['ok'] && !is_dir('/dev/shm/' . $bServiceRoot . '/w77a1'), 'w77 remove channel dir');
+        @rmdir('/dev/shm/' . $bServiceRoot);
+    } else {
+        check(true, 'w77 linux tmpfs memory output tests skipped (no /dev/shm tmpfs)');
+    }
+    // T4-82：内存输出兜底窗口 15s（磁盘 60s）、启动前清理、.tmp 临时文件兜底；W67 预览目录取 task preview_dir。
+    $bCleanStore = StateStore::open($bTmp . '/cleanup.sqlite');
+    $bMemDir = $bTmp . '/cm-mem';
+    $bDiskDir = $bTmp . '/cm-disk';
+    @mkdir($bMemDir, 0700, true);
+    @mkdir($bDiskDir, 0700, true);
+    foreach ([[$bMemDir, 'mem'], [$bDiskDir, 'disk']] as [$bDir, $bTag]) {
+        file_put_contents($bDir . '/playlist.m3u8', "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2,\n000001.ts\n");
+        file_put_contents($bDir . '/000001.ts', 'ref');
+        file_put_contents($bDir . '/000002.ts', 'old');
+        file_put_contents($bDir . '/000003.ts', 'young');
+        file_put_contents($bDir . '/000004.ts', 'tmp');
+        file_put_contents($bDir . '/x.ts.tmp', 'tmp');
+        @touch($bDir . '/playlist.m3u8', time());
+        @touch($bDir . '/000001.ts', time() - 3600);
+        if ($bTag === 'mem') {
+            @touch($bDir . '/000002.ts', time() - 20);
+            @touch($bDir . '/000003.ts', time() - 10);
+            @touch($bDir . '/000004.ts', time() - 10);
+            @touch($bDir . '/x.ts.tmp', time() - 20);
+        } else {
+            @touch($bDir . '/000002.ts', time() - 30);
+            @touch($bDir . '/000003.ts', time() - 70);
+            @touch($bDir . '/000004.ts', time() - 30);
+            @touch($bDir . '/x.ts.tmp', time() - 70);
+        }
+    }
+    $bCleanStore->upsertChannel('cm', 'transcode', 'd', true);
+    $bCleanStore->upsertTask('cm:main', 'cm', 'main', 'on', 'h');
+    $bCleanStore->updateTask('cm:main', [
+        'state' => 'RUNNING', 'output_kind' => 'hls', 'output_target' => $bMemDir,
+        'segment_duration' => 2, 'list_size' => 6, 'delete_threshold' => 1, 'storage_type' => 'tmpfs',
+    ]);
+    $bCleanStore->upsertChannel('cd', 'transcode', 'd', true);
+    $bCleanStore->upsertTask('cd:main', 'cd', 'main', 'on', 'h');
+    $bCleanStore->updateTask('cd:main', [
+        'state' => 'RUNNING', 'output_kind' => 'hls', 'output_target' => $bDiskDir,
+        'segment_duration' => 2, 'list_size' => 6, 'delete_threshold' => 3, 'storage_type' => 'disk',
+    ]);
+    $bCleanup = new \Streaming\Infrastructure\CleanupManager($bCleanStore);
+    $bMemSwept = $bCleanup->sweepSegments(null, null, true);
+    check(
+        ($bMemSwept['channels'] ?? []) === ['cm']
+            && is_file($bMemDir . '/000001.ts') && !is_file($bMemDir . '/000002.ts')
+            && is_file($bMemDir . '/000003.ts') && is_file($bMemDir . '/000004.ts')
+            && !is_file($bMemDir . '/x.ts.tmp') && is_file($bDiskDir . '/000002.ts'),
+        'w77 memory sweep uses 15s window and cleans stale tmp files',
+        json_encode($bMemSwept)
+    );
+    $bDiskSwept = $bCleanup->sweepSegments(null, 'cd', false);
+    check(
+        is_file($bDiskDir . '/000002.ts') && is_file($bDiskDir . '/000001.ts')
+            && !is_file($bDiskDir . '/000003.ts') && is_file($bDiskDir . '/000004.ts')
+            && !is_file($bDiskDir . '/x.ts.tmp'),
+        'w77 disk sweep still uses 60s window',
+        json_encode($bDiskSwept)
+    );
+    $bPrevDir = $bTmp . '/cm-preview';
+    @mkdir($bPrevDir, 0700, true);
+    file_put_contents($bPrevDir . '/old.jpg', 'old');
+    @touch($bPrevDir . '/old.jpg', time() - 200);
+    file_put_contents($bPrevDir . '/new.jpg', 'new');
+    $bCleanStore->updateTask('cm:main', ['preview_dir' => $bPrevDir, 'preview_retention' => 60]);
+    $bPrevSwept = $bCleanup->sweepPreviews(null, false);
+    check(
+        !is_file($bPrevDir . '/old.jpg') && is_file($bPrevDir . '/new.jpg'),
+        'w77 preview sweep uses task preview_dir',
+        json_encode($bPrevSwept)
+    );
+    // 系统页内存盘卡、doctor storage.tmpfs.* 行、daemon 调度源码断言。
+    $bSystemHtml = \Streaming\Http\View::system(['storage' => [], 'tmpfs' => $bDetect + ['memorySweepSeconds' => 15, 'memoryHotInterval' => 1]], ['caps' => [], 'profiles' => []]);
+    check(
+        str_contains($bSystemHtml, '系统内存盘探测') && str_contains($bSystemHtml, 'data-action="tmpfs-prepare"')
+            && str_contains($bSystemHtml, 'data-action="tmpfs-cleanup"') && str_contains($bSystemHtml, 'data-action="tmpfs-refresh"'),
+        'w77 system page renders tmpfs detection card and actions'
+    );
+    $bDoctorLines = \Streaming\Kernel\DoctorReport::lines(['tmpfs' => $bDetect + ['memorySweepSeconds' => 15, 'memoryHotInterval' => 1]]);
+    $bDoctorText = implode("\n", $bDoctorLines);
+    check(
+        str_contains($bDoctorText, 'storage.tmpfs.serviceRoot: ' . $bServiceRoot)
+            && str_contains($bDoctorText, 'storage.tmpfs.default:')
+            && str_contains($bDoctorText, 'storage.tmpfs.recommended:'),
+        'w77 doctor outputs storage.tmpfs lines'
+    );
+    $bDaemonSrc = (string)file_get_contents($root . '/bin/transcoderd');
+    check(
+        str_contains($bDaemonSrc, '$memoryHotInterval') && str_contains($bDaemonSrc, '$memorySweepSeconds')
+            && str_contains($bDaemonSrc, 'sweepSegments($now, null, true)') && str_contains($bDaemonSrc, 'cleanupUnreferenced')
+            && str_contains($bDaemonSrc, 'guardTmpfs()'),
+        'w77 daemon schedules memory sweep/hot intervals and unreferenced tmpfs cleanup'
+    );
+    $bHttpSrc = (string)file_get_contents($root . '/src/Http/HttpKernel.php');
+    check(
+        str_contains($bHttpSrc, '/api/v1/system/tmpfs/prepare') && str_contains($bHttpSrc, '/api/v1/system/tmpfs')
+            && str_contains($bHttpSrc, 'defaultChoice') && str_contains($bHttpSrc, 'storageMode'),
+        'w77 http kernel exposes tmpfs APIs and quick create storage defaults'
+    );
+
+    // 0.6.3/0.7 回归：环境有 node 时对 app.js 执行 node --check（整份脚本语法防回归；无 node 跳过并在输出注明）。
+    $jsPath = dirname(__DIR__) . '/public/assets/app.js';
+    $nodeBin = '';
+    foreach ([getenv('TVA_NODE') ?: '', 'node', 'C:\\Program Files\\nodejs\\node.exe', 'C:/Program Files/nodejs/node.exe'] as $candidate) {
+        if ($candidate === '') {
+            continue;
+        }
+        if (str_contains($candidate, '/') || str_contains($candidate, '\\')) {
+            if (is_file($candidate)) {
+                $nodeBin = $candidate;
+                break;
+            }
+            continue;
+        }
+        $probe = @shell_exec($candidate . ' --version 2>&1');
+        if (is_string($probe) && trim($probe) !== '' && stripos($probe, 'not found') === false && stripos($probe, 'not recognized') === false) {
+            $nodeBin = $candidate;
+            break;
+        }
+    }
+    if ($nodeBin !== '' && is_file($jsPath)) {
+        $jsCheckOut = @shell_exec(escapeshellarg($nodeBin) . ' --check ' . escapeshellarg($jsPath) . ' 2>&1');
+        $jsCheckText = is_string($jsCheckOut) ? trim($jsCheckOut) : '';
+        check($jsCheckText === '', 'js app.js syntax via node --check (' . $nodeBin . ')', $jsCheckText);
+    } else {
+        echo "NOTE: node 不可用，跳过 public/assets/app.js 的 node --check 语法检查\n";
+        check(true, 'js app.js syntax via node --check (skipped: node not available)');
     }
 } catch (\Throwable $e) {
     $fail++;

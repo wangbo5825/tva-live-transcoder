@@ -36,6 +36,7 @@ final class DoctorReport
             'capabilities' => $context?->capabilities?->summary() ?? ['available' => false],
             'state' => $store->healthCheck(),
             'tools' => App::streamTools($config)->describe(),
+            'tmpfs' => \Streaming\Infrastructure\TmpfsManager::detect($config),
             'extensions' => $extensions?->loaded() ?? [],
             'extension_lines' => $extensions?->doctorLines() ?? [],
         ];
@@ -63,6 +64,30 @@ final class DoctorReport
             $path = (string)($tool['path'] ?? '');
             $lines[] = 'tool.' . (string)($tool['key'] ?? '') . ': ' . ($path !== '' ? $path : '(未配置)')
                 . ' [' . $state . ']' . ($detail !== '' ? ' ' . $detail : '');
+        }
+        // T4-80：系统 tmpfs 探测（storage.tmpfs.*）。
+        $tmpfs = is_array($data['tmpfs'] ?? null) ? $data['tmpfs'] : null;
+        if ($tmpfs !== null) {
+            $lines[] = 'storage.tmpfs.serviceRoot: ' . (string)($tmpfs['serviceRoot'] ?? '');
+            $lines[] = 'storage.tmpfs.default: ' . ((string)($tmpfs['default'] ?? '') !== '' ? (string)$tmpfs['default'] : '(none)');
+            $lines[] = 'storage.tmpfs.recommended: ' . (!empty($tmpfs['recommended']) ? 'yes' : 'no');
+            $lines[] = 'storage.tmpfs.mounts: ' . count((array)($tmpfs['mounts'] ?? []));
+            foreach ((array)($tmpfs['mounts'] ?? []) as $entry) {
+                if (!is_array($entry)) {
+                    continue;
+                }
+                $lines[] = 'storage.tmpfs.mount.' . (string)($entry['mount'] ?? '') . ': '
+                    . 'total=' . (int)($entry['total'] ?? 0)
+                    . ' free=' . (int)($entry['free'] ?? 0)
+                    . ' writable=' . (!empty($entry['writable']) ? 'yes' : 'no')
+                    . ' recommended=' . (!empty($entry['recommended']) ? 'yes' : 'no')
+                    . ' serviceRoot=' . (!empty($entry['serviceRootExists']) ? 'initialized' : 'missing')
+                    . ' channelDirs=' . (int)($entry['channelDirs'] ?? 0)
+                    . ' used=' . (int)($entry['used'] ?? 0);
+            }
+            if ((string)($tmpfs['hint'] ?? '') !== '') {
+                $lines[] = 'storage.tmpfs.hint: ' . (string)$tmpfs['hint'];
+            }
         }
         foreach ((array)($data['extension_lines'] ?? []) as $line) {
             if (is_scalar($line)) {

@@ -101,8 +101,26 @@ $scheduler->every('cleanup.quality', 3600, static fn () => $store->pruneQualityS
 $scheduler->every('cleanup.events', 3600, static fn () => $store->pruneEvents(\Streaming\Kernel\Edition::eventRetentionSeconds(), 5000), true);
 $scheduler->every('cleanup.aggregates', 3600, static fn () => $store->pruneHealthAggregates(7776000), true);
 $scheduler->every('cleanup.incidents', 3600, static fn () => $store->pruneIncidents(2592000, 50), true);
-// T3-05/T3-11/W70：存储热检查——每频道配额清理（enforceQuota）+ tmpfs 挂载点 80/90/95% 保护（guardTmpfs）。
-$scheduler->every('storage.hot', 5, static function () use ($cleanup, $supervisor, $store, $log): void {
+// T3-05/T3-11/W70/T4-82：存储热检查——每频道配额清理（enforceQuota）+ tmpfs 挂载点 80/90/95% 保护（guardTmpfs）。
+// 含内存输出（task storage_type=tmpfs）的频道按 storage.memoryHotInterval（默认 1s）检查；纯磁盘仍 5s。
+$storageSettings = \Streaming\Infrastructure\TmpfsManager::settings($config);
+$memoryHotInterval = $storageSettings['memoryHotInterval'];
+$memorySweepSeconds = $storageSettings['memorySweepSeconds'];
+$lastDiskHot = 0;
+$scheduler->every('storage.hot', $memoryHotInterval, static function () use ($cleanup, $supervisor, $store, $log, &$lastDiskHot): void {
+    $hasMemory = false;
+    foreach ($store->listTasks() as $hotTask) {
+        if (strtolower((string)($hotTask['storage_type'] ?? '')) === 'tmpfs') {
+            $hasMemory = true;
+            break;
+        }
+    }
+    if (!$hasMemory && time() - $lastDiskHot < 5) {
+        return; // 纯磁盘：仍按 5s
+    }
+    if (!$hasMemory) {
+        $lastDiskHot = time();
+    }
     $cleanup->enforceQuota();
     $guard = $cleanup->guardTmpfs();
     foreach ((array)($guard['paused'] ?? []) as $channel) {
@@ -118,25 +136,64 @@ $scheduler->every('storage.hot', 5, static function () use ($cleanup, $superviso
         $log('info', 'storage.guard ' . (string)json_encode($guard, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
     }
 }, true);
-// W66/W67：周期清理——过期切片兜底清理 + 预览/缩略图/雪碧图定期清理（同一个周期任务）。
-// 间隔 runtime.segment_sweep_seconds（默认 300s；0/off 关闭切片兜底，预览清理仍按同一周期跑，
-// 各频道是否清理由 preview.retention 决定，off/0 不清理）。启动后先跑一次，再按间隔周期跑。
+// W66/W67/T4-82：周期清理——过期切片兜底清理 + 预览/缩略图/雪碧图定期清理（同一个周期任务）。
+// 含内存输出的频道按 storage.memorySweepSeconds（默认 15s，不可关闭）清理；纯磁盘仍按 runtime.segment_sweep_seconds（默认 300s，0/off 关闭）。
+// 启动后先跑一次，再按间隔周期跑。
 $sweepSeconds = \Streaming\Infrastructure\CleanupManager::sweepIntervalSeconds($config);
-$cleanupInterval = $sweepSeconds > 0 ? $sweepSeconds : 300;
-$scheduler->every('cleanup.segments', $cleanupInterval, static function () use ($cleanup, $log, $sweepSeconds, $store): void {
+$cleanupInterval = $sweepSeconds > 0 ? min($sweepSeconds, $memorySweepSeconds) : $memorySweepSeconds;
+$lastDiskSweep = 0;
+$scheduler->every('cleanup.segments', $cleanupInterval, static function () use ($cleanup, $log, $sweepSeconds, $store, $config, &$lastDiskSweep): void {
+    $now = time();
+    $hasMemory = false;
+    foreach ($store->listTasks() as $cleanupTask) {
+        if (strtolower((string)($cleanupTask['storage_type'] ?? '')) === 'tmpfs') {
+            $hasMemory = true;
+            break;
+        }
+    }
+    if ($hasMemory) {
+        // T4-82：内存输出更严格清理（窗口下限 15s；落 tmpfs 的预览/雪碧图也在 15s sweep 内按保留期清理）。
+        $memoryResult = $cleanup->sweepSegments($now, null, true);
+        if (((int)($memoryResult['deleted'] ?? 0)) > 0) {
+            $log('info', 'storage.sweep ' . (string)json_encode($memoryResult, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        }
+        $memoryPreviews = $cleanup->sweepPreviews($now, true);
+        if (((int)($memoryPreviews['deleted'] ?? 0)) > 0) {
+            $log('info', 'storage.preview_sweep ' . (string)json_encode($memoryPreviews, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        }
+    }
     if ($sweepSeconds > 0) {
+        if ($now - $lastDiskSweep < $sweepSeconds) {
+            return;
+        }
+        $lastDiskSweep = $now;
         $result = $cleanup->sweepSegments();
         if (((int)($result['deleted'] ?? 0)) > 0) {
             $log('info', 'storage.sweep ' . (string)json_encode($result, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
         }
-    }
-    $previews = $cleanup->sweepPreviews();
-    if (((int)($previews['deleted'] ?? 0)) > 0) {
-        $log('info', 'storage.preview_sweep ' . (string)json_encode($previews, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
-    }
-    // T4-90：更新历史每频道保留 24h/500 条，随周期清理一并修剪（跨频道互不影响）。
-    foreach ($store->listChannels() as $historyChannel) {
-        $store->pruneUpdateHistory((string)($historyChannel['name'] ?? ''), 86400, 500);
+        $previews = $cleanup->sweepPreviews();
+        if (((int)($previews['deleted'] ?? 0)) > 0) {
+            $log('info', 'storage.preview_sweep ' . (string)json_encode($previews, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        }
+        // T4-90：更新历史每频道保留 24h/500 条，随周期清理一并修剪（跨频道互不影响）。
+        foreach ($store->listChannels() as $historyChannel) {
+            $store->pruneUpdateHistory((string)($historyChannel['name'] ?? ''), 86400, 500);
+        }
+        // T4-80：清理 serviceRoot 下无对应频道的残留目录（只删形如频道 ID 的目录，不跟随符号链接）。
+        $activeIds = [];
+        foreach ($store->listChannels() as $cleanupChannel) {
+            $cid = (string)($cleanupChannel['channel_id'] ?? '');
+            if ($cid !== '') {
+                $activeIds[] = $cid;
+            }
+        }
+        foreach (glob(rtrim((string)($config['paths']['tvlist'] ?? ''), '/\\') . '/*.tvlist') ?: [] as $cleanupFile) {
+            $activeIds[] = \Streaming\Kernel\ChannelId::derive(basename($cleanupFile, '.tvlist'), static fn (string $c): bool => false);
+        }
+        $unreferenced = \Streaming\Infrastructure\TmpfsManager::cleanupUnreferenced($config, array_values(array_unique($activeIds)));
+        if (((int)($unreferenced['dirs'] ?? 0)) > 0) {
+            $log('info', 'storage.tmpfs.cleanup ' . (string)json_encode($unreferenced, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        }
     }
 }, true);
 // T4-90：频道更新历史采集（5s）：切片/播放列表更新合并写一条，停更/异常 10s 采样，事件流映射重启/清理/暂停恢复/源切换。

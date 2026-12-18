@@ -194,7 +194,8 @@
       });
       if (!response.ok || !data || !data.ok) {
         const errors = errorText(data);
-        feedback(box, "bad", ((data && data.message) || "预检失败") + (errors ? " — " + errors : ""));
+        const msg = ((data && data.message) || "预检失败") + (errors ? " — " + errors : "");
+        feedback(box, "bad", msg, storageFixButton(msg + ((data && data.code) || "")));
         toast("预检失败，未保存", "error");
         return;
       }
@@ -283,7 +284,8 @@
         return true;
       }
       const errors = errorText(data);
-      feedback(box, "warn", ((data && data.message) || "预检失败") + (errors ? " — " + errors : ""));
+      const msg = ((data && data.message) || "预检失败") + (errors ? " — " + errors : "");
+      feedback(box, "warn", msg, storageFixButton(msg + ((data && data.code) || "")));
       return false;
     } catch (e) {
       feedback(box, "bad", "请求失败：" + e.message);
@@ -542,6 +544,18 @@
     }
 
     const initEl = document.getElementById("wiz-init");
+    function newOutputRow() {
+      const memory = defaultOutputStorage.mode === "memory" && defaultOutputStorage.mount;
+      return {
+        name: "hls", type: "hls", profile: "",
+        target: "",
+        segment: "2", list: "6",
+        deleteThreshold: memory ? "1" : (defaultOutputStorage.threshold || "3"),
+        storageMode: memory ? "memory" : "disk",
+        storageMount: memory ? defaultOutputStorage.mount : "",
+        storageRoot: "",
+      };
+    }
     const emptyInput = () => ({
       kind: "url", url: "", loop: "false", proto: "auto", priority: "10",
       role: "video", format: "auto", rtspTransport: "tcp", bufferSize: "0", timeout: "0",
@@ -553,19 +567,23 @@
     let profiles = [];
     let mediaRoot = "";
     let storage = { type: "disk", root: "", maxBytes: "", maxAge: "0" };
+    let tmpfsInfo = { mounts: [], default: null, serviceRoot: "", hint: "", memorySweepSeconds: 15, memoryHotInterval: 1 };
+    let defaultOutputStorage = { mode: "disk", mount: "", threshold: "3" };
     try {
       const init = initEl ? JSON.parse(initEl.textContent || "{}") : {};
       inputs = Array.isArray(init.inputs) && init.inputs.length ? init.inputs : [emptyInput()];
-      outputs = Array.isArray(init.outputs) && init.outputs.length ? init.outputs : [{ name: "hls", type: "hls", profile: "", target: "", segment: "2", list: "6", deleteThreshold: "3" }];
+      outputs = Array.isArray(init.outputs) && init.outputs.length ? init.outputs : [newOutputRow()];
       profiles = Array.isArray(init.profiles) ? init.profiles : [];
       mediaRoot = String(init.media || "").replace(/\/+$/, "");
       storage = Object.assign({ type: "disk", root: "", maxBytes: "", maxAge: "0" }, init.storage || {});
+      tmpfsInfo = Object.assign(tmpfsInfo, init.tmpfs || {});
+      defaultOutputStorage = Object.assign(defaultOutputStorage, init.defaultOutputStorage || {});
     } catch (e) {
       inputs = [emptyInput()];
-      outputs = [{ name: "hls", type: "hls", profile: "", target: "", segment: "2", list: "6", deleteThreshold: "3" }];
+      outputs = [newOutputRow()];
     }
     const INPUT_KEYS = ["kind", "url", "loop", "proto", "priority", "role", "format", "rtspTransport", "bufferSize", "timeout", "pattern", "size", "rate", "duration", "audio", "frequency", "timecode", "font"];
-    const OUTPUT_KEYS = ["name", "type", "profile", "target", "segment", "list", "deleteThreshold"];
+    const OUTPUT_KEYS = ["name", "type", "profile", "target", "segment", "list", "deleteThreshold", "storageMode", "storageMount", "storageRoot"];
     const typeOptions = (selected) => ["hls", "dash", "rtmp", "udp", "image2"]
       .map((t) => '<option value="' + t + '"' + (t === selected ? " selected" : "") + ">" + t + "</option>").join("");
     const inputTypeOptions = (selected) => [["url", "网络流 / 本地文件"], ["test", "测试信号"]]
@@ -628,27 +646,59 @@
       }).join("");
     };
 
+    const tmpfsMountOptions = (selected) => {
+      const mounts = Array.isArray(tmpfsInfo.mounts) ? tmpfsInfo.mounts.filter((m) => m && m.writable) : [];
+      const opts = ['<option value="">自动选择</option>'];
+      mounts.forEach((m) => {
+        const sel = selected === m.mount ? " selected" : "";
+        const free = window.TVA_fmtBytes ? window.TVA_fmtBytes(m.free) : String(m.free || 0) + " B";
+        opts.push('<option value="' + escapeHtml(m.mount) + '"' + sel + ">" + escapeHtml(m.mount) + "（可用 " + escapeHtml(free) + "）</option>");
+      });
+      return opts.join("");
+    };
     const renderOutputs = () => {
       if (!outputsBox) return;
-      outputsBox.innerHTML = outputs.map((row, i) => ("" +
-        '<div class="wiz-row" data-output-row="' + i + '">' +
-        '<div class="form-grid">' +
-        '<div class="field"><label>输出 ' + (i + 1) + ' · 名称</label>' +
-        '<input type="text" data-field="name" value="' + escapeHtml(row.name || "") + '"></div>' +
-        '<div class="field"><label>类型</label><select data-field="type">' + typeOptions(row.type || "hls") + "</select></div>" +
-        '<div class="field"><label>编码参数</label>' +
-        '<select data-field="profile">' + profileOptions(row.profile || "") + "</select></div>" +
-        '<div class="field"><label>目标</label>' +
-        '<input type="text" data-field="target" value="' + escapeHtml(row.target || "") + '"></div>' +
-        '<div class="field"><label>切片时长</label>' +
-        '<input type="number" data-field="segment" value="' + escapeHtml(row.segment || "2") + '"></div>' +
-        '<div class="field"><label>列表长度</label>' +
-        '<input type="number" data-field="list" value="' + escapeHtml(row.list || "6") + '"></div>' +
-        '<div class="field"><label>过期删除余量</label>' +
-        '<input type="number" data-field="deleteThreshold" min="0" max="100" value="' + escapeHtml(row.deleteThreshold === undefined || row.deleteThreshold === "" ? "3" : row.deleteThreshold) + '" title="列表之外再多保留几个切片后删除（默认 3）"></div>' +
-        '</div>' +
-        (outputs.length > 1 ? '<button type="button" class="btn btn-sm btn-danger" data-wiz-remove="output" data-index="' + i + '">移除</button>' : "") +
-        "</div>")).join("");
+      const sweepSec = Number(tmpfsInfo.memorySweepSeconds || 15);
+      const hotSec = Number(tmpfsInfo.memoryHotInterval || 1);
+      outputsBox.innerHTML = outputs.map((row, i) => {
+        const type = row.type || "hls";
+        const isFileType = ["hls", "dash"].includes(type);
+        const mode = row.storageMode || defaultOutputStorage.mode || "disk";
+        const memory = isFileType && mode === "memory";
+        const storageFields = !isFileType ? "" : ("" +
+          '<div class="field"><label>输出存储</label><select data-field="storageMode">' +
+          '<option value="memory"' + (mode === "memory" ? " selected" : "") + ">内存盘（推荐）</option>" +
+          '<option value="disk"' + (mode !== "memory" ? " selected" : "") + ">磁盘</option></select></div>" +
+          (memory
+            ? '<div class="field"><label>内存盘挂载点</label><select data-field="storageMount">' + tmpfsMountOptions(row.storageMount || "") + "</select></div>"
+            : "") +
+          '<div class="field"><label>自定义目录（可选）</label><input type="text" data-field="storageRoot" value="' + escapeHtml(row.storageRoot || "") + '" placeholder="' + (memory ? "留空自动使用服务目录下的频道目录" : "留空使用 媒体目录/hls/频道名") + '"></div>' +
+          '<div class="field full"><span class="hint">' +
+          (memory
+            ? "输出写内存盘；停止或删除频道会清空内存输出；兜底清理 " + sweepSec + " 秒、健康检查 " + hotSec + " 秒；容器共享内存可能较小，需预留足够容量。"
+            : "输出写磁盘目录；可用内存盘时建议改用内存盘以提升出流性能。") +
+          "</span></div>");
+        return "" +
+          '<div class="wiz-row" data-output-row="' + i + '">' +
+          '<div class="form-grid">' +
+          '<div class="field"><label>输出 ' + (i + 1) + ' · 名称</label>' +
+          '<input type="text" data-field="name" value="' + escapeHtml(row.name || "") + '"></div>' +
+          '<div class="field"><label>类型</label><select data-field="type">' + typeOptions(type) + "</select></div>" +
+          '<div class="field"><label>编码参数</label>' +
+          '<select data-field="profile">' + profileOptions(row.profile || "") + "</select></div>" +
+          '<div class="field"><label>目标（磁盘目录）</label>' +
+          '<input type="text" data-field="target" value="' + escapeHtml(row.target || "") + '"></div>' +
+          storageFields +
+          '<div class="field"><label>切片时长</label>' +
+          '<input type="number" data-field="segment" value="' + escapeHtml(row.segment || "2") + '"></div>' +
+          '<div class="field"><label>列表长度</label>' +
+          '<input type="number" data-field="list" value="' + escapeHtml(row.list || "6") + '"></div>' +
+          '<div class="field"><label>过期删除余量</label>' +
+          '<input type="number" data-field="deleteThreshold" min="1" max="100" value="' + escapeHtml(row.deleteThreshold === undefined || row.deleteThreshold === "" ? (memory ? "1" : "3") : row.deleteThreshold) + '" title="列表之外再多保留几个切片后删除（内存默认 1 / 磁盘默认 3；0 不允许）"></div>' +
+          '</div>' +
+          (outputs.length > 1 ? '<button type="button" class="btn btn-sm btn-danger" data-wiz-remove="output" data-index="' + i + '">移除</button>' : "") +
+          "</div>";
+      }).join("");
     };
 
     const mergePreview = () => {
@@ -709,6 +759,12 @@
         }
         if (row.segment) lines.push("#outputs." + i + ".segment " + row.segment);
         if (row.list) lines.push("#outputs." + i + ".list " + row.list);
+        if (["hls", "dash"].includes(row.type || "hls")) {
+          const sm = row.storageMode || defaultOutputStorage.mode || "disk";
+          lines.push("#outputs." + i + ".storage.mode " + (sm === "memory" ? "memory" : "disk"));
+          if (sm === "memory" && row.storageMount) lines.push("#outputs." + i + ".storage.mount " + row.storageMount);
+          if (row.storageRoot) lines.push("#outputs." + i + ".storage.root " + row.storageRoot);
+        }
         if (row.deleteThreshold !== undefined && row.deleteThreshold !== "") lines.push("#outputs." + i + ".deleteThreshold " + row.deleteThreshold);
       });
       // W70/T4-46：存储类型/根目录/配额/保留期。
@@ -760,7 +816,7 @@
         const index = Number(row.getAttribute("data-input-row") || row.getAttribute("data-output-row"));
         if (list[index]) {
           list[index][field] = event.target.value;
-          if (field === "kind") {
+          if (field === "kind" || field === "storageMode" || field === "type") {
             refresh();
             return;
           }
@@ -807,6 +863,7 @@
       const next = autoTargetFor(name);
       let changed = false;
       outputs.forEach((o, i) => {
+        if (String(o.storageMode || "") === "memory") return;
         const cur = String(o.target || "");
         if (cur === "" || cur === prev) {
           o.target = next;
@@ -825,7 +882,7 @@
     // 增删行。
     const addRow = (kind) => {
       if (kind === "input") inputs.push(emptyInput());
-      else outputs.push({ name: "hls", type: "hls", profile: "", target: "", segment: "2", list: "6", deleteThreshold: "3" });
+      else outputs.push(newOutputRow());
       refresh();
     };
     const removeRow = (kind, index) => {
@@ -1790,7 +1847,22 @@
     applyUiMode(next);
   });
 
-  // T4-85：快速创建频道（5 项）与「展开高级配置」。
+  // T4-81：存储相关错误提示附「改用磁盘」动作；T4-80：系统页内存盘按钮。
+  function storageFixButton(message) {
+    const msg = String(message || "");
+    if (msg.indexOf("storage.tmpfs.") !== -1 || msg.indexOf("内存盘") !== -1 || msg.indexOf("改用磁盘") !== -1 || msg.indexOf("preview.retention") !== -1) {
+      return '<button class="btn btn-sm" type="button" data-action="outputs-use-disk">改用磁盘</button>';
+    }
+    return "";
+  }
+  function switchOutputsToDisk() {
+    document.querySelectorAll('[data-field="storageMode"]').forEach((el) => {
+      el.value = "disk";
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const hint = document.getElementById("outputs-hint");
+    if (hint) hint.textContent = "已切换为磁盘输出，请重新校验或保存";
+  }
   const quickForm = document.getElementById("quick-create-form");
   if (quickForm) {
     quickForm.addEventListener("submit", async (event) => {
@@ -1805,8 +1877,10 @@
       if (!name) { feedback(box, "warn", "请填写频道名"); return; }
       if (!url) { feedback(box, "warn", "请填写输入地址"); return; }
       if (button) button.disabled = true;
+      const quickPayload = { name, channel_id: channelId, inputs: [{ url }], profile, description };
+      if (quickForm.dataset.storageMode) quickPayload.storageMode = quickForm.dataset.storageMode;
       try {
-        const { response, data } = await api("/api/v1/channels", { method: "POST", body: JSON.stringify({ name, channel_id: channelId, inputs: [{ url }], profile, description }) });
+        const { response, data } = await api("/api/v1/channels", { method: "POST", body: JSON.stringify(quickPayload) });
         if (response.ok && data && data.ok) {
           const created = data.data || {};
           const createdName = String(created.channel || name);
@@ -1824,7 +1898,9 @@
           return;
         }
         const errors = errorText(data);
-        feedback(box, "bad", ((data && data.message) || "创建失败") + (errors ? " — " + errors : ""));
+        const msg = ((data && data.message) || "创建失败") + (errors ? " — " + errors : "");
+        const storageFail = data && typeof data.code === "string" && data.code.indexOf("storage.tmpfs.") === 0;
+        feedback(box, "bad", msg, storageFail ? '<button class="btn btn-sm" type="button" data-action="quick-use-disk">改用磁盘</button>' : "");
       } catch (e) {
         feedback(box, "bad", "请求失败：" + e.message);
       } finally {
@@ -1846,6 +1922,65 @@
     }
   }
   document.addEventListener("click", async (event) => {
+    const quickDisk = event.target.closest('[data-action="quick-use-disk"]');
+    if (quickDisk) {
+      if (quickForm) {
+        quickForm.dataset.storageMode = "disk";
+        quickForm.requestSubmit();
+      }
+      return;
+    }
+    if (event.target.closest('[data-action="outputs-use-disk"]')) {
+      switchOutputsToDisk();
+      return;
+    }
+    const tmpfsRefresh = event.target.closest('[data-action="tmpfs-refresh"]');
+    if (tmpfsRefresh) {
+      window.location.reload();
+      return;
+    }
+    const tmpfsPrepare = event.target.closest('[data-action="tmpfs-prepare"]');
+    if (tmpfsPrepare) {
+      const hint = document.getElementById("tmpfs-hint");
+      tmpfsPrepare.disabled = true;
+      try {
+        const { response, data } = await api(appBase + "/api/v1/system/tmpfs/prepare", { method: "POST", body: JSON.stringify({}) });
+        if (hint) hint.textContent = (data && data.message) || (response.ok ? "服务目录已初始化" : "初始化失败");
+        if (response.ok) {
+          toast("服务目录已初始化", "ok");
+          setTimeout(() => window.location.reload(), 600);
+        } else {
+          toast((data && data.message) || "初始化失败", "error");
+        }
+      } catch (e) {
+        if (hint) hint.textContent = "请求失败：" + e.message;
+      } finally {
+        tmpfsPrepare.disabled = false;
+      }
+      return;
+    }
+    const tmpfsCleanup = event.target.closest('[data-action="tmpfs-cleanup"]');
+    if (tmpfsCleanup) {
+      const hint = document.getElementById("tmpfs-hint");
+      if (!window.confirm("将删除服务目录下无对应频道的残留目录，不影响运行中的频道。确认清理？")) return;
+      tmpfsCleanup.disabled = true;
+      try {
+        const { response, data } = await api(appBase + "/api/v1/system/tmpfs/cleanup", { method: "POST", body: JSON.stringify({}) });
+        if (response.ok && data && data.ok) {
+          const d = data.data || {};
+          if (hint) hint.textContent = "已清理 " + Number(d.dirs || 0) + " 个目录，释放 " + Number(d.bytes || 0) + " 字节";
+          toast("未引用目录已清理", "ok");
+          setTimeout(() => window.location.reload(), 600);
+        } else {
+          if (hint) hint.textContent = (data && data.message) || "清理失败";
+        }
+      } catch (e) {
+        if (hint) hint.textContent = "请求失败：" + e.message;
+      } finally {
+        tmpfsCleanup.disabled = false;
+      }
+      return;
+    }
     const btn = event.target.closest('[data-action="quick-start"]');
     if (!btn) return;
     btn.disabled = true;

@@ -99,13 +99,12 @@ final class Plugin implements PluginInterface
 
         $rawOutputs = $config->get('outputs', []);
         $hlsOptions = $this->normalizeHlsOptions($config, $context, $errors);
+        // T4-46/W70：频道级存储类型（0.6.2 兼容：storage.type=tmpfs 等价本频道输出 memory）、根目录、配额与保留期。
+        $storage = $this->normalizeStorageOptions($config, $context, $errors, $warnings);
         $outputs = $this->normalizeOutputs($rawOutputs, $errors, $hlsOptions);
         if ($outputs === [] && (!is_array($rawOutputs) || $rawOutputs === [])) {
             $errors[] = '至少需要一个输出（#outputs.0.type hls 等）';
         }
-
-        // T4-46/W70：存储类型（disk/tmpfs）、根目录、配额与保留期；tmpfs 必须设置 maxBytes>0。
-        $storage = $this->normalizeStorageOptions($config, $context, $errors, $warnings);
 
         // T4-85：描述仅展示与备注（≤200 字），不参与计划与配置摘要。
         $description = (string)$config->get('description', '');
@@ -116,15 +115,126 @@ final class Plugin implements PluginInterface
             }
         }
 
-        // T4-35：文件型输出默认落到发布根目录（tmpfs 时优先 storage.root），目录名用频道 ID；T4-36 极简模式补默认切片参数。
+        // T4-81：输出存储解析（outputs[].storage.mode=memory|disk，频道级 storage.type 兼容映射）。
         $mediaRoot = rtrim((string)($context->paths['media'] ?? ''), '/\\');
-        $pathBase = $storage['root'] !== '' ? rtrim((string)$storage['root'], '/\\') : $mediaRoot;
-        $defaultId = $pathBase !== ''
-            ? \Streaming\Kernel\ChannelId::derive($config->name, static fn (string $c): bool => false)
-            : '';
+        $defaultId = \Streaming\Kernel\ChannelId::derive($config->name, static fn (string $c): bool => false);
         $simple = filter_var($config->get('hls.simple', false), FILTER_VALIDATE_BOOLEAN);
+        $storageConfig = ['storage' => (array)($context->storage ?? [])];
+        $tmpfsSettings = \Streaming\Infrastructure\TmpfsManager::settings($storageConfig);
+        $legacyTmpfs = $storage['type'] === 'tmpfs';
+        $pathBase = $storage['root'] !== '' ? rtrim((string)$storage['root'], '/\\') : $mediaRoot;
+        $hasMemoryOutput = false;
         foreach ($outputs as $index => $output) {
-            if (in_array($output['type'], ['hls', 'dash', 'image2'], true) && (string)$output['path'] === '') {
+            $type = (string)$output['type'];
+            if (in_array($type, ['hls', 'dash'], true)) {
+                $declaredMode = (string)($output['storageMode'] ?? '');
+                $mode = $declaredMode !== '' ? $declaredMode : ($legacyTmpfs ? 'memory' : 'disk');
+                $legacyMemory = $declaredMode === '' && $legacyTmpfs;
+                $explicitRoot = trim((string)($output['storageRoot'] ?? ''));
+                $declaredMount = trim((string)($output['storageMount'] ?? ''));
+                $storeInfo = ['mode' => $mode, 'mount' => '', 'root' => '', 'legacy' => $legacyMemory];
+                if ($mode === 'memory') {
+                    $hasMemoryOutput = true;
+                    if ($legacyMemory) {
+                        // 0.6.2 兼容：沿用 0.6.2 的 root/path 与 T4-46 校验（不强制挂载点探测/80% 新校验）。
+                        $root = (string)$output['path'];
+                        if ($root === '') {
+                            if ($explicitRoot !== '') {
+                                $root = rtrim($explicitRoot, '/\\');
+                            } elseif ($storage['root'] !== '') {
+                                $root = rtrim((string)$storage['root'], '/\\') . '/' . $defaultId;
+                            } elseif ($pathBase !== '') {
+                                $root = $pathBase . '/' . $defaultId;
+                            }
+                        }
+                        if ($root === '') {
+                            $errors[] = "outputs.{$index}.path 不能为空（未配置媒体根目录或 storage.root）";
+                            continue;
+                        }
+                        $storeInfo['mount'] = \Streaming\Infrastructure\StorageGuard::mountPoint($root);
+                        $storeInfo['root'] = $root;
+                        $outputs[$index]['storage'] = $storeInfo;
+                        $outputs[$index]['path'] = $root;
+                        $outputs[$index]['target'] = $root;
+                    } else {
+                        $sel = \Streaming\Infrastructure\TmpfsManager::selectMount($storageConfig, $declaredMount);
+                        if (!$sel['ok']) {
+                            $errors[] = $sel['code'] . ": outputs.{$index}.storage: " . $sel['error'];
+                            $outputs[$index]['storage'] = $storeInfo;
+                            $outputs[$index]['deleteThreshold'] = $output['deleteThreshold'] > 0 ? $output['deleteThreshold'] : 1;
+                            continue;
+                        }
+                        $mount = (string)$sel['mount'];
+                        $maxBytes = (int)$storage['maxBytes'];
+                        if ($maxBytes <= 0) {
+                            $errors[] = 'storage.maxBytes 必须大于 0（内存输出必须设置配额）';
+                        } elseif ($maxBytes > (int)floor(((int)$sel['free']) * 0.8)) {
+                            $errors[] = sprintf(
+                                'storage.tmpfs.insufficient: outputs.%d.storage 内存输出配额 %d 字节超过挂载 %s 可用空间 %d 字节的 80%%（请降低配额或改用磁盘）',
+                                $index,
+                                $maxBytes,
+                                $mount,
+                                (int)$sel['free']
+                            );
+                        }
+                        $root = $explicitRoot;
+                        if ($root === '' && $storage['root'] !== '' && \Streaming\Infrastructure\TmpfsManager::pathWithin($storage['root'], $mount)) {
+                            $root = rtrim((string)$storage['root'], '/\\');
+                        }
+                        if ($root === '') {
+                            $root = $mount . '/' . $tmpfsSettings['serviceRoot'] . '/' . $defaultId;
+                        }
+                        $root = rtrim($root, '/\\');
+                        if (preg_match('#^(/|[A-Za-z]:[\\\\/])#', $root) !== 1 || preg_match('#(^|[\\\\/])\.\.([\\\\/]|$)#', $root) === 1) {
+                            $errors[] = "storage.tmpfs.invalid: outputs.{$index}.storage.root 必须是绝对路径且不含 ..";
+                            continue;
+                        }
+                        if (!\Streaming\Infrastructure\TmpfsManager::pathWithin($root, $mount) || $root === rtrim($mount, '/')) {
+                            $errors[] = "storage.tmpfs.invalid: outputs.{$index}.storage.root 必须位于内存盘挂载点 {$mount} 的服务目录下";
+                            continue;
+                        }
+                        $storeInfo['mount'] = $mount;
+                        $storeInfo['root'] = $root;
+                        $outputs[$index]['storage'] = $storeInfo;
+                        $outputs[$index]['path'] = $root;
+                        $outputs[$index]['target'] = $root;
+                    }
+                    if ((int)($outputs[$index]['deleteThreshold'] ?? 0) < 1) {
+                        $outputs[$index]['deleteThreshold'] = 1;
+                    }
+                } else {
+                    // disk：新配置默认 <paths.media>/hls/<channelId>；旧配置显式 path 原样保留。
+                    $diskRoot = (string)$output['path'];
+                    if ($diskRoot === '') {
+                        if ($explicitRoot !== '') {
+                            $diskRoot = rtrim($explicitRoot, '/\\');
+                        } elseif ($storage['root'] !== '') {
+                            $diskRoot = rtrim((string)$storage['root'], '/\\') . '/' . $defaultId;
+                        } elseif ($declaredMode === 'disk' && $mediaRoot !== '') {
+                            // 新配置（显式 storage.mode=disk）：默认 <paths.media>/hls/<channelId>。
+                            $diskRoot = $mediaRoot . '/hls/' . $defaultId;
+                        } elseif ($mediaRoot !== '') {
+                            // 旧配置未写输出存储：保持 0.6.2 默认 <paths.media>/<channelId>（不静默迁移）。
+                            $diskRoot = $mediaRoot . '/' . $defaultId;
+                        }
+                    }
+                    if ($diskRoot === '') {
+                        $errors[] = "outputs.{$index}.path 不能为空（未配置媒体根目录或 storage.root）";
+                        continue;
+                    }
+                    if (preg_match('#(^|[\\\\/])\.\.([\\\\/]|$)#', $diskRoot) === 1) {
+                        $errors[] = "storage.tmpfs.invalid: outputs.{$index}.storage.root 不能包含 ..";
+                        continue;
+                    }
+                    $storeInfo['root'] = $diskRoot;
+                    $outputs[$index]['storage'] = $storeInfo;
+                    $outputs[$index]['path'] = $diskRoot;
+                    $outputs[$index]['target'] = $diskRoot;
+                    if ((int)($outputs[$index]['deleteThreshold'] ?? 0) < 1) {
+                        $outputs[$index]['deleteThreshold'] = 3;
+                    }
+                }
+            } elseif ($type === 'image2' && (string)$output['path'] === '') {
                 if ($pathBase === '') {
                     $errors[] = "outputs.{$index}.path 不能为空（未配置媒体根目录或 storage.root）";
                     continue;
@@ -132,18 +242,18 @@ final class Plugin implements PluginInterface
                 $outputs[$index]['path'] = $pathBase . '/' . $defaultId;
                 $outputs[$index]['target'] = $outputs[$index]['path'];
             }
-            if ($simple && $output['type'] === 'hls') {
-                if ((string)($output['segment'] ?? '') === '') {
+            if ($simple && $type === 'hls') {
+                if ((string)($outputs[$index]['segment'] ?? '') === '') {
                     $outputs[$index]['segment'] = 2;
                 }
-                if ((string)($output['list'] ?? '') === '') {
+                if ((string)($outputs[$index]['list'] ?? '') === '') {
                     $outputs[$index]['list'] = 6;
                 }
             }
         }
 
-        // T4-46：tmpfs 存储校验——输出目录必须可写；非 tmpfs 挂载但配置为 tmpfs 时给出明确提示。
-        if ($storage['type'] === 'tmpfs') {
+        // T4-46（0.6.2 兼容）：频道级 storage.type=tmpfs 时输出目录必须可写；非 tmpfs 挂载给出提示。
+        if ($legacyTmpfs) {
             $fsTypePaths = [];
             if ($storage['root'] !== '') {
                 $fsTypePaths[] = (string)$storage['root'];
@@ -172,6 +282,36 @@ final class Plugin implements PluginInterface
                     'message' => 'storage.type=tmpfs，但存储目录不在内存文件系统（tmpfs）上：'
                         . implode('、', $nonTmpfs) . '；配额、保留期与 80/90/95% 保护仍按 tmpfs 规则生效',
                 ];
+            }
+        }
+
+        // T4-82：预览/雪碧图目录——内存输出默认落磁盘 <paths.media>/preview/<频道ID>；显式指向 tmpfs 时保留期 ≤30 分钟。
+        $previewDir = '';
+        $previewCfgPath = trim((string)$config->get('preview.path', ''));
+        if ($previewCfgPath !== '') {
+            if (preg_match('#^(/|[A-Za-z]:[\\\\/])#', $previewCfgPath) !== 1 || preg_match('#(^|[\\\\/])\.\.([\\\\/]|$)#', $previewCfgPath) === 1) {
+                $errors[] = 'preview.path 必须是绝对路径且不含 ..';
+            } else {
+                $previewDir = rtrim($previewCfgPath, '/\\');
+                if (\Streaming\Infrastructure\StorageGuard::isTmpfs($previewDir) === true) {
+                    $retention = $this->previewRetentionSeconds($config);
+                    if ($retention <= 0 || $retention > 1800) {
+                        $errors[] = 'preview.retention.too_long_for_tmpfs: 预览/雪碧图目录位于内存盘，保留期需不超过 30 分钟（当前 '
+                            . ($retention <= 0 ? 'off' : $retention . 's') . '）';
+                    }
+                }
+            }
+        }
+        if ($previewDir === '') {
+            if ($hasMemoryOutput && $mediaRoot !== '') {
+                $previewDir = $mediaRoot . '/preview/' . $defaultId;
+            } else {
+                foreach ($outputs as $output) {
+                    if (($output['type'] ?? '') === 'hls' && (string)($output['path'] ?? '') !== '') {
+                        $previewDir = rtrim((string)$output['path'], '/\\') . '/preview';
+                        break;
+                    }
+                }
             }
         }
         if ($simple && count($outputs) > 1) {
@@ -394,7 +534,7 @@ final class Plugin implements PluginInterface
         }
 
         if ((bool)$config->get('preview.enabled', false)) {
-            $previewProcess = $this->buildPreviewProcess($config, $context, $outputs, $warnings, $todos);
+            $previewProcess = $this->buildPreviewProcess($config, $context, $outputs, $warnings, $todos, $previewDir);
             if ($previewProcess !== null) {
                 $processes[] = $previewProcess;
             }
@@ -402,13 +542,13 @@ final class Plugin implements PluginInterface
 
         // T6-04：缩略图 / 雪碧图（默认关闭；独立 BATCH 进程，失败不影响主任务与频道状态）。
         if ((bool)$config->get('thumbnail.enabled', false)) {
-            $thumbProcess = $this->buildThumbnailProcess($config, $context, $outputs, $warnings);
+            $thumbProcess = $this->buildThumbnailProcess($config, $context, $outputs, $warnings, $previewDir);
             if ($thumbProcess !== null) {
                 $processes[] = $thumbProcess;
             }
         }
         if ((bool)$config->get('sprite.enabled', false)) {
-            $spriteProcess = $this->buildSpriteProcess($config, $context, $outputs, $warnings);
+            $spriteProcess = $this->buildSpriteProcess($config, $context, $outputs, $warnings, $previewDir);
             if ($spriteProcess !== null) {
                 $processes[] = $spriteProcess;
             }
@@ -507,6 +647,15 @@ final class Plugin implements PluginInterface
                     'root' => (string)$storage['root'],
                     'maxBytes' => (int)$storage['maxBytes'],
                     'maxAge' => (int)$storage['maxAge'],
+                    'previewDir' => (string)$previewDir,
+                    'outputs' => array_map(static fn (array $o): array => [
+                        'name' => (string)($o['name'] ?? ''),
+                        'type' => (string)($o['type'] ?? ''),
+                        'mode' => (string)($o['storage']['mode'] ?? ''),
+                        'mount' => (string)($o['storage']['mount'] ?? ''),
+                        'root' => (string)($o['storage']['root'] ?? ''),
+                        'deleteThreshold' => (int)($o['deleteThreshold'] ?? 0),
+                    ], $outputs),
                 ],
             ],
         );
@@ -824,8 +973,31 @@ final class Plugin implements PluginInterface
                 continue;
             }
             $this->rejectUnknownKeys($item, [
-                'name', 'type', 'profile', 'path', 'url', 'target', 'segment', 'list', 'map', 'abr', 'deleteThreshold',
+                'name', 'type', 'profile', 'path', 'url', 'target', 'segment', 'list', 'map', 'abr', 'deleteThreshold', 'storage',
             ], "outputs.{$index}", $errors);
+            // T4-81：输出级存储（仅 HLS/DASH 有效）：mode=memory|disk、mount、root。
+            $storageMode = '';
+            $storageMount = '';
+            $storageRoot = '';
+            $storageRaw = $item['storage'] ?? null;
+            if ($storageRaw !== null && $storageRaw !== '') {
+                if (!is_array($storageRaw)) {
+                    $errors[] = "outputs.{$index}.storage 必须是对象";
+                } else {
+                    $this->rejectUnknownKeys($storageRaw, ['mode', 'mount', 'root'], "outputs.{$index}.storage", $errors);
+                    $storageMode = strtolower(trim((string)($storageRaw['mode'] ?? '')));
+                    if ($storageMode !== '' && !in_array($storageMode, ['memory', 'disk'], true)) {
+                        $errors[] = "outputs.{$index}.storage.mode 只能是 memory/disk";
+                        $storageMode = '';
+                    }
+                    $storageMount = trim((string)($storageRaw['mount'] ?? ''));
+                    $storageRoot = trim((string)($storageRaw['root'] ?? ''));
+                    if ($storageRoot !== '' && preg_match('#(^|[\\\\/])\.\.([\\\\/]|$)#', $storageRoot) === 1) {
+                        $errors[] = "outputs.{$index}.storage.root 不能包含 ..";
+                        $storageRoot = '';
+                    }
+                }
+            }
             $type = strtolower((string)($item['type'] ?? ''));
             if (!in_array($type, $allowed, true)) {
                 $errors[] = "outputs.{$index}.type 必须是 " . implode('/', $allowed) . ' 之一';
@@ -853,14 +1025,14 @@ final class Plugin implements PluginInterface
             }
             $segment = max(1, (int)($item['segment'] ?? 2));
             $list = max(1, (int)($item['list'] ?? 6));
-            // W65：HLS 过期切片删除余量（-hls_delete_threshold）：列表之外再多留几个片段，
-            // 避免播放端正在拉的段被提前删掉。保留窗口 ≈ list + deleteThreshold。
-            $deleteThreshold = 3;
+            // W65/T4-82：HLS 过期切片删除余量（-hls_delete_threshold）：列表之外再多留几个片段；
+            // 显式值范围 1-100（0 拒绝）；未指定时在 plan 阶段按存储解析默认（内存输出 1 / 磁盘 3）。
+            $deleteThreshold = -1;
             $rawDeleteThreshold = $item['deleteThreshold'] ?? null;
             if ($rawDeleteThreshold !== null && $rawDeleteThreshold !== '') {
                 $deleteText = is_int($rawDeleteThreshold) ? (string)$rawDeleteThreshold : trim((string)$rawDeleteThreshold);
                 if (ctype_digit($deleteText) !== true || (int)$deleteText < 1 || (int)$deleteText > 100) {
-                    $errors[] = "outputs.{$index}.deleteThreshold 需为 1-100 的整数（默认 3）";
+                    $errors[] = "outputs.{$index}.deleteThreshold 需为 1-100 的整数（内存输出默认 1 / 磁盘默认 3，0 不允许）";
                 } else {
                     $deleteThreshold = (int)$deleteText;
                 }
@@ -878,12 +1050,18 @@ final class Plugin implements PluginInterface
                 'map' => trim((string)($item['map'] ?? '')),
                 'options' => is_array($item['options'] ?? null) ? $item['options'] : [],
                 'abr' => $abr,
-                // T6-01：HLS 切片容器与 LL-HLS 由频道级 hls.* 决定（默认 mpegts/off，argv 不变）。
+                // T4-81：输出级存储声明（未声明由 plan 按频道 storage.type 兼容映射与默认派生）。
+                'storageMode' => $storageMode,
+                'storageMount' => $storageMount,
+                'storageRoot' => $storageRoot,
+                // T6-01：HLS 切片容器与 LL-HLS 由频道级 hls.* 决定（默认 mpegts/off）。
                 'segmentType' => (string)($hlsOptions['segmentType'] ?? 'mpegts'),
                 'lowLatency' => (bool)($hlsOptions['lowLatency'] ?? false),
                 'partDuration' => (float)($hlsOptions['partDuration'] ?? 0.5),
                 // W68：首段短切片（hls.initTime 秒；0=关闭）。
                 'initTime' => (float)($hlsOptions['initTime'] ?? 0.0),
+                // T4-83：HLS 输出标志（默认 temp_file、independent_segments；可选 program_date_time）。
+                'flags' => is_array($hlsOptions['flags'] ?? null) ? $hlsOptions['flags'] : ['temp_file', 'independent_segments'],
             ];
         }
         return $outputs;
@@ -959,11 +1137,46 @@ final class Plugin implements PluginInterface
             $errors[] = 'hls.initTime 需在 0-60 秒之间';
             $initTime = 1.0;
         }
+        // T4-83：HLS 输出标志——默认 temp_file + independent_segments；可选 program_date_time；其余拒绝（422 hls.flag.unsupported）。
+        $flags = ['temp_file', 'independent_segments'];
+        $rawFlags = $config->get('hls.flags', null);
+        $requestedFlags = [];
+        if (is_array($rawFlags)) {
+            $requestedFlags = $rawFlags;
+        } elseif (is_string($rawFlags) && trim($rawFlags) !== '') {
+            $requestedFlags = preg_split('/[\s,]+/', trim($rawFlags)) ?: [];
+        }
+        $allowedFlags = ['temp_file', 'independent_segments', 'program_date_time'];
+        $unsupportedMessage = '；可用：temp_file、independent_segments（默认启用）、program_date_time（可选）';
+        foreach ($requestedFlags as $flag) {
+            $flagName = strtolower(trim((string)$flag));
+            if ($flagName === '') {
+                continue;
+            }
+            if (in_array($flagName, $allowedFlags, true)) {
+                if (!in_array($flagName, $flags, true)) {
+                    $flags[] = $flagName;
+                }
+                continue;
+            }
+            $errors[] = 'hls.flag.unsupported: 不支持 HLS 选项 ' . $flagName . $unsupportedMessage;
+        }
+        foreach ([
+            'hls.segmentSize' => '-hls_segment_size', 'hls.enc' => '-hls_enc', 'hls.encKey' => '-hls_enc_key',
+            'hls.encKeyUrl' => '-hls_enc_key_url', 'hls.encIv' => '-hls_enc_iv', 'hls.periodicRekey' => 'periodic_rekey',
+            'hls.secondLevelSegment' => 'second_level_segment_*', 'hls.fmp4InitResend' => '-hls_fmp4_init_resend',
+        ] as $rejectKey => $rejectLabel) {
+            $rejectValue = $config->get($rejectKey, null);
+            if ($rejectValue !== null && $rejectValue !== '' && $rejectValue !== false) {
+                $errors[] = 'hls.flag.unsupported: 不支持 HLS 选项 ' . $rejectLabel . $unsupportedMessage;
+            }
+        }
         return [
             'segmentType' => $segmentType,
             'lowLatency' => $lowLatency,
             'partDuration' => $partDuration,
             'initTime' => $initTime,
+            'flags' => $flags,
         ];
     }
 
@@ -1016,12 +1229,9 @@ final class Plugin implements PluginInterface
         $argv[] = '-hls_list_size';
         $argv[] = (string)$output['list'];
         $argv[] = '-hls_flags';
-        // W65：过期切片自动删除；列表之外多留 deleteThreshold 个，避免播放端正在拉的段被删。
-        // W68：ffmpeg 8.0.1 的 append_list 模式不支持 hls_init_time（会告警并忽略该值），
-        // 所以首段短切片生效时去掉 append_list；hls.initTime 关闭时恢复原 argv（含 append_list）。
-        $argv[] = $fastStart
-            ? 'omit_endlist+delete_segments'
-            : 'append_list+omit_endlist+delete_segments';
+        // W65：过期切片自动删除；T4-83：默认 temp_file+independent_segments（可选 program_date_time）；
+        // W68：ffmpeg 的 append_list 模式不支持 hls_init_time，首段短切片生效时去掉 append_list。
+        $argv[] = $this->hlsFlagsValue($output, $fastStart);
         $argv[] = '-hls_delete_threshold';
         $argv[] = (string)max(0, (int)($output['deleteThreshold'] ?? 3));
         $argv[] = '-hls_start_number_source';
@@ -1370,11 +1580,17 @@ final class Plugin implements PluginInterface
                 'hlsDeleteThreshold' => (string)($outputs[0]['deleteThreshold'] ?? 3),
                 // W67：预览/缩略图保留秒数（0=不清理）；主任务也带，只有缩略图/雪碧图批处理的频道也能被清。
                 'previewRetention' => (string)$this->previewRetentionSeconds($config),
+                // T4-82：预览/雪碧图目录（内存输出默认落磁盘 <media>/preview/<id>），供定期清理定位。
+                'previewDir' => (string)($previewDir ?? ''),
                 'stallTimeout' => (string)$config->get('health.stallTimeout', 10),
-                'storageType' => strtolower(trim((string)$config->get('storage.type', 'disk'))) === 'tmpfs' ? 'tmpfs' : 'disk',
+                'storageType' => ($primary !== null && (($primary['storage']['mode'] ?? 'disk') === 'memory')) ? 'tmpfs' : (strtolower(trim((string)$config->get('storage.type', 'disk'))) === 'tmpfs' ? 'tmpfs' : 'disk'),
+                'storageMode' => (string)($primary['storage']['mode'] ?? 'disk'),
+                'storageMount' => (string)($primary['storage']['mount'] ?? ''),
                 'storageMaxBytes' => (string)$this->storageMaxBytesInt($config),
                 'storageMaxAge' => (string)$this->storageMaxAgeSeconds($config),
-                'storageRoot' => trim((string)$config->get('storage.root', '')),
+                'storageRoot' => ($primary !== null && !empty($primary['storage']['legacy']) && trim((string)$config->get('storage.root', '')) !== '')
+                    ? trim((string)$config->get('storage.root', ''))
+                    : (string)($primary['storage']['root'] ?? trim((string)$config->get('storage.root', ''))),
                 // T4-46：低优先级频道在 tmpfs 95% 保护时先暂停（输入优先级越高数值越大）。
                 'priority' => (string)(int)($input['priority'] ?? 10),
             ] + $extraLabels,
@@ -1668,10 +1884,8 @@ final class Plugin implements PluginInterface
         $argv[] = '-hls_list_size';
         $argv[] = (string)$output['list'];
         $argv[] = '-hls_flags';
-        // W65：ABR 与单路一致的过期切片删除策略；W68：initTime 生效时去掉 append_list（见 appendHlsArgs 说明）。
-        $argv[] = $fastStart
-            ? 'omit_endlist+delete_segments'
-            : 'append_list+omit_endlist+delete_segments';
+        // W65：ABR 与单路一致的过期切片删除策略；T4-83 标志；W68：initTime 生效时去掉 append_list。
+        $argv[] = $this->hlsFlagsValue($output, $fastStart);
         $argv[] = '-hls_delete_threshold';
         $argv[] = (string)max(0, (int)($output['deleteThreshold'] ?? 3));
         $argv[] = '-hls_start_number_source';
@@ -1875,8 +2089,8 @@ final class Plugin implements PluginInterface
             $options = array_merge($options, [
                 'hls_list_size=' . (int)$output['list'],
                 // W65：tee 分支同样删除过期切片；tee 选项用冒号分隔，整数选项直接内联。
-                // W68：initTime 生效时去掉 append_list（ffmpeg 的 append_list 与 hls_init_time 不兼容）。
-                'hls_flags=' . ($fastStart ? 'omit_endlist+delete_segments' : 'append_list+omit_endlist+delete_segments'),
+                // W68：initTime 生效时去掉 append_list；T4-83：默认 temp_file+independent_segments。
+                'hls_flags=' . $this->hlsFlagsValue($output, $fastStart),
                 'hls_delete_threshold=' . max(0, (int)($output['deleteThreshold'] ?? 3)),
                 'hls_start_number_source=epoch',
                 'hls_segment_filename=' . $dir . '/%06d.ts',
@@ -2351,6 +2565,20 @@ final class Plugin implements PluginInterface
         return $default;
     }
 
+    /** T4-83：HLS 输出标志值（基础 flags + temp_file + independent_segments [+ program_date_time]）。 */
+    private function hlsFlagsValue(array $output, bool $fastStart): string
+    {
+        $flags = $fastStart
+            ? 'omit_endlist+delete_segments'
+            : 'append_list+omit_endlist+delete_segments';
+        $flags .= '+temp_file+independent_segments';
+        $extra = is_array($output['flags'] ?? null) ? $output['flags'] : [];
+        if (in_array('program_date_time', $extra, true)) {
+            $flags .= '+program_date_time';
+        }
+        return $flags;
+    }
+
     /** W68：秒数格式化（去掉多余小数位；用于 -hls_init_time 与关键帧表达式）。 */
     private function formatSeconds(float $value): string
     {
@@ -2655,7 +2883,7 @@ final class Plugin implements PluginInterface
      *
      * @param list<array<string,mixed>> $outputs
      */
-    private function buildThumbnailProcess(ChannelConfig $config, RuntimeContext $context, array $outputs, array &$warnings): ?ProcessSpec
+    private function buildThumbnailProcess(ChannelConfig $config, RuntimeContext $context, array $outputs, array &$warnings, string $previewDir = ''): ?ProcessSpec
     {
         $hls = null;
         foreach ($outputs as $output) {
@@ -2672,7 +2900,7 @@ final class Plugin implements PluginInterface
         $size = (string)$config->get('preview.size', '320x180');
         $format = strtolower((string)$config->get('preview.format', 'jpg'));
         $count = max(1, min(120, (int)$config->get('thumbnail.count', 12)));
-        $dir = rtrim((string)$hls['path'], '/') . '/preview';
+        $dir = $previewDir !== '' ? rtrim($previewDir, '/\\') : rtrim((string)$hls['path'], '/') . '/preview';
         $playlist = rtrim((string)$hls['path'], '/') . ($this->isAbrEnabled($hls) ? '/master.m3u8' : '/playlist.m3u8');
         $argv = [
             $context->ffmpeg, '-hide_banner', '-loglevel', 'error',
@@ -2709,7 +2937,7 @@ final class Plugin implements PluginInterface
                 'outputTarget' => $dir,
                 'thumbnailCount' => (string)$count,
                 'thumbnailInterval' => (string)$interval,
-                'storageType' => strtolower(trim((string)$config->get('storage.type', 'disk'))) === 'tmpfs' ? 'tmpfs' : 'disk',
+                'storageType' => ($dir !== '' && \Streaming\Infrastructure\StorageGuard::isTmpfs($dir) === true) ? 'tmpfs' : 'disk',
                 'storageMaxBytes' => (string)$this->storageMaxBytesInt($config),
                 'storageMaxAge' => (string)$this->storageMaxAgeSeconds($config),
                 'storageRoot' => trim((string)$config->get('storage.root', '')),
@@ -2723,7 +2951,7 @@ final class Plugin implements PluginInterface
      *
      * @param list<array<string,mixed>> $outputs
      */
-    private function buildSpriteProcess(ChannelConfig $config, RuntimeContext $context, array $outputs, array &$warnings): ?ProcessSpec
+    private function buildSpriteProcess(ChannelConfig $config, RuntimeContext $context, array $outputs, array &$warnings, string $previewDir = ''): ?ProcessSpec
     {
         $hls = null;
         foreach ($outputs as $output) {
@@ -2746,7 +2974,7 @@ final class Plugin implements PluginInterface
             ];
             return null;
         }
-        $dir = rtrim((string)$hls['path'], '/') . '/preview';
+        $dir = $previewDir !== '' ? rtrim($previewDir, '/\\') : rtrim((string)$hls['path'], '/') . '/preview';
         $sprite = $dir . '/sprite.jpg';
         $json = $dir . '/sprite.json';
         $cols = max(1, min(20, (int)$config->get('sprite.cols', 5)));
@@ -2783,7 +3011,7 @@ final class Plugin implements PluginInterface
             'spriteCols' => (string)$cols,
             'spriteRows' => (string)$rows,
             'spriteTile' => $tile,
-            'storageType' => strtolower(trim((string)$config->get('storage.type', 'disk'))) === 'tmpfs' ? 'tmpfs' : 'disk',
+            'storageType' => ($dir !== '' && \Streaming\Infrastructure\StorageGuard::isTmpfs($dir) === true) ? 'tmpfs' : 'disk',
             'storageMaxBytes' => (string)$this->storageMaxBytesInt($config),
             'storageMaxAge' => (string)$this->storageMaxAgeSeconds($config),
             'storageRoot' => trim((string)$config->get('storage.root', '')),
@@ -2821,7 +3049,7 @@ final class Plugin implements PluginInterface
      * @param list<array<string,mixed>> $outputs
      * @return ProcessSpec|null
      */
-    private function buildPreviewProcess(ChannelConfig $config, RuntimeContext $context, array $outputs, array &$warnings, array &$todos): ?ProcessSpec
+    private function buildPreviewProcess(ChannelConfig $config, RuntimeContext $context, array $outputs, array &$warnings, array &$todos, string $previewDir = ''): ?ProcessSpec
     {
         $hls = null;
         foreach ($outputs as $output) {
@@ -2838,7 +3066,7 @@ final class Plugin implements PluginInterface
         $interval = $this->durationToSeconds((string)$config->get('preview.interval', '60s'));
         $size = (string)$config->get('preview.size', '320x180');
         $format = (string)$config->get('preview.format', 'jpg');
-        $dir = rtrim((string)$hls['path'], '/') . '/preview';
+        $dir = $previewDir !== '' ? rtrim($previewDir, '/\\') : rtrim((string)$hls['path'], '/') . '/preview';
         $pattern = $dir . '/%Y%m%d%H%M%S.' . $format;
         // ABR 的入口是 master.m3u8；单码率仍是 playlist.m3u8。
         $playlist = rtrim((string)$hls['path'], '/') . ($this->isAbrEnabled($hls) ? '/master.m3u8' : '/playlist.m3u8');
@@ -2877,7 +3105,7 @@ final class Plugin implements PluginInterface
                 'outputTarget' => $dir,
                 'previewInterval' => (string)$interval,
                 'previewRetention' => (string)$this->previewRetentionSeconds($config),
-                'storageType' => strtolower(trim((string)$config->get('storage.type', 'disk'))) === 'tmpfs' ? 'tmpfs' : 'disk',
+                'storageType' => ($dir !== '' && \Streaming\Infrastructure\StorageGuard::isTmpfs($dir) === true) ? 'tmpfs' : 'disk',
                 'storageMaxBytes' => (string)$this->storageMaxBytesInt($config),
                 'storageMaxAge' => (string)$this->storageMaxAgeSeconds($config),
                 'storageRoot' => trim((string)$config->get('storage.root', '')),

@@ -28,6 +28,8 @@ final class Schema
             new ConfigField('quality.enabled', 'bool', false, false, null, null, null, null, '深度质量检查', 'quality'),
             new ConfigField('quality.interval', 'string', '300s', false, null, null, null, '/^\d+[smhd]$/', '质量检查间隔', 'quality'),
             new ConfigField('preview.enabled', 'bool', false, false, null, null, null, null, '预览图', 'preview'),
+            // T4-82：预览图目录（可选）；内存输出默认落磁盘 <paths.media>/preview/<频道ID>。
+            new ConfigField('preview.path', 'string', '', false, null, null, null, null, '预览目录', 'preview'),
             new ConfigField('preview.interval', 'string', '60s', false, null, null, null, '/^\d+[smhd]$/', '预览间隔', 'preview'),
             new ConfigField('preview.retention', 'string', '6h', false, null, null, null, '/^(off|0|\d+[smhd])$/', '预览保留', 'preview'),
             new ConfigField('preview.size', 'string', '320x180', false, null, null, null, '/^\d+x\d+$/', '预览尺寸', 'preview'),

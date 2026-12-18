@@ -8,6 +8,8 @@ final class CleanupManager
 {
     /** W66：过期切片兜底清理的最小保留窗口（秒）。 */
     public const SEGMENT_SWEEP_MIN_WINDOW = 60;
+    /** T4-82：内存输出（memory）兜底清理的最小保留窗口（秒）与兜底临时文件清理。 */
+    public const MEMORY_SEGMENT_SWEEP_MIN_WINDOW = 15;
 
     /** W70/T4-46：内存盘（tmpfs）阈值——80% 预警、90% 清理、95% 保护；清理到 88% 以下留余量。 */
     public const TMPFS_WARN_RATIO = 0.80;
@@ -92,7 +94,7 @@ final class CleanupManager
      *
      * @return array{checked:int,deleted:int,bytes:int,channels:list<string>}
      */
-    public function sweepPreviews(?int $now = null): array
+    public function sweepPreviews(?int $now = null, bool $tmpfsOnly = false): array
     {
         $now ??= time();
         $checked = 0;
@@ -111,12 +113,18 @@ final class CleanupManager
             if ($kind === 'preview') {
                 $dir = $target;
             } elseif (in_array($kind, ['hls', 'dash'], true)) {
-                $dir = $target . DIRECTORY_SEPARATOR . 'preview';
+                $taskPreviewDir = trim((string)($task['preview_dir'] ?? ''));
+                $dir = $taskPreviewDir !== '' ? $taskPreviewDir : $target . DIRECTORY_SEPARATOR . 'preview';
             } else {
                 continue;
             }
             if (!is_dir($dir)) {
                 continue;
+            }
+            if ($tmpfsOnly
+                && strtolower((string)($task['storage_type'] ?? '')) !== 'tmpfs'
+                && $this->probeFsType($dir) !== 'tmpfs') {
+                continue; // T4-82：内存 sweep 内只清理落 tmpfs 的预览/雪碧图
             }
             $retention = max(0, (int)($task['preview_retention'] ?? 0));
             if (!isset($dirs[$dir])) {
@@ -425,7 +433,7 @@ final class CleanupManager
      *
      * @return array{checked:int,deleted:int,bytes:int,channels:list<string>}
      */
-    public function sweepSegments(?int $now = null): array
+    public function sweepSegments(?int $now = null, ?string $channel = null, bool $memoryOnly = false): array
     {
         $now ??= time();
         $checked = 0;
@@ -438,6 +446,14 @@ final class CleanupManager
             if (!in_array($kind, ['hls', 'dash'], true)) {
                 continue;
             }
+            if ($channel !== null && $channel !== '' && (string)($task['channel'] ?? '') !== $channel) {
+                continue;
+            }
+            // T4-82：内存输出（task storage_type=tmpfs）兜底窗口下限 15s；纯磁盘仍 60s。
+            $isMemory = strtolower((string)($task['storage_type'] ?? '')) === 'tmpfs';
+            if ($memoryOnly && !$isMemory) {
+                continue;
+            }
             $dir = rtrim((string)($task['output_target'] ?? ''), '/\\');
             if ($dir === '' || !is_dir($dir)) {
                 continue;
@@ -448,7 +464,8 @@ final class CleanupManager
             $list = (int)($task['list_size'] ?? 0);
             $list = $list > 0 ? $list : 6;
             $threshold = max(0, (int)($task['delete_threshold'] ?? 0));
-            $window = max(self::SEGMENT_SWEEP_MIN_WINDOW, ($list + $threshold) * $segment);
+            $minWindow = $isMemory ? self::MEMORY_SEGMENT_SWEEP_MIN_WINDOW : self::SEGMENT_SWEEP_MIN_WINDOW;
+            $window = max($minWindow, ($list + $threshold) * $segment);
             $cutoff = $now - $window;
             $producing = in_array(strtoupper((string)($task['state'] ?? '')), ['RUNNING', 'STARTING', 'DEGRADED'], true);
 
@@ -476,7 +493,8 @@ final class CleanupManager
                 $removed++;
             }
 
-            foreach ($this->mediaFiles($dir, ['ts', 'm4s', 'mp4']) as $file) {
+            // T4-83：temp_file 遗留的临时文件（*.tmp）也按同一窗口兜底清理；init.mp4 永不删。
+            foreach ($this->mediaFiles($dir, ['ts', 'm4s', 'mp4', 'tmp']) as $file) {
                 if (strtolower(basename($file)) === 'init.mp4') {
                     continue;
                 }

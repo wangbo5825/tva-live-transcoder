@@ -181,17 +181,46 @@ final class ReconcileEngine
      * 公式：可容纳频道数上限 capacity = floor(挂载总量 × 90% / 本频道 storage.maxBytes)；
      * 同挂载已有 tmpfs 频道数（不含本频道）达到上限、或使用率 ≥95% 时拒绝，返回明确原因。
      */
+    /** T4-80~T4-82：全局 storage 配置片段（来自 RuntimeContext::storage）。 */
+    private function appStorageConfig(): array
+    {
+        return ['storage' => (array)($this->context->storage ?? [])];
+    }
+
+    /**
+     * @return list<array{mount:string,root:string,legacy:bool}>
+     */
+    private function memoryOutputsFor(ChannelConfig $config, string $channelId): array
+    {
+        return \Streaming\Infrastructure\TmpfsManager::channelMemoryOutputs($this->appStorageConfig(), $config->data, $channelId);
+    }
+
+    private function channelHasActiveTask(string $channel): bool
+    {
+        foreach ($this->store->listTasks($channel) as $task) {
+            if (in_array(strtoupper((string)($task['state'] ?? '')), ['RUNNING', 'STARTING', 'DEGRADED'], true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private function tmpfsAdmissionError(ChannelConfig $config): ?string
     {
         $type = strtolower(trim((string)$config->get('storage.type', 'disk')));
-        if ($type !== 'tmpfs') {
+        $memory = \Streaming\Infrastructure\TmpfsManager::channelMemoryOutputs(
+            $this->appStorageConfig(),
+            $config->data,
+            $this->ensureChannelId($config->name)
+        );
+        if ($type !== 'tmpfs' && $memory === []) {
             return null;
         }
         $maxBytes = (int)$config->get('storage.maxBytes', 0);
         if ($maxBytes <= 0) {
             return null; // 配置校验会给出 storage.maxBytes 字段错误
         }
-        $dir = $this->storageDirOf($config);
+        $dir = $memory !== [] ? $memory[0]['root'] : $this->storageDirOf($config);
         if ($dir === null) {
             return null;
         }
@@ -211,10 +240,16 @@ final class ReconcileEngine
             } catch (\Throwable $e) {
                 continue;
             }
-            if (strtolower(trim((string)$other->get('storage.type', 'disk'))) !== 'tmpfs') {
+            $otherMemory = \Streaming\Infrastructure\TmpfsManager::channelMemoryOutputs(
+                $this->appStorageConfig(),
+                $other->data,
+                $this->ensureChannelId($other->name)
+            );
+            $otherType = strtolower(trim((string)$other->get('storage.type', 'disk')));
+            if ($otherType !== 'tmpfs' && $otherMemory === []) {
                 continue;
             }
-            $otherDir = $this->storageDirOf($other);
+            $otherDir = $otherMemory !== [] ? $otherMemory[0]['root'] : $this->storageDirOf($other);
             if ($otherDir === null) {
                 continue;
             }
@@ -281,6 +316,10 @@ final class ReconcileEngine
                 if (($channel['desired_state'] ?? 'off') !== 'on') {
                     $result = $this->supervisor->stopChannel($config->name);
                     $this->store->setObservedState($config->name, 'STOPPED');
+                    // T4-82：禁用/停止时清空内存输出目录内容（目录保留；重启不触发）。
+                    foreach ($this->memoryOutputsFor($config, $channelId) as $memOut) {
+                        \Streaming\Infrastructure\TmpfsManager::clearChannelDir($this->appStorageConfig(), $memOut['mount'], $channelId);
+                    }
                     $summary['stopped'] += $result['stopped'];
                     $summary['channels'][] = ['name' => $name, 'desired' => 'off', 'observed' => 'STOPPED', 'error' => null];
                     continue;
@@ -344,6 +383,56 @@ final class ReconcileEngine
                     $this->store->setObservedState($config->name, 'PAUSED');
                     $summary['channels'][] = ['name' => $name, 'desired' => 'on', 'observed' => 'PAUSED', 'error' => $admissionError];
                     continue;
+                }
+
+                // T4-80：启动/preflight 复检内存输出——挂载丢失/只读/不可写 → FAILED storage.tmpfs.unavailable（不静默写盘）；
+                // 目录缺失（容器重启后 tmpfs 清空）自动重建并写 storage.tmpfs.prepared。
+                $memoryOutputs = $this->memoryOutputsFor($config, $channelId);
+                if ($memoryOutputs !== []) {
+                    $memError = '';
+                    foreach ($memoryOutputs as $memOut) {
+                        if ($memOut['legacy'] && \Streaming\Infrastructure\StorageGuard::isTmpfs($memOut['root']) !== true) {
+                            continue; // 0.6.2 兼容：旧 storage.type=tmpfs 配置沿用原目录
+                        }
+                        if (\Streaming\Infrastructure\StorageGuard::isTmpfs($memOut['mount']) !== true
+                            || !is_dir($memOut['mount']) || !is_writable($memOut['mount'])) {
+                            $memError = 'storage.tmpfs.unavailable: 内存盘挂载丢失或不可写: ' . $memOut['mount'];
+                            break;
+                        }
+                        $prep = \Streaming\Infrastructure\TmpfsManager::prepareChannelDir($this->appStorageConfig(), $memOut['mount'], $channelId);
+                        if (!$prep['ok']) {
+                            $code = $prep['code'] !== '' ? $prep['code'] : 'storage.tmpfs.unavailable';
+                            $memError = $code . ': ' . $prep['error'];
+                            break;
+                        }
+                        if ($prep['created']) {
+                            $this->store->addEvent(
+                                null,
+                                $config->name,
+                                'storage.tmpfs.prepared',
+                                null,
+                                null,
+                                'rebuild',
+                                sprintf('mount=%s dir=%s created=1', $memOut['mount'], (string)$prep['dir'])
+                            );
+                        }
+                    }
+                    if ($memError !== '') {
+                        $this->supervisor->stopChannel($config->name);
+                        $this->store->setObservedState($config->name, 'FAILED');
+                        $this->store->addEvent(null, $config->name, 'storage.tmpfs.unavailable', 'on', 'FAILED', 'storage.tmpfs.unavailable', $memError);
+                        $summary['errors']++;
+                        $summary['channels'][] = ['name' => $name, 'desired' => 'on', 'observed' => 'FAILED', 'error' => $memError];
+                        continue;
+                    }
+                    // T4-82：频道启动前先跑一次内存输出兜底清理。
+                    if (!$this->channelHasActiveTask($config->name)) {
+                        try {
+                            (new \Streaming\Infrastructure\CleanupManager($this->store))->sweepSegments(time(), $config->name, true);
+                        } catch (\Throwable $e) {
+                            // 清理失败不阻塞启动
+                        }
+                    }
                 }
 
                 $config = $this->withActiveSource($config);
