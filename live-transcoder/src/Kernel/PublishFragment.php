@@ -117,6 +117,75 @@ final class PublishFragment
     }
 
     /**
+     * T4-87/W90：专用流端口站点片段（只提供流映射，无管理界面/API，/admin* 返回 404）。
+     *
+     * @param list<array<string,mixed>> $entries
+     * @return array{content:string,rules:array<string,string>,groups:list<array<string,mixed>>,maps:list<array<string,mixed>>,mode:string}
+     */
+    public function renderDedicated(array $entries, int $port, string $mode = self::MODE_ACCESS_FILTER): array
+    {
+        if ($port < 1024 || $port > 65535) {
+            throw new \InvalidArgumentException('专用流端口需在 1024-65535');
+        }
+        if (!in_array($mode, [self::MODE_ACCESS_FILTER, self::MODE_REMOTE_IP], true)) {
+            throw new \InvalidArgumentException('未知的发布规则渲染方式: ' . $mode);
+        }
+        $blocks = [];
+        $mapBlocks = [];
+        $rules = [];
+        $groups = [];
+        $maps = [];
+        foreach ($entries as $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            $map = $this->mapping($entry);
+            if ($map !== null) {
+                $mapBlocks[] = $this->renderMapBlock($entry, $map);
+                $maps[] = $map;
+            }
+            $paths = $this->entryPaths($entry);
+            if ($paths === []) {
+                continue;
+            }
+            $policy = $this->policy($entry);
+            $key = $this->groupKey($entry, $policy);
+            $matcher = '@tvaacc_' . $key;
+            $ruleFile = rtrim($this->rulesDir, '/\\') . '/tva-access-' . $key . '.rules';
+            if ($mode === self::MODE_ACCESS_FILTER) {
+                $rules[$ruleFile] = $this->renderRules($policy);
+                $blocks[] = $this->renderAccessFilterBlock($entry, $matcher, $ruleFile, $policy['default']);
+            } else {
+                $blocks[] = $this->renderRemoteIpBlock($entry, $matcher, $policy);
+            }
+            $groups[] = [
+                'entry' => (string)($entry['id'] ?? ''),
+                'channel' => (string)($entry['channel'] ?? ''),
+                'paths' => $paths,
+                'policy' => (string)($entry['access'] ?? 'intranet'),
+                'default' => $policy['default'],
+                'allow' => $policy['allow'],
+                'deny' => $policy['deny'],
+                'key' => $key,
+                'loopback_allowed' => AccessRule::allows('127.0.0.1', (string)($entry['access'] ?? 'intranet'), $policy['allow'], $policy['deny']),
+            ];
+        }
+        $body = implode("\n", $mapBlocks);
+        if ($blocks !== []) {
+            $body .= ($body !== '' ? "\n" : '') . implode("\n", $blocks);
+        }
+        $indented = $body !== '' ? (string)preg_replace('/^/m', "\t\t", $body) . "\n" : '';
+        $content = ":{$port} {\n"
+            . "\t# 由 live-transcoder 控制面生成（专用流端口：仅流映射，无管理界面/API；/admin* 拒绝）\n"
+            . "\troute {\n"
+            . "\t\t@tva_stream_admin path /admin /admin/*\n"
+            . "\t\trespond @tva_stream_admin 404\n"
+            . $indented
+            . "\t}\n}\n";
+        return ['content' => $content, 'rules' => $rules, 'groups' => $groups, 'maps' => $maps, 'mode' => $mode];
+    }
+
+    /**
      * 入口的媒体映射（T4-45）：只接受规范化的 /live/<channel_id>/ 与 media 根内的输出目录。
      *
      * @param array<string,mixed> $entry

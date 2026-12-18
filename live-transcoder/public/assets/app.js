@@ -816,7 +816,8 @@
           const d = data.data || {};
           if (pathMode === "follow") {
             const ft = d.followRootType || d.rootType || publishInfo.followRootType || "disk";
-            hintEl.textContent = "跟随服务访问（缺省根下 " + (channelName || "频道ID") + "/，" + rootTypeText(ft) + "）";
+            hintEl.textContent = "跟随服务访问（缺省根下 " + (channelName || "频道ID") + "/，" + rootTypeText(ft)
+              + (ft === "memory" ? "；配额未填写时自动派生，可显式覆盖" : "") + "）";
           } else if (d.exposed) {
             hintEl.textContent = "服务访问子目录 · " + (d.prefix === "/" ? "缺省路径 /" : "额外前缀 " + d.prefix) + " · " + rootTypeText(d.rootType);
           } else {
@@ -1590,7 +1591,7 @@
           btn.disabled = true;
           try {
             const { response, data } = await api(appBase + "/api/v1/publish/apply", { method: "POST", body: JSON.stringify({}) });
-            if (hint) hint.textContent = (data && data.message) || (response.ok ? "已提交应用" : "应用失败");
+            if (hint) hint.textContent = (data && data.message) || (response.ok ? "已应用并发布" : "应用失败");
             if (response.ok && data && data.ok) { window.setTimeout(() => window.location.reload(), 800); }
           } catch (e) { if (hint) hint.textContent = "请求失败：" + e.message; } finally { btn.disabled = false; }
           return;
@@ -1625,7 +1626,7 @@
           if (!window.confirm(msg)) return;
           const { response, data } = await api(appBase + "/api/v1/publish/settings", { method: "PUT", body: JSON.stringify(payload) });
           if (response.ok && data && data.ok) {
-            if (hint) hint.textContent = "已保存并应用；未发布通道在应用后生效";
+            if (hint) hint.textContent = "已保存，应用并发布后生效（未发布 404 属预期）";
             window.setTimeout(() => window.location.reload(), 800);
           } else if (hint) {
             hint.textContent = (data && data.message) || "保存失败";

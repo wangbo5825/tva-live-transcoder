@@ -304,7 +304,7 @@ final class HttpKernel
             $data['tab'] = $tab;
             $publishMap = $this->publishMappingData($this->channelIdForName($name));
             $data['publishExposure'] = $publishMap['exposure'][$name] ?? null;
-            $data['publishSettings'] = ['settings' => $publishMap['settings'], 'hasSettings' => $publishMap['hasSettings']];
+            $data['publishSettings'] = ['settings' => $publishMap['settings'], 'hasSettings' => $publishMap['hasSettings'], 'published' => (bool)($publishMap['published'] ?? false)];
             $this->htmlResponse(View::channelDetail($data, $ctx));
             return;
         }
@@ -2565,10 +2565,13 @@ final class HttpKernel
             $cid = $this->publishChannelId($name);
             $exposure[$name] = \Streaming\Kernel\PublishMapping::exposureForChannel($this->config, $settings, $cid, $cfg->data);
         }
+        $mappingState = $registry->mappingState();
         return [
             'settings' => $settings,
             'digest' => \Streaming\Kernel\PublishSettings::digest($settings),
             'hasSettings' => $registry->hasSettings(),
+            'published' => ($mappingState['applied'] ?? false) === true && ($mappingState['pending'] ?? false) !== true,
+            'mappingState' => $mappingState,
             'exposure' => $exposure,
             'tmpfs' => ['default' => \Streaming\Infrastructure\TmpfsManager::detect(['storage' => (array)($this->config['storage'] ?? [])])['default'] ?? null,
                 'serviceRoot' => \Streaming\Infrastructure\TmpfsManager::settings(['storage' => (array)($this->config['storage'] ?? [])])['serviceRoot']],

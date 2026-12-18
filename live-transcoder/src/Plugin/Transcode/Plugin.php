@@ -184,7 +184,16 @@ final class Plugin implements PluginInterface
                         }
                         $mount = (string)$sel['mount'];
                         $maxBytes = (int)$storage['maxBytes'];
-                        if ($maxBytes <= 0) {
+                        $derivedMax = false;
+                        if ($maxBytes <= 0 && !empty($storage['maxBytesExplicit'])) {
+                            $errors[] = 'storage.maxBytes 必须大于 0（显式配置 0 不允许）';
+                        } elseif ($maxBytes <= 0 && $followsDefault) {
+                            // W90 产品裁决：follow 输出落在内存盘且未显式配置 maxBytes 时，按快速创建同公式运行时派生默认配额（不写回 tvlist）。
+                            $freeBytes = (int)$sel['free'];
+                            $maxBytes = (int)min(1073741824, floor($freeBytes * 0.5));
+                            $maxBytes = max(min($maxBytes, (int)floor($freeBytes * 0.8)), min(16777216, (int)floor($freeBytes * 0.8)));
+                            $derivedMax = true;
+                        } elseif ($maxBytes <= 0) {
                             $errors[] = 'storage.maxBytes 必须大于 0（内存输出必须设置配额）';
                         } elseif ($maxBytes > (int)floor(((int)$sel['free']) * 0.8)) {
                             $errors[] = sprintf(
@@ -195,6 +204,8 @@ final class Plugin implements PluginInterface
                                 (int)$sel['free']
                             );
                         }
+                        $outputs[$index]['effectiveMaxBytes'] = $maxBytes;
+                        $outputs[$index]['derivedMaxBytes'] = $derivedMax;
                         $root = $explicitRoot;
                         if ($root === '' && $storage['root'] !== '' && \Streaming\Infrastructure\TmpfsManager::pathWithin($storage['root'], $mount)) {
                             $root = rtrim((string)$storage['root'], '/\\');
@@ -1613,7 +1624,8 @@ final class Plugin implements PluginInterface
                 'storageType' => ($primary !== null && (($primary['storage']['mode'] ?? 'disk') === 'memory')) ? 'tmpfs' : (strtolower(trim((string)$config->get('storage.type', 'disk'))) === 'tmpfs' ? 'tmpfs' : 'disk'),
                 'storageMode' => (string)($primary['storage']['mode'] ?? 'disk'),
                 'storageMount' => (string)($primary['storage']['mount'] ?? ''),
-                'storageMaxBytes' => (string)$this->storageMaxBytesInt($config),
+                'storageMaxBytes' => (string)($primary['effectiveMaxBytes'] ?? $this->storageMaxBytesInt($config)),
+                'storageMaxBytesDerived' => !empty($primary['derivedMaxBytes']) ? '1' : '',
                 'storageMaxAge' => (string)$this->storageMaxAgeSeconds($config),
                 'storageRoot' => ($primary !== null && !empty($primary['storage']['legacy']) && trim((string)$config->get('storage.root', '')) !== '')
                     ? trim((string)$config->get('storage.root', ''))
@@ -3243,6 +3255,8 @@ final class Plugin implements PluginInterface
             $errors[] = 'storage.type 只能是 disk/tmpfs';
             $type = 'disk';
         }
+        $storageRawData = is_array($config->data['storage'] ?? null) ? $config->data['storage'] : [];
+        $maxBytesExplicit = array_key_exists('maxBytes', $storageRawData);
         $rawMax = $config->get('storage.maxBytes', 0);
         $maxBytes = 0;
         if (is_bool($rawMax) || $rawMax === null) {
@@ -3296,7 +3310,7 @@ final class Plugin implements PluginInterface
                 }
             }
         }
-        return ['type' => $type, 'root' => $root, 'maxBytes' => $maxBytes, 'maxAge' => $maxAge];
+        return ['type' => $type, 'root' => $root, 'maxBytes' => $maxBytes, 'maxAge' => $maxAge, 'maxBytesExplicit' => $maxBytesExplicit];
     }
 
     private function storageMaxBytesInt(ChannelConfig $config): int

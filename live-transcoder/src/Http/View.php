@@ -531,9 +531,9 @@ final class View
         $followPrefix = (string)(\Streaming\Kernel\PublishSettings::resolve($pubSettingsForHint)['defaultPath'] ?? '/');
         $quickStorageHint = '默认输出目录跟随服务访问：缺省路径 ' . self::e($followPrefix) . ' 根下 &lt;频道ID&gt;/（'
             . self::e($followTypeLabel) . '，目录类型 ' . self::e($followTypeLabel) . '）'
-            . ($useMemoryDefault ? '；内存盘配额 '
+            . ($useMemoryDefault ? '；内存盘配额默认 '
                 . self::e(\Streaming\Infrastructure\StorageGuard::formatBytes($tmpfsDefaultQuota))
-                . '，停止或删除频道会清空内存输出' : '')
+                . '（可显式覆盖，留空自动派生 min(1GiB, 可用×50%)），停止或删除频道会清空内存输出' : '')
             . '；需要自定义目录或调整配额请展开高级配置';
 
         if ($advanced) {
@@ -897,6 +897,7 @@ final class View
                 <div class="hint">对应 #storage.root；输出未填目标时默认落到这里（允许符号链接到内存盘）</div></div>
               <div class="field"><label for="wiz-storage-max-bytes">容量上限（字节）</label>
                 <input id="wiz-storage-max-bytes" type="number" min="0" placeholder="内存盘必填，例如 4294967296">
+                <div class="hint">跟随服务访问的内存输出留空时自动派生默认配额（min(1GiB, 挂载可用×50%)），可显式覆盖</div>
                 <div class="hint">单频道配额；内存盘必须大于 0。可容纳频道数 = 挂载总量 × 90% ÷ 本值</div></div>
               <div class="field"><label for="wiz-storage-max-age">保留期</label>
                 <input id="wiz-storage-max-age" type="text" placeholder="0 或 off 不限；如 30s / 10m / 1h / 1d">
@@ -1051,7 +1052,8 @@ final class View
       ' . ($profileSummary !== '' ? '<span>编码配置 <b>' . self::e($profileSummary) . '</b></span>' : '') . '
       ' . ($description !== '' ? '<span>描述 <b>' . self::e($description) . '</b></span>' : '') . '
       ' . (!empty($data['publishExposure']['custom']) ? '<span>自定义输出目录，未通过服务访问提供</span>' : '') . '
-      ' . (!empty($data['publishExposure']['urls'][0]) ? '<span>服务访问 <b>' . self::e((string)$data['publishExposure']['urls'][0]) . '</b></span>' : '') . '
+      ' . (!empty($data['publishExposure']['urls'][0]) ? '<span>服务访问 <b>' . self::e((string)$data['publishExposure']['urls'][0]) . '</b>'
+          . (empty($data['publishSettings']['published']) ? '（未发布时 404 属预期，应用并发布后生效）' : '') . '</span>' : '') . '
     </div>
   </div>
   <div class="page-actions">
@@ -1833,12 +1835,22 @@ final class View
         if ($exposureRows === '') {
             $exposureRows = '<tr><td colspan="3"><div class="empty">暂无 HLS/DASH 输出</div></td></tr>';
         }
+        $psPublished = !empty($ps['published']);
+        $psHasSettings = !empty($ps['hasSettings']);
+        $psPort = (int)($psSettings['port'] ?? 0);
+        $psStatusText = !$psHasSettings
+            ? '尚未保存映射设置：当前按默认 / 与自动存储根解析；保存并应用后生效（未发布 404 属预期）'
+            : (!$psPublished
+                ? '已保存，应用并发布后生效（未发布 404 属预期）'
+                : '已应用并发布；专用流端口：' . ($psPort > 0 ? (string)$psPort : '未启用'));
         $psInit = [
             'settings' => $psSettings,
             'digest' => (string)($ps['digest'] ?? ''),
             'exposure' => $psExposure,
             'tmpfs' => is_array($ps['tmpfs'] ?? null) ? $ps['tmpfs'] : [],
             'hasSettings' => (bool)($ps['hasSettings'] ?? false),
+            'published' => $psPublished,
+            'port' => $psPort,
         ];
         $settingsCard = '<section class="card" id="publish-settings-card" style="margin-top:16px">'
             . '<div class="card-hd"><div><h3 class="card-title">缺省路径与存储根映射</h3>'
@@ -1859,7 +1871,7 @@ final class View
             . '<button class="btn btn-sm" type="button" data-action="pub-alias-add">添加额外前缀</button>'
             . '<button class="btn btn-primary" type="button" data-action="publish-settings-save">保存映射</button>'
             . '<button class="btn" type="button" data-action="publish-settings-apply">应用发布</button>'
-            . '<span class="hint" id="publish-settings-hint">保存前会显示受影响频道与新旧 URL 供确认；未发布时不对外暴露（404 属预期）</span></div>'
+            . '<span class="hint" id="publish-settings-hint">' . self::e($psStatusText) . ' · 保存前会显示受影响频道与新旧 URL 供确认</span></div>'
             . '<div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>频道/输出</th><th>输出目录</th><th>访问 URL</th></tr></thead><tbody>'
             . $exposureRows . '</tbody></table></div>'
             . '</div></section>';

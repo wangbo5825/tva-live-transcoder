@@ -84,6 +84,53 @@ final class PublishRegistry
         return is_array($data['settings'] ?? null) ? $data['settings'] : [];
     }
 
+    /** W90：映射应用状态（applied/pending/at/stream_port 等），驱动“已保存未应用/已发布”提示。 */
+    public function mappingState(): array
+    {
+        if (!is_file($this->file)) {
+            return [];
+        }
+        $data = json_decode((string)@file_get_contents($this->file), true);
+        if (!is_array($data)) {
+            return [];
+        }
+        return is_array($data['mapping_state'] ?? null) ? $data['mapping_state'] : [];
+    }
+
+    /**
+     * @param array<string,mixed> $state
+     */
+    public function saveMappingState(array $state): void
+    {
+        $data = [];
+        if (is_file($this->file)) {
+            $raw = json_decode((string)@file_get_contents($this->file), true);
+            if (is_array($raw)) {
+                $data = $raw;
+            }
+        }
+        if (!is_array($data['entries'] ?? null)) {
+            $data['entries'] = $this->all();
+        }
+        $data['mapping_state'] = $state;
+        $json = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if ($json === false) {
+            throw new \RuntimeException('服务访问映射状态无法序列化');
+        }
+        $dir = dirname($this->file);
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0700, true);
+        }
+        $tmp = $this->file . '.staging-' . bin2hex(random_bytes(4));
+        if (@file_put_contents($tmp, $json) === false) {
+            throw new \RuntimeException('写入服务访问映射状态失败');
+        }
+        if (!@rename($tmp, $this->file)) {
+            @unlink($tmp);
+            throw new \RuntimeException('替换服务访问映射状态失败');
+        }
+    }
+
     public function hasSettings(): bool
     {
         if (!is_file($this->file)) {

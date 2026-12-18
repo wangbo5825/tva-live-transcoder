@@ -2892,6 +2892,152 @@ TV;
         't498 view/kernel wire follow hints and service_access metadata'
     );
 
+    // ===== W90/T4-98：derived 配额、专用流端口片段、发布状态提示 =====
+    $fRegistry->saveSettings(['defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'port' => 0]);
+    $fFollowNoQuota = $fPlanBase . "#outputs.0.pathMode follow\n#outputs.0.storage.mode memory\n";
+    $fFollowExplicit = $fPlanBase . "#outputs.0.pathMode follow\n#outputs.0.storage.mode memory\n#storage.maxBytes 1048576\n";
+    $fFollowZero = $fPlanBase . "#outputs.0.pathMode follow\n#outputs.0.storage.mode memory\n#storage.maxBytes 0\n";
+    $fCustomNoQuota = $fPlanBase . "#outputs.0.pathMode custom\n#outputs.0.storage.mode memory\n#outputs.0.storage.mount /dev/shm\n#outputs.0.storage.root /dev/shm/{$cServiceRoot}/x\n";
+    if ($cLinux) {
+        $fDerivedPlan = $planner->plan($loader->loadString($fFollowNoQuota, 't498der'), $fCtx);
+        $fDerivedLabels = $fDerivedPlan->processes[0]->labels;
+        $fFree = (int)\Streaming\Infrastructure\TmpfsManager::detect(['storage' => $cCfg['storage']])['mounts'][0]['free'];
+        $fExpectQuota = (int)min(1073741824, floor($fFree * 0.5));
+        $fExpectQuota = max(min($fExpectQuota, (int)floor($fFree * 0.8)), min(16777216, (int)floor($fFree * 0.8)));
+        check(
+            ($fDerivedLabels['storageMaxBytesDerived'] ?? '') === '1'
+                && (string)($fDerivedLabels['storageMaxBytes'] ?? '') === (string)$fExpectQuota
+                && $fExpectQuota > 0 && $fExpectQuota <= (int)floor($fFree * 0.8),
+            't498 follow memory output derives default quota from mount free',
+            json_encode(['quota' => $fExpectQuota, 'labels' => $fDerivedLabels['storageMaxBytes'] ?? null, 'free' => $fFree])
+        );
+        $fExplicitPlan = $planner->plan($loader->loadString($fFollowExplicit, 't498exp'), $fCtx);
+        check(
+            ($fExplicitPlan->processes[0]->labels['storageMaxBytesDerived'] ?? 'x') === ''
+                && ($fExplicitPlan->processes[0]->labels['storageMaxBytes'] ?? '') === '1048576',
+            't498 explicit storage.maxBytes wins over derived quota'
+        );
+        $fZeroErr = '';
+        try {
+            $planner->plan($loader->loadString($fFollowZero, 't498zero'), $fCtx);
+        } catch (\Throwable $e) {
+            $fZeroErr = $e->getMessage();
+        }
+        check(str_contains($fZeroErr, 'storage.maxBytes'), 't498 explicit storage.maxBytes 0 rejected', $fZeroErr);
+    } else {
+        check(true, 't498 derived quota tests skipped (no tmpfs)');
+        check(true, 't498 explicit quota test skipped on non-tmpfs platform');
+        check(true, 't498 explicit zero quota test skipped on non-tmpfs platform');
+    }
+    $fCustomErr = '';
+    try {
+        $planner->plan($loader->loadString($fCustomNoQuota, 't498cust'), $fCtx);
+    } catch (\Throwable $e) {
+        $fCustomErr = $e->getMessage();
+    }
+    check(
+        str_contains($fCustomErr, 'storage.maxBytes') || (!$cLinux && str_contains($fCustomErr, 'storage.tmpfs.invalid')),
+        't498 custom memory output still requires explicit quota',
+        $fCustomErr
+    );
+    $fDataNoQuota = ['storage' => [], 'outputs' => [['name' => 'hls', 'type' => 'hls', 'pathMode' => 'follow', 'storage' => ['mode' => 'memory']]]];
+    $fDerivedExposure = \Streaming\Kernel\PublishMapping::exposureForChannel($fApp, ['defaultPath' => '/', 'root' => 'auto'], $fId, $fDataNoQuota)['outputs'][0]['service_access'] ?? [];
+    check(
+        array_key_exists('effectiveMaxBytes', $fDerivedExposure) && array_key_exists('derivedMaxBytes', $fDerivedExposure)
+            && ($cLinux
+                ? (($fDerivedExposure['derivedMaxBytes'] ?? false) === true && (int)($fDerivedExposure['effectiveMaxBytes'] ?? 0) > 0)
+                : (($fDerivedExposure['derivedMaxBytes'] ?? true) === false)),
+        't498 service_access exposes effectiveMaxBytes/derivedMaxBytes',
+        json_encode($fDerivedExposure, JSON_UNESCAPED_UNICODE)
+    );
+    // 专用流端口片段：只含流映射 + /admin* 404，无管理入口。
+    $fEntriesForPort = [
+        ['id' => 'm1', 'channel' => 'pubd', 'channel_id' => $cDiskId, 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'path' => '/' . $cDiskId, 'target' => $cTmp . '/media/hls/' . $cDiskId, 'access' => 'intranet', 'mapping' => true],
+        ['id' => 'm2', 'channel' => 'pubd', 'channel_id' => $cDiskId, 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'path' => '/live/' . $cDiskId, 'target' => $cTmp . '/media/hls/' . $cDiskId, 'access' => 'public', 'mapping' => true],
+    ];
+    $fDedicated = (new \Streaming\Kernel\PublishFragment($cTmp . '/site.caddy', $cTmp . '/rules'))->renderDedicated($fEntriesForPort, 18111, \Streaming\Kernel\PublishFragment::MODE_REMOTE_IP);
+    check(
+        str_starts_with($fDedicated['content'], ':18111 {')
+            && str_contains($fDedicated['content'], 'path /admin /admin/*')
+            && str_contains($fDedicated['content'], 'respond @tva_stream_admin 404')
+            && str_contains($fDedicated['content'], 'handle_path /' . $cDiskId . '/*')
+            && str_contains($fDedicated['content'], 'handle_path /live/' . $cDiskId . '/*')
+            && !str_contains($fDedicated['content'], 'admin/signin') && count($fDedicated['groups']) === 2,
+        'w90 dedicated stream port fragment has multi-prefix mappings and admin rejection'
+    );
+    $fPortBad = '';
+    try {
+        (new \Streaming\Kernel\PublishFragment($cTmp . '/site.caddy', $cTmp . '/rules'))->renderDedicated($fEntriesForPort, 80);
+    } catch (\Throwable $e) {
+        $fPortBad = $e->getMessage();
+    }
+    check(str_contains($fPortBad, '1024-65535'), 'w90 dedicated port outside 1024-65535 rejected');
+    // 旧 dedicated-port 入口保留，且端口冲突被拒绝。
+    $fOldDed = $cReq('publish.save', ['channel' => 'pubd', 'output' => '', 'kind' => 'HLS', 'mode' => 'dedicated-port', 'port' => 18105, 'access' => 'public']);
+    $fOldDedEntry = $cReq('publish.settings', []);
+    $fDigestNow = (string)($fOldDedEntry['data']['digest'] ?? '');
+    $fLegendState = (new \Streaming\Kernel\PublishRegistry($cTmp . '/config/publish.json'))->find((string)($fOldDed['data']['entry']['id'] ?? ''));
+    $fPortConflict = $cReq('publish.settings.save', ['defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'port' => 18105, 'if_digest' => $fDigestNow]);
+    $fPortMgmt = $cReq('publish.settings.save', ['defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'port' => 18100, 'if_digest' => $fDigestNow]);
+    $fPortLow = $cReq('publish.settings.save', ['defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'port' => 80, 'if_digest' => $fDigestNow]);
+    check(
+        ($fOldDed['ok'] ?? false) === true && (string)($fLegendState['mode'] ?? '') === 'dedicated-port' && (int)($fLegendState['port'] ?? 0) === 18105
+            && ($fPortConflict['status'] ?? 0) === 409
+            && ($fPortMgmt['status'] ?? 0) === 422 && ($fPortLow['status'] ?? 0) === 422,
+        'w90 legacy dedicated-port entry preserved and publish.port conflicts rejected',
+        json_encode(['conflict' => $fPortConflict['status'] ?? null, 'mgmt' => $fPortMgmt['status'] ?? null, 'low' => $fPortLow['status'] ?? null])
+    );
+    $fPortSave = $cReq('publish.settings.save', ['defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'port' => 18101, 'if_digest' => $fDigestNow]);
+    $fPortGet = $cReq('publish.settings', []);
+    check(
+        ($fPortSave['ok'] ?? false) === true && (int)($fPortSave['data']['settings']['port'] ?? 0) === 18101
+            && ($fPortGet['data']['published'] ?? false) === true
+            && (int)($fPortGet['data']['mappingState']['stream_port'] ?? 0) === 18101,
+        'w90 publish.port saved, applied and exposed in mapping state',
+        json_encode($fPortGet['data']['mappingState'] ?? null, JSON_UNESCAPED_UNICODE)
+    );
+    $fReg = new \Streaming\Kernel\PublishRegistry($cTmp . '/config/publish.json');
+    $fReg->saveMappingState(['applied' => false, 'pending' => true, 'at' => time(), 'stream_port' => 18101]);
+    $fSavedNotApplied = $cReq('publish.settings', []);
+    $fPageUnpublished = \Streaming\Http\View::services(['services' => [], 'channels' => [], 'publishSettings' => [
+        'settings' => ['defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'port' => 18101], 'digest' => 'd', 'hasSettings' => true,
+        'published' => false, 'exposure' => [], 'tmpfs' => [],
+    ]], ['caps' => []]);
+    $fPagePublished = \Streaming\Http\View::services(['services' => [], 'channels' => [], 'publishSettings' => [
+        'settings' => ['defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'port' => 18101], 'digest' => 'd', 'hasSettings' => true,
+        'published' => true, 'exposure' => [], 'tmpfs' => [],
+    ]], ['caps' => []]);
+    check(
+        ($fSavedNotApplied['data']['published'] ?? true) === false
+            && str_contains($fPageUnpublished, '已保存，应用并发布后生效')
+            && str_contains($fPageUnpublished, '未发布 404 属预期')
+            && str_contains($fPagePublished, '已应用并发布')
+            && str_contains($fPagePublished, '专用流端口：18101'),
+        'w90 publish status hints unified across settings card/API'
+    );
+    $fAppJsW90 = (string)file_get_contents($root . '/public/assets/app.js');
+    check(
+        str_contains($fAppJsW90, '已保存，应用并发布后生效') && str_contains($fAppJsW90, '配额未填写时自动派生，可显式覆盖'),
+        'w90 app.js hints unified for publish state and derived quota'
+    );
+    $fViewSrcW90 = (string)file_get_contents($root . '/src/Http/View.php');
+    check(
+        str_contains($fViewSrcW90, '跟随服务访问的内存输出留空时自动派生默认配额')
+            && str_contains($fViewSrcW90, '未发布时 404 属预期，应用并发布后生效'),
+        'w90 view hints derived quota and publish state'
+    );
+    // 访问策略沿用：新映射入口默认 intranet，同频道同目录旧 entry 沿用其 access/allow/deny。
+    $fPolicyEntries = \Streaming\Kernel\PublishMapping::mappingEntries($fApp, ['defaultPath' => '/', 'root' => $cTmp . '/media/hls', 'aliases' => [], 'port' => 0], [
+        ['channel' => 'pubd', 'channel_id' => $cDiskId, 'data' => ['outputs' => [['name' => 'hls', 'type' => 'hls', 'pathMode' => 'follow']]]],
+    ], [
+        ['id' => 'old', 'channel' => 'pubd', 'channel_id' => $cDiskId, 'target' => $cTmp . '/media/hls/' . $cDiskId, 'mode' => 'frampp-subpath', 'access' => 'custom', 'allow' => ['10.0.0.0/8'], 'deny' => ['10.9.9.9']],
+    ]);
+    check(
+        ($fPolicyEntries[0]['access'] ?? '') === 'custom' && ($fPolicyEntries[0]['allow'][0] ?? '') === '10.0.0.0/8'
+            && ($fPolicyEntries[0]['deny'][0] ?? '') === '10.9.9.9',
+        'w90 mapping entry inherits legacy access policy for same channel/target'
+    );
+
     $savedSettings = $setServer->handle([
         'request_id' => 'req-set-1', 'actor' => 'test', 'action' => 'settings.save',
         'payload' => ['runtime' => ['tick_ms' => 2000, 'log_keep_days' => 14]],

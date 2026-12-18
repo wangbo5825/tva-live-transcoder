@@ -1395,9 +1395,12 @@ final class ControlServer
     private function publishSettingsSummary(array $settings, ?string $channelId = null): array
     {
         $resolved = \Streaming\Kernel\PublishSettings::resolve($settings);
+        $mappingState = $this->publishRegistry()->mappingState();
         $data = [
             'settings' => $resolved,
             'digest' => \Streaming\Kernel\PublishSettings::digest($resolved),
+            'published' => ($mappingState['applied'] ?? false) === true && ($mappingState['pending'] ?? false) !== true,
+            'mappingState' => $mappingState,
             'auto' => \Streaming\Infrastructure\TmpfsManager::detect(['storage' => (array)($this->config['storage'] ?? [])]),
             'memorySweepSeconds' => \Streaming\Infrastructure\TmpfsManager::settings(['storage' => (array)($this->config['storage'] ?? [])])['memorySweepSeconds'],
         ];
@@ -1450,6 +1453,18 @@ final class ControlServer
         } catch (\InvalidArgumentException $e) {
             throw new ControlError('publish.invalid', $e->getMessage(), 422);
         }
+        // W90：专用流端口校验——0 关闭；不得与管理端口相同，也不得与旧独立端口入口冲突。
+        if ((int)$new['port'] !== 0) {
+            $managementPort = (int)($this->config['publish']['port'] ?? 18100);
+            if ((int)$new['port'] === $managementPort) {
+                throw new ControlError('publish.invalid', 'publish.port 不能与管理端口相同', 422);
+            }
+            foreach ($registry->all() as $existingEntry) {
+                if ((string)($existingEntry['mode'] ?? '') === 'dedicated-port' && (int)($existingEntry['port'] ?? 0) === (int)$new['port']) {
+                    throw new ControlError('publish.invalid', 'publish.port 与已有独立端口入口冲突: ' . (int)$new['port'], 409);
+                }
+            }
+        }
         $channels = $this->publishChannelList();
         $affected = \Streaming\Kernel\PublishMapping::affected($this->config, $old, $new, $channels);
         // 二次确认：preview=true 只校验并返回受影响频道/输出与新旧 URL，不保存、不应用。
@@ -1475,9 +1490,17 @@ final class ControlServer
         }
         $pid = '';
         if (($synced['pending'] ?? false) === true) {
-            $pid = $this->spawnFinalizer($this->enrichPublishEntries($registry->all()), true, (string)($synced['backup'] ?? ''), 'settings');
+            $pid = $this->spawnFinalizer($this->enrichPublishEntries($registry->all()), true, (string)($synced['backup'] ?? ''), 'settings', $new);
             $synced['finalizer_pid'] = $pid;
         }
+        $registry->saveMappingState([
+            'applied' => ($synced['pending'] ?? false) !== true,
+            'pending' => ($synced['pending'] ?? false) === true,
+            'at' => time(),
+            'stream_port' => (int)$new['port'],
+            'stream_site' => (string)($synced['stream_site'] ?? ''),
+            'groups' => (int)($synced['groups'] ?? 0),
+        ]);
         $this->store->addEvent(null, '', 'publish.settings_saved', null, 'ok', 'control', 'defaultPath=' . $new['defaultPath'] . ' root=' . $new['root'] . ' aliases=' . count($new['aliases']) . ' affected=' . count($affected));
         return [
             'settings' => $new,
@@ -1544,8 +1567,16 @@ final class ControlServer
         $settings = \Streaming\Kernel\PublishSettings::resolve($registry->settings());
         $synced = $this->syncPublish($registry->all(), true, true, true);
         if (($synced['pending'] ?? false) === true) {
-            $synced['finalizer_pid'] = $this->spawnFinalizer($this->enrichPublishEntries($registry->all()), true, (string)($synced['backup'] ?? ''), 'mapping');
+            $synced['finalizer_pid'] = $this->spawnFinalizer($this->enrichPublishEntries($registry->all()), true, (string)($synced['backup'] ?? ''), 'mapping', $settings);
         }
+        $registry->saveMappingState([
+            'applied' => ($synced['pending'] ?? false) !== true,
+            'pending' => ($synced['pending'] ?? false) === true,
+            'at' => time(),
+            'stream_port' => (int)$settings['port'],
+            'stream_site' => (string)($synced['stream_site'] ?? ''),
+            'groups' => (int)($synced['groups'] ?? 0),
+        ]);
         $this->store->addEvent(null, '', 'publish.mapping_applied', null, 'applied', 'control', 'defaultPath=' . $settings['defaultPath'] . ' aliases=' . count($settings['aliases']) . ' groups=' . (int)($synced['groups'] ?? 0));
         return ['settings' => $settings, 'digest' => \Streaming\Kernel\PublishSettings::digest($settings), 'apply' => $synced];
     }
@@ -1558,18 +1589,18 @@ final class ControlServer
      */
     private function syncPublish(array $entries, bool $selfTest, bool $defer = false, bool $includeMapping = false): array
     {
+        $publishSettings = \Streaming\Kernel\PublishSettings::resolve($this->publishRegistry()->settings());
         if ($includeMapping) {
-            $settings = $this->publishRegistry()->settings();
-            $mappingEntries = \Streaming\Kernel\PublishMapping::mappingEntries($this->config, $settings, $this->publishChannelList(), $entries);
+            $mappingEntries = \Streaming\Kernel\PublishMapping::mappingEntries($this->config, $publishSettings, $this->publishChannelList(), $entries);
             $entries = array_merge($entries, $mappingEntries);
         }
         $entries = $this->enrichPublishEntries($entries);
         $this->validatePublishEntries($entries);
         try {
             if ($this->publishSync !== null) {
-                return ($this->publishSync)($entries, $selfTest);
+                return ($this->publishSync)($entries, $selfTest, $publishSettings);
             }
-            return (new \Streaming\Kernel\PublishAccessSync($this->config))->sync($entries, $selfTest, $defer);
+            return (new \Streaming\Kernel\PublishAccessSync($this->config))->sync($entries, $selfTest, $defer, $publishSettings);
         } catch (\Streaming\Kernel\PublishAccessException $e) {
             throw new ControlError($e->errorCode, $e->getMessage(), $e->status);
         } catch (\RuntimeException $e) {
@@ -1583,8 +1614,9 @@ final class ControlServer
      *
      * @param list<array<string,mixed>> $entries
      */
-    private function spawnFinalizer(array $entries, bool $selfTest, string $backup, string $id): string
+    private function spawnFinalizer(array $entries, bool $selfTest, string $backup, string $id, array $settings = []): string
     {
+        $settings = $settings !== [] ? $settings : $this->publishRegistry()->settings();
         $publish = is_array($this->config['publish'] ?? null) ? $this->config['publish'] : [];
         $frankenphp = (string)($publish['caddy_bin'] ?? '');
         $root = rtrim((string)($this->config['paths']['root'] ?? ''), '/\\');
@@ -1593,7 +1625,8 @@ final class ControlServer
             return '';
         }
         $payload = (string)json_encode(
-            ['id' => $id, 'entries' => $entries, 'self_test' => $selfTest, 'backup' => $backup],
+            ['id' => $id, 'entries' => $entries, 'self_test' => $selfTest, 'backup' => $backup,
+                'publish_settings' => \Streaming\Kernel\PublishSettings::resolve($settings)],
             JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
         );
         $log = $root . '/var/log/publish-finalize.log';

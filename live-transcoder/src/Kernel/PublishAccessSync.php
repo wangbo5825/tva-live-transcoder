@@ -35,6 +35,7 @@ final class PublishAccessSync
     private readonly \Closure $sleep;
 
     private readonly string $siteFile;
+    private readonly string $streamSiteFile;
     private readonly string $rulesDir;
     private readonly string $caddyfile;
     private readonly string $caddyBin;
@@ -55,6 +56,8 @@ final class PublishAccessSync
         $publish = is_array($config['publish'] ?? null) ? $config['publish'] : [];
         $framppHome = (string)($publish['frampp_home'] ?? ($repo . '/tva_run/frampp'));
         $this->siteFile = (string)($publish['site_fragment'] ?? ($framppHome . '/etc/caddy.d/tva-transcoder.caddy'));
+        // T4-87/W90：独立流端口站点片段（仅流映射，无管理界面/API）。
+        $this->streamSiteFile = (string)($publish['stream_site_fragment'] ?? (dirname($this->siteFile) . '/tva-transcoder-stream.caddy'));
         $this->caddyfile = (string)($publish['caddyfile'] ?? ($framppHome . '/etc/Caddyfile'));
         $this->caddyBin = (string)($publish['caddy_bin'] ?? ($framppHome . '/modules/frankenphp/frankenphp'));
         $this->framppBin = (string)($publish['frampp_bin'] ?? ($framppHome . '/bin/frampp'));
@@ -91,8 +94,9 @@ final class PublishAccessSync
      * @param list<array<string,mixed>> $entries
      * @return array<string,mixed>
      */
-    public function sync(array $entries, bool $selfTest = true, bool $defer = false): array
+    public function sync(array $entries, bool $selfTest = true, bool $defer = false, ?array $publishSettings = null): array
     {
+        $streamPort = is_array($publishSettings) ? (int)($publishSettings['port'] ?? 0) : 0;
         if (!is_file($this->siteFile)) {
             throw new PublishAccessException('publish.site_missing', '发布站点配置不存在', 503);
         }
@@ -116,6 +120,13 @@ final class PublishAccessSync
         $mode = PublishFragment::MODE_ACCESS_FILTER;
         $restartAttempted = false;
         try {
+            $streamRendered = null;
+            if ($streamPort > 0) {
+                $streamRendered = $fragment->renderDedicated($entries, $streamPort, $mode);
+                $this->writeAtomic($this->streamSiteFile, $streamRendered['content']);
+            } elseif (is_file($this->streamSiteFile)) {
+                @unlink($this->streamSiteFile);
+            }
             $this->writeFragment($rendered['content'], $rendered['rules']);
             $validation = $this->validate();
             if ($validation['exit'] !== 0 && $this->looksLikeMissingAccessModule($validation['err'])) {
@@ -123,11 +134,22 @@ final class PublishAccessSync
                 $mode = PublishFragment::MODE_REMOTE_IP;
                 $rendered = $fragment->render($entries, $mode);
                 $this->writeFragment($rendered['content'], []);
+                if ($streamPort > 0) {
+                    $streamRendered = $fragment->renderDedicated($entries, $streamPort, $mode);
+                    $this->writeAtomic($this->streamSiteFile, $streamRendered['content']);
+                }
                 $validation = $this->validate();
             }
             if ($validation['exit'] !== 0) {
                 error_log('[publish] validate failed: ' . $this->tail($validation['err']));
                 throw new PublishAccessException('publish.invalid', '发布配置校验失败，请检查规则与路径', 422);
+            }
+            if ($streamPort > 0 && $streamRendered !== null) {
+                $streamValidation = $this->validateFile($this->streamSiteFile);
+                if ($streamValidation['exit'] !== 0) {
+                    error_log('[publish] stream validate failed: ' . $this->tail($streamValidation['err']));
+                    throw new PublishAccessException('publish.invalid', '专用流端口配置校验失败，请检查端口与路径', 422);
+                }
             }
 
             if ($defer) {
@@ -140,6 +162,8 @@ final class PublishAccessSync
                     'rules' => array_keys($rendered['rules']),
                     'backup' => $backup,
                     'groups_detail' => $rendered['groups'],
+                    'stream_port' => $streamPort,
+                    'stream_site' => $streamPort > 0 ? $this->streamSiteFile : '',
                 ];
             }
 
@@ -149,7 +173,7 @@ final class PublishAccessSync
                 throw $this->applyFailure($applied);
             }
             if ($selfTest) {
-                $this->selfTest($rendered['groups']);
+                $this->selfTest($rendered['groups'], $streamPort, is_array($streamRendered) ? (array)($streamRendered['groups'] ?? []) : []);
             }
             $this->cleanupRules($rendered['rules']);
             $this->pruneBackups();
@@ -161,6 +185,8 @@ final class PublishAccessSync
                 'rules' => array_keys($rendered['rules']),
                 'backup' => $backup,
                 'groups_detail' => $rendered['groups'],
+                'stream_port' => $streamPort,
+                'stream_site' => $streamPort > 0 ? $this->streamSiteFile : '',
             ];
         } catch (\Throwable $e) {
             $this->restore($backup);
@@ -189,18 +215,20 @@ final class PublishAccessSync
      * @param list<array<string,mixed>> $entries
      * @return array<string,mixed>
      */
-    public function finalize(array $entries, bool $selfTest, string $backup): array
+    public function finalize(array $entries, bool $selfTest, string $backup, ?array $publishSettings = null): array
     {
         $fragment = new PublishFragment($this->siteFile, $this->rulesDir);
         $mode = PublishFragment::MODE_ACCESS_FILTER;
+        $streamPort = is_array($publishSettings) ? (int)($publishSettings['port'] ?? 0) : 0;
         $rendered = $fragment->render($entries, $mode);
+        $streamRendered = $streamPort > 0 ? $fragment->renderDedicated($entries, $streamPort, $mode) : null;
         try {
             $applied = $this->applyConfig();
             if ($applied['exit'] !== 0 || !$this->waitUp()) {
                 throw $this->applyFailure($applied);
             }
             if ($selfTest) {
-                $this->selfTest($rendered['groups']);
+                $this->selfTest($rendered['groups'], $streamPort, is_array($streamRendered) ? (array)($streamRendered['groups'] ?? []) : []);
             }
             $this->cleanupRules($rendered['rules']);
             $this->pruneBackups();
@@ -213,6 +241,8 @@ final class PublishAccessSync
                 'rules' => array_keys($rendered['rules']),
                 'backup' => $backup,
                 'groups_detail' => $rendered['groups'],
+                'stream_port' => $streamPort,
+                'stream_site' => $streamPort > 0 ? $this->streamSiteFile : '',
             ];
         } catch (\Throwable $e) {
             $this->restore($backup);
@@ -233,6 +263,9 @@ final class PublishAccessSync
             throw new PublishAccessException('publish.backup_failed', '无法创建备份目录: ' . $dir, 500);
         }
         @copy($this->siteFile, $dir . '/site.caddy');
+        if (is_file($this->streamSiteFile)) {
+            @copy($this->streamSiteFile, $dir . '/stream.caddy');
+        }
         foreach (glob(rtrim($this->rulesDir, '/\\') . '/tva-access-*.rules') ?: [] as $file) {
             @copy($file, $dir . '/' . basename($file));
         }
@@ -302,11 +335,34 @@ final class PublishAccessSync
      *
      * @param list<array<string,mixed>> $groups
      */
-    private function selfTest(array $groups): void
+    private function validateFile(string $file): array
+    {
+        return ($this->run)([$this->caddyBin, 'validate', '--config', $file]);
+    }
+
+    private function selfTest(array $groups, int $streamPort = 0, array $streamGroups = []): void
+    {
+        $this->selfTestPort($groups, $this->port);
+        if ($streamPort > 0) {
+            $this->selfTestPort($streamGroups, $streamPort);
+            foreach (['/admin', '/admin/signin'] as $adminPath) {
+                $response = ($this->http)('http://127.0.0.1:' . $streamPort . $adminPath);
+                $status = (int)($response['status'] ?? 0);
+                if ($status !== 404 && $status !== 403) {
+                    throw new PublishAccessException('publish.selftest_failed', "专用流端口不应提供管理入口：{$adminPath} 返回 {$status}", 500);
+                }
+            }
+        }
+    }
+
+    /**
+     * @param list<array<string,mixed>> $groups
+     */
+    private function selfTestPort(array $groups, int $port): void
     {
         foreach ($groups as $group) {
             $path = (string)($group['paths'][0] ?? '/');
-            $response = ($this->http)('http://127.0.0.1:' . $this->port . $path);
+            $response = ($this->http)('http://127.0.0.1:' . $port . $path);
             $status = (int)($response['status'] ?? 0);
             $allowed = (bool)($group['loopback_allowed'] ?? false);
             if ($allowed && $status === 403) {
@@ -334,6 +390,12 @@ final class PublishAccessSync
         $site = $backup . '/site.caddy';
         if (is_file($site)) {
             @copy($site, $this->siteFile);
+        }
+        // 专用流端口片段：有备份则恢复，无备份（原未启用）则移除新生成的片段。
+        if (is_file($backup . '/stream.caddy')) {
+            @copy($backup . '/stream.caddy', $this->streamSiteFile);
+        } elseif (is_file($this->streamSiteFile)) {
+            @unlink($this->streamSiteFile);
         }
         foreach (glob(rtrim($this->rulesDir, '/\\') . '/tva-access-*.rules') ?: [] as $file) {
             @unlink($file);

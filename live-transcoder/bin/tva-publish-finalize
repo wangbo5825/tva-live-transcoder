@@ -45,8 +45,17 @@ $markEntry = static function (array $fields) use ($registry, $id): void {
 };
 
 $sync = new PublishAccessSync($config);
+$publishSettings = is_array($payload['publish_settings'] ?? null) ? $payload['publish_settings'] : null;
 try {
-    $result = $sync->finalize($entries, $selfTest, $backup);
+    $result = $sync->finalize($entries, $selfTest, $backup, $publishSettings);
+    $registry->saveMappingState([
+        'applied' => true,
+        'pending' => false,
+        'at' => time(),
+        'stream_port' => (int)($result['stream_port'] ?? 0),
+        'stream_site' => (string)($result['stream_site'] ?? ''),
+        'groups' => (int)($result['groups'] ?? 0),
+    ]);
     $markEntry([
         'apply_state' => 'applied',
         'applied_at' => time(),

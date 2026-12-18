@@ -86,6 +86,21 @@ final class PublishMapping
                 continue;
             }
             $abbr = is_array($output['abr'] ?? null) && !empty($output['abr']['enabled']);
+            // W90：follow 输出落在内存盘且未显式配置 maxBytes 时，按快速创建同公式派生默认配额（只读展示，不写回 tvlist）。
+            $storageData = is_array($data['storage'] ?? null) ? $data['storage'] : [];
+            $explicitSet = array_key_exists('maxBytes', $storageData);
+            $explicitMax = (int)($storageData['maxBytes'] ?? 0);
+            $effectiveMax = $explicitMax;
+            $derivedMax = false;
+            if ($follows && $mode === 'memory' && (!$explicitSet || $explicitMax <= 0)) {
+                $mountBase = (string)($ft['mount'] ?? '');
+                $freeBytes = $mountBase !== '' ? (int)@disk_free_space($mountBase) : 0;
+                if ($freeBytes > 0) {
+                    $effectiveMax = (int)min(1073741824, floor($freeBytes * 0.5));
+                    $effectiveMax = max(min($effectiveMax, (int)floor($freeBytes * 0.8)), min(16777216, (int)floor($freeBytes * 0.8)));
+                    $derivedMax = true;
+                }
+            }
             $out[] = [
                 'name' => (string)($output['name'] ?? ('out' . ((int)$index + 1))),
                 'type' => $type,
@@ -94,6 +109,8 @@ final class PublishMapping
                 'target' => rtrim($target, '/\\'),
                 'mode' => $mode,
                 'followsDefault' => $follows,
+                'effectiveMaxBytes' => $effectiveMax,
+                'derivedMaxBytes' => $derivedMax,
             ];
         }
         return $out;
@@ -192,6 +209,8 @@ final class PublishMapping
                 'rootType' => $exposed ? (string)$matchedType : 'custom',
                 'exposed' => $exposed,
                 'url' => $exposed ? $urls[0] : null,
+                'effectiveMaxBytes' => (int)($out['effectiveMaxBytes'] ?? 0),
+                'derivedMaxBytes' => (bool)($out['derivedMaxBytes'] ?? false),
             ];
             $outputs[] = [
                 'name' => $out['name'], 'type' => $out['type'], 'kind' => $out['kind'], 'target' => $target,
