@@ -400,7 +400,8 @@ final class View
             $sourceHtml = '<span class="source-url" title="' . self::e($channel['source']) . '">' . self::e($channel['source'] ?: '—') . '</span>';
             $rows .= '<tr data-status="' . self::e($key) . '" data-quality="' . self::e((string)($quality['state'] ?? 'none')) . '" data-search="' . self::e(strtolower($name . ' ' . ($channel['source'] ?? ''))) . '">'
                 . '<td><a class="name" href="/channels/' . rawurlencode($name) . '">' . self::e($name) . '</a>'
-                . '<div class="sub">' . ($channelId !== '' ? '#' . self::e($channelId) : '') . '<span class="adv-only">' . ($channelId !== '' ? ' · ' : '') . self::e($type) . '</span></div></td>'
+                . '<div class="sub">' . ($channelId !== '' ? '#' . self::e($channelId) : '') . '<span class="adv-only">' . ($channelId !== '' ? ' · ' : '') . self::e($type) . '</span>'
+                . (!empty($channel['publish_custom']) ? ' · 自定义输出目录，未通过服务访问提供' : '') . '</div></td>'
                 . '<td>' . self::statePill((string)$channel['observed']) . '<div class="sub">' . self::e(self::comboInfo((string)$channel['desired'], (string)$channel['observed'])['text']) . '</div></td>'
                 . '<td>' . self::qualityCell($quality) . '</td>'
                 . '<td class="adv-only">' . self::e($type ?: '—') . '</td>'
@@ -1017,6 +1018,7 @@ final class View
       ' . ($sourceSummary !== '' ? '<span>输入 <b class="mono">' . self::e($sourceSummary) . '</b></span>' : '') . '
       ' . ($profileSummary !== '' ? '<span>编码配置 <b>' . self::e($profileSummary) . '</b></span>' : '') . '
       ' . ($description !== '' ? '<span>描述 <b>' . self::e($description) . '</b></span>' : '') . '
+      ' . (!empty($data['publishExposure']['custom']) ? '<span>自定义输出目录，未通过服务访问提供</span>' : '') . '
     </div>
   </div>
   <div class="page-actions">
@@ -1761,10 +1763,79 @@ final class View
         $source = (string)($data['source'] ?? 'derived');
         $sourceLabel = $source === 'publish.json' ? '发布配置' : '频道输出';
 
+        // T4-87：服务访问缺省路径与存储根映射卡。
+        $ps = is_array($data['publishSettings'] ?? null) ? $data['publishSettings'] : [];
+        $psSettings = is_array($ps['settings'] ?? null) ? $ps['settings'] : ['defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'port' => 0];
+        $psExposure = is_array($ps['exposure'] ?? null) ? $ps['exposure'] : [];
+        $aliasHtml = '';
+        foreach ((array)($psSettings['aliases'] ?? []) as $i => $alias) {
+            if (!is_array($alias)) {
+                continue;
+            }
+            $aliasHtml .= '<div class="form-grid pub-alias-row" style="margin-top:8px">'
+                . '<div class="field"><label>额外前缀</label><input type="text" data-alias-field="prefix" value="' . self::e((string)($alias['prefix'] ?? '')) . '" placeholder="/live"></div>'
+                . '<div class="field"><label>指向的存储根</label><input type="text" data-alias-field="root" value="' . self::e((string)($alias['root'] ?? 'auto')) . '" placeholder="auto 或绝对目录"></div>'
+                . '<div class="field" style="align-self:end"><button class="btn btn-sm btn-danger" type="button" data-action="pub-alias-remove">移除前缀</button></div>'
+                . '</div>';
+        }
+        $exposureRows = '';
+        foreach ($psExposure as $channelName => $exp) {
+            if (!is_array($exp)) {
+                continue;
+            }
+            foreach ((array)($exp['outputs'] ?? []) as $o) {
+                if (!is_array($o)) {
+                    continue;
+                }
+                $urls = (array)($o['urls'] ?? []);
+                $exposureRows .= '<tr>'
+                    . '<td><span class="name">' . self::e((string)$channelName) . '</span><div class="sub">' . self::e((string)($o['name'] ?? '')) . ' · ' . self::e((string)($o['kind'] ?? 'HLS')) . '</div></td>'
+                    . '<td class="mono">' . self::e((string)($o['target'] ?? '')) . '</td>'
+                    . '<td>' . ($urls === []
+                        ? '<span class="pill idle">未暴露</span><div class="sub">自定义输出目录，未通过服务访问提供</div>'
+                        : implode('<br>', array_map(static fn (string $u): string => '<span class="source-url">' . self::e($u) . '</span>', $urls)))
+                    . '</td></tr>';
+            }
+        }
+        if ($exposureRows === '') {
+            $exposureRows = '<tr><td colspan="3"><div class="empty">暂无 HLS/DASH 输出</div></td></tr>';
+        }
+        $psInit = [
+            'settings' => $psSettings,
+            'digest' => (string)($ps['digest'] ?? ''),
+            'exposure' => $psExposure,
+            'tmpfs' => is_array($ps['tmpfs'] ?? null) ? $ps['tmpfs'] : [],
+            'hasSettings' => (bool)($ps['hasSettings'] ?? false),
+        ];
+        $settingsCard = '<section class="card" id="publish-settings-card" style="margin-top:16px">'
+            . '<div class="card-hd"><div><h3 class="card-title">缺省路径与存储根映射</h3>'
+            . '<div class="card-sub">缺省前缀（/ → /频道ID/playlist.m3u8；可设 /live）；存储根 auto 跟随各频道输出（内存盘优先），也可指定内存盘目录或磁盘目录；额外前缀可同时提供多条 URL</div></div></div>'
+            . '<div class="card-bd">'
+            . '<script type="application/json" id="publish-settings-init">' . (json_encode($psInit, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP) ?: '{}') . '</script>'
+            . '<div class="form-grid">'
+            . '<div class="field"><label for="pub-default-path">缺省路径</label><input id="pub-default-path" type="text" value="' . self::e((string)($psSettings['defaultPath'] ?? '/')) . '" placeholder="/ 或 /live">'
+            . '<div class="hint">/ 开头的段仅小写字母、数字、下划线、连字符；保留名不可用</div></div>'
+            . '<div class="field"><label for="pub-root-mode">缺省存储根</label><select id="pub-root-mode">'
+            . '<option value="auto"' . (((string)($psSettings['root'] ?? 'auto')) === 'auto' ? ' selected' : '') . '>自动（跟随频道输出存储，内存盘优先）</option>'
+            . '<option value="custom"' . (((string)($psSettings['root'] ?? 'auto')) !== 'auto' ? ' selected' : '') . '>指定目录</option></select>'
+            . '<input id="pub-root-path" type="text" style="margin-top:6px" value="' . self::e((string)($psSettings['root'] ?? 'auto') === 'auto' ? '' : (string)$psSettings['root']) . '" placeholder="绝对目录，如 /dev/shm/streaming2026/live-transcoder"></div>'
+            . '<div class="field"><label for="pub-port">独立流端口（可选）</label><input id="pub-port" type="number" min="0" max="65535" value="' . (int)($psSettings['port'] ?? 0) . '" placeholder="0 关闭"></div>'
+            . '</div>'
+            . '<div id="pub-alias-list">' . $aliasHtml . '</div>'
+            . '<div class="config-actions" style="margin-top:8px">'
+            . '<button class="btn btn-sm" type="button" data-action="pub-alias-add">添加额外前缀</button>'
+            . '<button class="btn btn-primary" type="button" data-action="publish-settings-save">保存映射</button>'
+            . '<button class="btn" type="button" data-action="publish-settings-apply">应用发布</button>'
+            . '<span class="hint" id="publish-settings-hint">保存前会显示受影响频道与新旧 URL 供确认；未发布时不对外暴露（404 属预期）</span></div>'
+            . '<div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>频道/输出</th><th>输出目录</th><th>访问 URL</th></tr></thead><tbody>'
+            . $exposureRows . '</tbody></table></div>'
+            . '</div></section>';
+
         $body = '<div class="page-head">'
             . '<div><h1 class="page-title">服务访问</h1><div class="page-sub">' . count($services) . ' 个入口 · HLS/DASH 静态发布 · 来源 ' . self::e($sourceLabel) . '</div></div>'
             . '<div class="page-actions"><button class="btn btn-primary" data-action="publish-new">新建访问入口</button></div>'
             . '</div>'
+            . $settingsCard
             . '<script type="application/json" id="publish-init">' . $init . '</script>'
             . '<div class="kpi-grid" style="grid-template-columns:repeat(4,minmax(0,1fr))">'
             . '<div class="kpi"><div class="kpi-label">入口</div><div class="kpi-value">' . count($services) . '</div><div class="kpi-foot">HLS / DASH</div></div>'

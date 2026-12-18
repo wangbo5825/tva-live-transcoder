@@ -1,0 +1,315 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Streaming\Kernel;
+
+/**
+ * T4-87：服务访问「前缀 → 存储根」映射计算。
+ *
+ * 输入频道输出目录（tvlist 数据）与 publish 设置，输出：
+ * - 每个频道/输出在缺省路径与额外前缀下是否暴露及 URL；
+ * - 供站点片段使用的合成映射入口（mode=frampp-subpath，path=<前缀>/<channel_id>）；
+ * - 修改映射前后的受影响频道/输出与新旧 URL。
+ */
+final class PublishMapping
+{
+    /** @param array<string,mixed> $appConfig @param array<string,mixed> $settings */
+    public static function prefixes(array $settings): array
+    {
+        $resolved = PublishSettings::resolve($settings);
+        $out = [['prefix' => $resolved['defaultPath'], 'root' => $resolved['root']]];
+        foreach ($resolved['aliases'] as $alias) {
+            $out[] = ['prefix' => $alias['prefix'], 'root' => $alias['root']];
+        }
+        return $out;
+    }
+
+    /**
+     * 频道的 HLS/DASH 输出目录（与 B 批计划规则一致；缺省不存在的目录也能推导）。
+     *
+     * @param array<string,mixed> $appConfig
+     * @param array<string,mixed> $data tvlist 解析数据（outputs/storage）
+     * @return list<array{name:string,type:string,kind:string,abr:bool,target:string,mode:string}>
+     */
+    public static function outputs(array $appConfig, array $data, string $channelId): array
+    {
+        $storage = is_array($data['storage'] ?? null) ? $data['storage'] : [];
+        $channelTmpfs = strtolower((string)($storage['type'] ?? 'disk')) === 'tmpfs';
+        $media = rtrim((string)($appConfig['paths']['media'] ?? ''), '/\\');
+        $storageConfig = ['storage' => is_array($appConfig['storage'] ?? null) ? $appConfig['storage'] : []];
+        $settings = \Streaming\Infrastructure\TmpfsManager::settings($storageConfig);
+        $detect = null;
+        $out = [];
+        foreach ((array)($data['outputs'] ?? []) as $index => $output) {
+            if (!is_array($output)) {
+                continue;
+            }
+            $type = strtolower((string)($output['type'] ?? ''));
+            if (!in_array($type, ['hls', 'dash'], true)) {
+                continue;
+            }
+            $st = is_array($output['storage'] ?? null) ? $output['storage'] : [];
+            $declared = strtolower(trim((string)($st['mode'] ?? '')));
+            $mode = $declared !== '' ? $declared : ($channelTmpfs ? 'memory' : 'disk');
+            $target = trim((string)($output['path'] ?? ''));
+            if ($target === '') {
+                $target = trim((string)($st['root'] ?? ''));
+            }
+            if ($target === '') {
+                if ($mode === 'memory') {
+                    $mount = trim((string)($st['mount'] ?? ''));
+                    if ($mount === '') {
+                        $detect ??= \Streaming\Infrastructure\TmpfsManager::detect($storageConfig);
+                        $mount = (string)($detect['default'] ?? '');
+                    }
+                    if ($mount !== '') {
+                        $target = rtrim($mount, '/') . '/' . $settings['serviceRoot'] . '/' . $channelId;
+                    } elseif ($channelTmpfs && trim((string)($storage['root'] ?? '')) !== '') {
+                        $target = rtrim((string)$storage['root'], '/\\') . '/' . $channelId;
+                    }
+                } elseif ($media !== '') {
+                    $target = $media . ($declared === 'disk' ? '/hls/' : '/') . $channelId;
+                }
+            }
+            if ($target === '') {
+                continue;
+            }
+            $abbr = is_array($output['abr'] ?? null) && !empty($output['abr']['enabled']);
+            $out[] = [
+                'name' => (string)($output['name'] ?? ('out' . ((int)$index + 1))),
+                'type' => $type,
+                'kind' => strtoupper($type),
+                'abr' => $abbr,
+                'target' => rtrim($target, '/\\'),
+                'mode' => $mode,
+            ];
+        }
+        return $out;
+    }
+
+    /**
+     * auto 根的基准目录：内存输出 = 探测到的内存盘 serviceRoot 目录（或其父级频道目录的父级），磁盘 = <media>/hls 或 <media>。
+     *
+     * @param array<string,mixed> $appConfig
+     * @param array{target:string,mode:string} $output
+     */
+    public static function autoBase(array $appConfig, array $output, string $channelId): ?string
+    {
+        $target = rtrim((string)$output['target'], '/\\');
+        if ($target === '') {
+            return null;
+        }
+        $media = rtrim((string)($appConfig['paths']['media'] ?? ''), '/\\');
+        if ($media !== '' && \Streaming\Infrastructure\TmpfsManager::pathWithin($target, $media)) {
+            $hls = $media . '/hls';
+            if (\Streaming\Infrastructure\TmpfsManager::pathWithin($target, $hls) && $target !== $hls) {
+                return $hls;
+            }
+            if ($target !== $media) {
+                return $media;
+            }
+        }
+        $storageConfig = ['storage' => is_array($appConfig['storage'] ?? null) ? $appConfig['storage'] : []];
+        $detect = \Streaming\Infrastructure\TmpfsManager::detect($storageConfig);
+        foreach ((array)($detect['mounts'] ?? []) as $entry) {
+            if (!is_array($entry) || empty($entry['writable'])) {
+                continue;
+            }
+            $mount = rtrim((string)$entry['mount'], '/');
+            $serviceDir = $mount . '/' . $detect['serviceRoot'];
+            if ($target !== $serviceDir && \Streaming\Infrastructure\TmpfsManager::pathWithin($target, $serviceDir)) {
+                return $serviceDir;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 频道各输出在缺省路径与额外前缀下的暴露结果。
+     *
+     * @param array<string,mixed> $appConfig
+     * @param array<string,mixed> $settings
+     * @param array<string,mixed> $data
+     * @return array{channel_id:string,outputs:list<array{name:string,type:string,kind:string,target:string,exposed:bool,custom:bool,urls:list<string>}>,urls:list<string>,custom:bool}
+     */
+    public static function exposureForChannel(array $appConfig, array $settings, string $channelId, array $data): array
+    {
+        $prefixes = self::prefixes($settings);
+        $outputs = [];
+        $allUrls = [];
+        $anyCustom = false;
+        foreach (self::outputs($appConfig, $data, $channelId) as $out) {
+            $target = $out['target'];
+            $urls = [];
+            foreach ($prefixes as $mapping) {
+                $base = $mapping['root'] === 'auto'
+                    ? self::autoBase($appConfig, $out, $channelId)
+                    : rtrim((string)$mapping['root'], '/\\');
+                if ($base === null || $base === '') {
+                    continue;
+                }
+                if ($target === $base || !\Streaming\Infrastructure\TmpfsManager::pathWithin($target, $base)) {
+                    continue;
+                }
+                $suffix = $out['kind'] === 'DASH' ? 'manifest.mpd' : ($out['abr'] ? 'master.m3u8' : 'playlist.m3u8');
+                $urls[] = PublishSettings::basePath((string)$mapping['prefix'], $channelId) . '/' . $suffix;
+            }
+            $urls = array_values(array_unique($urls));
+            $exposed = $urls !== [];
+            if (!$exposed) {
+                $anyCustom = true;
+            }
+            $allUrls = array_merge($allUrls, $urls);
+            $outputs[] = [
+                'name' => $out['name'], 'type' => $out['type'], 'kind' => $out['kind'], 'target' => $target,
+                'exposed' => $exposed, 'custom' => !$exposed, 'urls' => $urls,
+            ];
+        }
+        return [
+            'channel_id' => $channelId,
+            'outputs' => $outputs,
+            'urls' => array_values(array_unique($allUrls)),
+            'custom' => $anyCustom && $allUrls === [],
+            'note' => ($anyCustom && $allUrls === []) ? '自定义输出目录，未通过服务访问提供' : '',
+        ];
+    }
+
+    /**
+     * 为站点片段生成合成映射入口（只包含按当前设置暴露的频道输出）。
+     *
+     * @param array<string,mixed> $appConfig
+     * @param array<string,mixed> $settings
+     * @param list<array{channel:string,channel_id:string,data:array<string,mixed>}> $channels
+     * @param list<array<string,mixed>> $legacyEntries
+     * @return list<array<string,mixed>>
+     */
+    public static function mappingEntries(array $appConfig, array $settings, array $channels, array $legacyEntries = []): array
+    {
+        $prefixes = self::prefixes($settings);
+        $entries = [];
+        $covered = [];
+        foreach ($legacyEntries as $legacy) {
+            if (is_array($legacy) && (string)($legacy['mode'] ?? '') === 'frampp-subpath') {
+                $covered[rtrim((string)($legacy['path'] ?? ''), '/') . '|' . rtrim((string)($legacy['target'] ?? ''), '/\\')] = $legacy;
+            }
+        }
+        foreach ($channels as $channel) {
+            $name = (string)$channel['channel'];
+            $id = (string)$channel['channel_id'];
+            $data = is_array($channel['data'] ?? null) ? $channel['data'] : [];
+            foreach (self::outputs($appConfig, $data, $id) as $out) {
+                $target = $out['target'];
+                foreach ($prefixes as $mapping) {
+                    $base = $mapping['root'] === 'auto'
+                        ? self::autoBase($appConfig, $out, $id)
+                        : rtrim((string)$mapping['root'], '/\\');
+                    if ($base === null || $base === '' || $target === $base || !\Streaming\Infrastructure\TmpfsManager::pathWithin($target, $base)) {
+                        continue;
+                    }
+                    $path = PublishSettings::basePath((string)$mapping['prefix'], $id);
+                    $key = $path . '|' . $target;
+                    if (isset($covered[$key])) {
+                        continue;
+                    }
+                    $suffix = $out['kind'] === 'DASH' ? 'manifest.mpd' : ($out['abr'] ? 'master.m3u8' : 'playlist.m3u8');
+                    $policy = ['access' => 'intranet', 'allow' => [], 'deny' => []];
+                    foreach ($legacyEntries as $legacy) {
+                        if (is_array($legacy) && (string)($legacy['channel_id'] ?? '') === $id
+                            && rtrim((string)($legacy['target'] ?? ''), '/\\') === $target) {
+                            $policy = [
+                                'access' => (string)($legacy['access'] ?? 'intranet'),
+                                'allow' => (array)($legacy['allow'] ?? []),
+                                'deny' => (array)($legacy['deny'] ?? []),
+                            ];
+                            break;
+                        }
+                    }
+                    $entries[] = [
+                        'id' => 'map-' . substr(sha1($path . '|' . $target . '|' . $out['kind']), 0, 10),
+                        'channel' => $name,
+                        'channel_id' => $id,
+                        'output' => $out['name'],
+                        'kind' => $out['kind'],
+                        'abr' => $out['abr'],
+                        'mode' => 'frampp-subpath',
+                        'path' => $path,
+                        'target' => $target,
+                        'url' => $path . '/' . $suffix,
+                        'access' => $policy['access'],
+                        'allow' => $policy['allow'],
+                        'deny' => $policy['deny'],
+                        'mapping' => true,
+                    ];
+                }
+            }
+        }
+        return $entries;
+    }
+
+    /**
+     * 设置变更前后受影响频道/输出与新旧 URL（只列有变化的项）。
+     *
+     * @param array<string,mixed> $appConfig
+     * @param array<string,mixed> $old
+     * @param array<string,mixed> $new
+     * @param list<array{channel:string,channel_id:string,data:array<string,mixed>}> $channels
+     * @return list<array{channel:string,channel_id:string,output:string,old_urls:list<string>,new_urls:list<string>}>
+     */
+    public static function affected(array $appConfig, array $old, array $new, array $channels): array
+    {
+        $affected = [];
+        foreach ($channels as $channel) {
+            $id = (string)$channel['channel_id'];
+            $data = is_array($channel['data'] ?? null) ? $channel['data'] : [];
+            $before = self::exposureForChannel($appConfig, $old, $id, $data);
+            $after = self::exposureForChannel($appConfig, $new, $id, $data);
+            $oldByOut = [];
+            foreach ($before['outputs'] as $o) {
+                $oldByOut[(string)$o['name']] = $o;
+            }
+            foreach ($after['outputs'] as $o) {
+                $prev = $oldByOut[(string)$o['name']] ?? null;
+                $oldUrls = is_array($prev) ? (array)$prev['urls'] : [];
+                if ($oldUrls !== (array)$o['urls'] || ((bool)($prev['exposed'] ?? false)) !== (bool)$o['exposed']) {
+                    $affected[] = [
+                        'channel' => (string)$channel['channel'],
+                        'channel_id' => $id,
+                        'output' => (string)$o['name'],
+                        'old_urls' => array_values($oldUrls),
+                        'new_urls' => array_values((array)$o['urls']),
+                    ];
+                }
+            }
+        }
+        return $affected;
+    }
+
+    /**
+     * 新频道默认输出存储：缺省路径根为 auto 时按 B 批内存盘优先；显式根时落到 <root>/<channelId>。
+     *
+     * @param array<string,mixed> $appConfig
+     * @param array<string,mixed> $settings
+     * @return array{mode:string,mount:string,root:string,path:string,quota:int}
+     */
+    public static function defaultOutputForChannel(array $appConfig, array $settings, string $channelId): array
+    {
+        $resolved = PublishSettings::resolve($settings);
+        $root = $resolved['root'];
+        $storageConfig = ['storage' => is_array($appConfig['storage'] ?? null) ? $appConfig['storage'] : []];
+        if ($root !== 'auto') {
+            $dir = rtrim($root, '/\\') . '/' . $channelId;
+            if (\Streaming\Infrastructure\StorageGuard::isTmpfs($root) === true) {
+                return ['mode' => 'memory', 'mount' => \Streaming\Infrastructure\StorageGuard::mountPoint($root), 'root' => $dir, 'path' => $dir, 'quota' => 0];
+            }
+            return ['mode' => 'disk', 'mount' => '', 'root' => '', 'path' => $dir, 'quota' => 0];
+        }
+        $choice = \Streaming\Infrastructure\TmpfsManager::defaultChoice($storageConfig, $channelId);
+        if (($choice['mount'] ?? null) !== null) {
+            return ['mode' => 'memory', 'mount' => (string)$choice['mount'], 'root' => (string)$choice['root'], 'path' => (string)$choice['root'], 'quota' => (int)$choice['quota']];
+        }
+        $media = rtrim((string)($appConfig['paths']['media'] ?? ''), '/\\');
+        $dir = $media !== '' ? $media . '/hls/' . $channelId : '';
+        return ['mode' => 'disk', 'mount' => '', 'root' => '', 'path' => $dir, 'quota' => 0];
+    }
+}

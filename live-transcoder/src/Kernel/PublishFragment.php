@@ -139,16 +139,25 @@ final class PublishFragment
         if (preg_match('#^(?:[A-Za-z]:[\\\\/]|/)#', $target) !== 1) {
             return null;
         }
+        // T4-87：映射前缀可配置（path=<前缀>/<channel_id>；旧条目仍为 /live/<id>）。
         $base = '/live/' . $id;
-        $suffix = strtoupper((string)($entry['kind'] ?? 'HLS')) === 'DASH' ? 'manifest.mpd' : 'playlist.m3u8';
+        $rawPath = rtrim(trim((string)($entry['path'] ?? '')), '/');
+        if ($rawPath !== '' && preg_match('#^/[a-z0-9_/-]+$#', $rawPath) === 1
+            && str_ends_with($rawPath, '/' . $id) && !str_contains($rawPath, '..')) {
+            $base = $rawPath;
+        }
+        $suffix = strtoupper((string)($entry['kind'] ?? 'HLS')) === 'DASH'
+            ? 'manifest.mpd'
+            : (!empty($entry['abr']) ? 'master.m3u8' : 'playlist.m3u8');
         return [
             'entry' => (string)($entry['id'] ?? ''),
             'channel' => (string)($entry['channel'] ?? ''),
             'channel_id' => $id,
             'target' => $target,
+            'base' => $base,
             'paths' => [$base, $base . '/*'],
             'url' => $base . '/' . $suffix,
-            'key' => substr(sha1($id . '|' . $target), 0, 10),
+            'key' => substr(sha1($id . '|' . $target . '|' . $base), 0, 10),
         ];
     }
 
@@ -163,8 +172,8 @@ final class PublishFragment
     {
         // handle_path 只接受字面量路径（不接受命名 matcher），并且会把 /live/<id> 前缀去掉；
         // 不用它的话 file_server 会去找 <root>/live/<id>/playlist.m3u8（实测 404）。
-        return "\t# 发布映射 {$this->comment($entry)} → /live/{$map['channel_id']}\n"
-            . "\thandle_path /live/{$map['channel_id']}/* {\n"
+        return "\t# 发布映射 {$this->comment($entry)} → {$map['base']}\n"
+            . "\thandle_path {$map['base']}/* {\n"
             . "\t\troot * {$map['target']}\n"
             . "\t\tfile_server\n"
             . "\t}";

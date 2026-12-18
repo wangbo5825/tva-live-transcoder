@@ -67,6 +67,69 @@ final class PublishRegistry
         }
     }
 
+    /**
+     * T4-87：读取服务访问映射设置（publish.json 的 settings 段；未保存过返回空数组）。
+     *
+     * @return array<string,mixed>
+     */
+    public function settings(): array
+    {
+        if (!is_file($this->file)) {
+            return [];
+        }
+        $data = json_decode((string)@file_get_contents($this->file), true);
+        if (!is_array($data)) {
+            return [];
+        }
+        return is_array($data['settings'] ?? null) ? $data['settings'] : [];
+    }
+
+    public function hasSettings(): bool
+    {
+        if (!is_file($this->file)) {
+            return false;
+        }
+        $data = json_decode((string)@file_get_contents($this->file), true);
+        return is_array($data) && is_array($data['settings'] ?? null);
+    }
+
+    /**
+     * 保存映射设置（保留现有 entries 不变）。
+     *
+     * @param array<string,mixed> $settings
+     */
+    public function saveSettings(array $settings): void
+    {
+        $data = ['entries' => $this->all()];
+        if (is_file($this->file)) {
+            $raw = json_decode((string)@file_get_contents($this->file), true);
+            if (is_array($raw)) {
+                $data = $raw;
+                if (!is_array($data['entries'] ?? null)) {
+                    $data['entries'] = [];
+                }
+            }
+        }
+        $data['settings'] = $settings;
+        $data['settings_updated_at'] = time();
+        $json = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if ($json === false) {
+            throw new \RuntimeException('服务访问设置无法序列化');
+        }
+        $dir = dirname($this->file);
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0700, true);
+        }
+        $tmp = $this->file . '.staging-' . bin2hex(random_bytes(4));
+        if (@file_put_contents($tmp, $json) === false) {
+            throw new \RuntimeException('写入服务访问设置失败');
+        }
+        if (!@rename($tmp, $this->file)) {
+            @unlink($tmp);
+            throw new \RuntimeException('替换服务访问设置失败');
+        }
+    }
+
     public function find(string $id): ?array
     {
         foreach ($this->all() as $entry) {

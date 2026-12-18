@@ -86,6 +86,8 @@ require_once __DIR__ . '/Kernel/AccessRule.php';
 require_once __DIR__ . '/Kernel/PublishRegistry.php';
 require_once __DIR__ . '/Kernel/PublishProbe.php';
 require_once __DIR__ . '/Kernel/PublishFragment.php';
+require_once __DIR__ . '/Kernel/PublishSettings.php';
+require_once __DIR__ . '/Kernel/PublishMapping.php';
 require_once __DIR__ . '/Kernel/PublishAccessSync.php';
 require_once __DIR__ . '/Kernel/Scheduler.php';
 require_once __DIR__ . '/Plugin/Transcode/Schema.php';

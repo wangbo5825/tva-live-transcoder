@@ -1505,6 +1505,77 @@
       if (!btn) return;
       const action = btn.getAttribute("data-action");
       const id = btn.getAttribute("data-publish") || "";
+      if (action === "pub-alias-add") {
+        const list = document.getElementById("pub-alias-list");
+        if (list) {
+          const row = document.createElement("div");
+          row.className = "form-grid pub-alias-row";
+          row.style.marginTop = "8px";
+          row.innerHTML = '<div class="field"><label>额外前缀</label><input type="text" data-alias-field="prefix" placeholder="/live"></div>'
+            + '<div class="field"><label>指向的存储根</label><input type="text" data-alias-field="root" value="auto" placeholder="auto 或绝对目录"></div>'
+            + '<div class="field" style="align-self:end"><button class="btn btn-sm btn-danger" type="button" data-action="pub-alias-remove">移除前缀</button></div>';
+          list.appendChild(row);
+        }
+        return;
+      }
+      if (action === "pub-alias-remove") {
+        const row = btn.closest(".pub-alias-row");
+        if (row) row.remove();
+        return;
+      }
+      if (action === "publish-settings-save" || action === "publish-settings-apply") {
+        const hint = document.getElementById("publish-settings-hint");
+        const initEl = document.getElementById("publish-settings-init");
+        let psInit = {};
+        try { psInit = JSON.parse((initEl && initEl.textContent) || "{}"); } catch (e) { psInit = {}; }
+        if (action === "publish-settings-apply") {
+          if (!window.confirm("按当前映射设置重新生成并应用站点映射？")) return;
+          btn.disabled = true;
+          try {
+            const { response, data } = await api(appBase + "/api/v1/publish/apply", { method: "POST", body: JSON.stringify({}) });
+            if (hint) hint.textContent = (data && data.message) || (response.ok ? "已提交应用" : "应用失败");
+            if (response.ok && data && data.ok) { window.setTimeout(() => window.location.reload(), 800); }
+          } catch (e) { if (hint) hint.textContent = "请求失败：" + e.message; } finally { btn.disabled = false; }
+          return;
+        }
+        const modeEl = document.getElementById("pub-root-mode");
+        const rootPathEl = document.getElementById("pub-root-path");
+        const defaultPathEl = document.getElementById("pub-default-path");
+        const portEl = document.getElementById("pub-port");
+        const aliases = [];
+        document.querySelectorAll("#pub-alias-list .pub-alias-row").forEach((row) => {
+          const p = row.querySelector('[data-alias-field="prefix"]');
+          const r = row.querySelector('[data-alias-field="root"]');
+          if (p && String(p.value || "").trim() !== "") aliases.push({ prefix: String(p.value).trim(), root: String((r && r.value) || "auto").trim() || "auto" });
+        });
+        const payload = {
+          defaultPath: String((defaultPathEl && defaultPathEl.value) || "/").trim() || "/",
+          root: (modeEl && modeEl.value === "custom") ? String((rootPathEl && rootPathEl.value) || "").trim() : "auto",
+          aliases,
+          port: Number((portEl && portEl.value) || 0),
+          if_digest: String(psInit.digest || ""),
+        };
+        const fmtAffected = (list) => (Array.isArray(list) ? list : []).map((a) => "· " + a.channel + "/" + a.output + "：" + ((a.old_urls || []).join(", ") || "未暴露") + " → " + ((a.new_urls || []).join(", ") || "未暴露")).join("\n");
+        btn.disabled = true;
+        try {
+          const pv = await api(appBase + "/api/v1/publish/settings", { method: "PUT", body: JSON.stringify(Object.assign({}, payload, { preview: true })) });
+          if (!(pv.response.ok && pv.data && pv.data.ok)) {
+            if (hint) hint.textContent = (pv.data && pv.data.message) || "保存失败";
+            return;
+          }
+          const affected = (pv.data.data && pv.data.data.affected) || [];
+          const msg = affected.length > 0 ? "修改映射将影响以下频道/输出，确认保存并应用？\n\n" + fmtAffected(affected) : "映射无变化或未影响已暴露 URL，确认保存？";
+          if (!window.confirm(msg)) return;
+          const { response, data } = await api(appBase + "/api/v1/publish/settings", { method: "PUT", body: JSON.stringify(payload) });
+          if (response.ok && data && data.ok) {
+            if (hint) hint.textContent = "已保存并应用；未发布通道在应用后生效";
+            window.setTimeout(() => window.location.reload(), 800);
+          } else if (hint) {
+            hint.textContent = (data && data.message) || "保存失败";
+          }
+        } catch (e) { if (hint) hint.textContent = "请求失败：" + e.message; } finally { btn.disabled = false; }
+        return;
+      }
       if (action === "publish-new") openPublishModal("");
       else if (action === "publish-edit") openPublishModal(id);
       else if (action === "publish-delete") deletePublish(id);

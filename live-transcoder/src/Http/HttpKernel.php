@@ -302,6 +302,9 @@ final class HttpKernel
             $data = $this->channelPayload($name);
             $data['name'] = $name;
             $data['tab'] = $tab;
+            $publishMap = $this->publishMappingData($this->channelIdForName($name));
+            $data['publishExposure'] = $publishMap['exposure'][$name] ?? null;
+            $data['publishSettings'] = ['settings' => $publishMap['settings'], 'hasSettings' => $publishMap['hasSettings']];
             $this->htmlResponse(View::channelDetail($data, $ctx));
             return;
         }
@@ -881,6 +884,22 @@ final class HttpKernel
             return;
         }
 
+        // T4-87：服务访问缺省路径与存储根映射设置（GET 带 channelId 返回示例 URL；PUT 带 if_digest）。
+        if ($method === 'GET' && $path === '/api/v1/publish/settings') {
+            $this->respondControl($this->forward('publish.settings', ['channelId' => (string)($_GET['channelId'] ?? '')]));
+            return;
+        }
+
+        if ($method === 'PUT' && $path === '/api/v1/publish/settings') {
+            $this->respondControl($this->forward('publish.settings.save', $this->jsonBody()));
+            return;
+        }
+
+        if ($method === 'POST' && $path === '/api/v1/publish/apply') {
+            $this->respondControl($this->forward('publish.apply_mapping'));
+            return;
+        }
+
         if (preg_match('#^/api/v1/publish/([^/]+)/apply$#', $path, $m) === 1) {
             if ($method !== 'POST') {
                 throw new HttpError(405, '请使用 POST');
@@ -1385,6 +1404,7 @@ final class HttpKernel
     private function channelListData(): array
     {
         $quality = $this->store->latestQualityByChannel();
+        $publishMapping = $this->publishMappingData();
         $channels = [];
         foreach ($this->collectChannels() as $row) {
             $name = (string)$row['name'];
@@ -1408,9 +1428,13 @@ final class HttpKernel
             $summary['last_event'] = $lastEvent[0] ?? null;
             $latestHealth = $this->store->latestHealth($name);
             $summary['bitrate_kbps'] = is_array($latestHealth) ? ($latestHealth['bitrate_kbps'] ?? null) : null;
+            // T4-87：输出目录不在任何映射根下时标注「自定义输出目录，未通过服务访问提供」。
+            $exp = $publishMapping['exposure'][$name] ?? null;
+            $summary['publish_custom'] = is_array($exp) ? (bool)($exp['custom'] ?? false) : false;
+            $summary['publish_urls'] = is_array($exp) ? (array)($exp['urls'] ?? []) : [];
             $channels[] = $summary;
         }
-        return ['channels' => $channels];
+        return ['channels' => $channels, 'publishMapping' => $publishMapping];
     }
 
     /**
@@ -1529,6 +1553,25 @@ final class HttpKernel
             $useMemory = true;
         } else {
             $useMemory = $defaultTmpfs['mount'] !== null;
+        }
+        // T4-87：缺省路径设置了显式存储根时，新频道默认输出目录 = <root>/<channel_id>（落在内存盘则仍为内存输出）。
+        if ($storageModeRequest === '') {
+            $pubRegistry = new \Streaming\Kernel\PublishRegistry(rtrim((string)($this->config['paths']['config'] ?? ''), '/\\') . '/publish.json');
+            $pubSettings = \Streaming\Kernel\PublishSettings::resolve($pubRegistry->settings());
+            if ($pubSettings['root'] !== 'auto') {
+                $pubDefault = \Streaming\Kernel\PublishMapping::defaultOutputForChannel($this->config, $pubSettings, $pathId);
+                if ($pubDefault['mode'] === 'memory') {
+                    $useMemory = true;
+                    $defaultTmpfs['mount'] = $pubDefault['mount'] !== '' ? $pubDefault['mount'] : ($defaultTmpfs['mount'] ?? null);
+                    $defaultTmpfs['root'] = $pubDefault['root'];
+                    if ((int)($defaultTmpfs['quota'] ?? 0) <= 0) {
+                        $defaultTmpfs['quota'] = 1073741824;
+                    }
+                } else {
+                    $useMemory = false;
+                    $outDir = $pubDefault['path'];
+                }
+            }
         }
         $lines = ['#type transcode', '#enabled false'];
         if ($description !== '') {
@@ -2458,7 +2501,7 @@ final class HttpKernel
         $saved = $registry->all();
         if ($saved === []) {
             // 没有保存记录时退化为 tvlist 推导，同样逐条真实探测。
-            return $this->servicesData() + ['channels' => $this->profileChannels()];
+            return $this->servicesData() + ['channels' => $this->profileChannels(), 'publishSettings' => $this->publishMappingData()];
         }
 
         $probe = $this->publisher();
@@ -2474,6 +2517,41 @@ final class HttpKernel
         return ['services' => $services] + $this->serviceStats($services) + [
             'source' => 'publish.json',
             'channels' => $this->profileChannels(),
+            'publishSettings' => $this->publishMappingData(),
+        ];
+    }
+
+    /**
+     * T4-87：服务访问映射数据（设置、摘要、各频道输出暴露情况与提示）。
+     *
+     * @return array<string,mixed>
+     */
+    private function publishMappingData(?string $channelId = null): array
+    {
+        $registry = new \Streaming\Kernel\PublishRegistry(
+            rtrim((string)($this->config['paths']['config'] ?? ''), '/\\') . '/publish.json'
+        );
+        $settings = \Streaming\Kernel\PublishSettings::resolve($registry->settings());
+        $loader = new ConfigLoader();
+        $exposure = [];
+        foreach (glob(rtrim((string)($this->config['paths']['tvlist'] ?? ''), '/\\') . '/*.tvlist') ?: [] as $file) {
+            $name = basename($file, '.tvlist');
+            try {
+                $cfg = $loader->loadFile($file);
+            } catch (\Throwable $e) {
+                continue;
+            }
+            $cid = $this->publishChannelId($name);
+            $exposure[$name] = \Streaming\Kernel\PublishMapping::exposureForChannel($this->config, $settings, $cid, $cfg->data);
+        }
+        return [
+            'settings' => $settings,
+            'digest' => \Streaming\Kernel\PublishSettings::digest($settings),
+            'hasSettings' => $registry->hasSettings(),
+            'exposure' => $exposure,
+            'tmpfs' => ['default' => \Streaming\Infrastructure\TmpfsManager::detect(['storage' => (array)($this->config['storage'] ?? [])])['default'] ?? null,
+                'serviceRoot' => \Streaming\Infrastructure\TmpfsManager::settings(['storage' => (array)($this->config['storage'] ?? [])])['serviceRoot']],
+            'examples' => ($channelId !== null && $channelId !== '') ? \Streaming\Kernel\PublishSettings::exampleUrls($settings, $channelId) : [],
         ];
     }
 

@@ -2532,6 +2532,237 @@ TV;
         'tcp://127.0.0.1:19996', $store, $engine, $supervisor, $context, $setControlConfig, $fakePublishSync,
         null
     );
+    // ===== W80/T4-87/T4-88：服务访问缺省路径、存储根映射、额外前缀与自定义输出目录 =====
+    $cTmp = $tmp . '/w80';
+    @mkdir($cTmp . '/config', 0700, true);
+    @mkdir($cTmp . '/tvlist', 0700, true);
+    @mkdir($cTmp . '/media/hls', 0700, true);
+    @mkdir($cTmp . '/custom', 0700, true);
+    $cServiceRoot = 'tva-c-' . bin2hex(random_bytes(4));
+    $cCfg = $controlConfig;
+    $cCfg['paths']['config'] = $cTmp . '/config';
+    $cCfg['paths']['tvlist'] = $cTmp . '/tvlist';
+    $cCfg['paths']['media'] = $cTmp . '/media';
+    $cCfg['storage'] = ['tmpfs' => ['serviceRoot' => $cServiceRoot, 'preferMount' => ''], 'memorySweepSeconds' => 15, 'memoryHotInterval' => 1];
+    $cLinux = DIRECTORY_SEPARATOR === '/' && is_dir('/dev/shm') && is_writable('/dev/shm') && \Streaming\Infrastructure\StorageGuard::isTmpfs('/dev/shm') === true;
+    $cMemId = \Streaming\Kernel\ChannelId::derive('pubm', static fn (string $c): bool => false);
+    $cDiskId = \Streaming\Kernel\ChannelId::derive('pubd', static fn (string $c): bool => false);
+    $cCustomId = \Streaming\Kernel\ChannelId::derive('pubc', static fn (string $c): bool => false);
+    $cBase = "#type transcode\n#enabled false\n#inputs.0.url /tmp/x\n#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n";
+    file_put_contents($cTmp . '/tvlist/pubm.tvlist', $cBase . ($cLinux
+        ? "#outputs.0.storage.mode memory\n#outputs.0.storage.mount /dev/shm\n#outputs.0.storage.root /dev/shm/{$cServiceRoot}/{$cMemId}\n#storage.maxBytes 1048576\n"
+        : "#outputs.0.storage.mode disk\n#outputs.0.path {$cTmp}/media/hls/{$cMemId}\n"));
+    file_put_contents($cTmp . '/tvlist/pubd.tvlist', $cBase . "#outputs.0.storage.mode disk\n#outputs.0.path {$cTmp}/media/hls/{$cDiskId}\n");
+    file_put_contents($cTmp . '/tvlist/pubc.tvlist', $cBase . "#outputs.0.storage.mode disk\n#outputs.0.path {$cTmp}/custom/{$cCustomId}\n");
+    $cCaptured = [];
+    $cSync = static function (array $entries, bool $selfTest) use (&$cCaptured): array {
+        $cCaptured = $entries;
+        return ['applied' => true, 'mode' => 'access_filter', 'groups' => count($entries), 'site' => '/tmp/fake-site.caddy', 'rules' => [], 'backup' => '', 'groups_detail' => []];
+    };
+    $cServer = new \Streaming\Control\ControlServer('tcp://127.0.0.1:19993', $store, $engine, $supervisor, $context, $cCfg, $cSync, null);
+    $cReq = static fn (string $action, array $payload = []): array => $cServer->handle(['request_id' => 'req-' . bin2hex(random_bytes(3)), 'actor' => 'test', 'action' => $action, 'payload' => $payload]);
+    $cGet = $cReq('publish.settings', ['channelId' => $cMemId]);
+    $cSettings = $cGet['data']['settings'] ?? [];
+    $cDigest = (string)($cGet['data']['digest'] ?? '');
+    check(
+        ($cGet['ok'] ?? false) === true && ($cSettings['defaultPath'] ?? '') === '/' && ($cSettings['root'] ?? '') === 'auto'
+            && ($cSettings['aliases'] ?? null) === [] && $cDigest !== ''
+            && in_array('/' . $cMemId . '/playlist.m3u8', array_column((array)($cGet['data']['examples'] ?? []), 'url'), true)
+            && in_array('/' . $cDiskId . '/playlist.m3u8', array_column((array)($cGet['data']['channels']['pubd']['outputs'][0]['urls'] ?? []), 'url'), true) === false,
+        't487 publish settings defaults/auto URLs',
+        json_encode($cGet['data'] ?? $cGet, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    if ($cLinux) {
+        check(
+            in_array('/' . $cMemId . '/playlist.m3u8', (array)($cGet['data']['channels']['pubm']['urls'] ?? []), true)
+                && in_array('/' . $cDiskId . '/playlist.m3u8', (array)($cGet['data']['channels']['pubd']['urls'] ?? []), true)
+                && ($cGet['data']['channels']['pubc']['custom'] ?? false) === true
+                && str_contains((string)($cGet['data']['channels']['pubc']['note'] ?? ''), '自定义输出目录'),
+            't487 auto mapping exposes memory+disk and marks custom outside root'
+        );
+    } else {
+        check(true, 't487 auto mapping memory channel skipped on non-tmpfs platform');
+    }
+    // preview=true 只返回受影响列表，不保存/不应用。
+    $cCaptured = [];
+    $cPreview = $cReq('publish.settings.save', ['defaultPath' => '/live', 'root' => 'auto', 'aliases' => [], 'if_digest' => $cDigest, 'preview' => true]);
+    $cAffected = (array)($cPreview['data']['affected'] ?? []);
+    $cAffPubm = null;
+    foreach ($cAffected as $cAff) {
+        if (is_array($cAff) && ($cAff['channel'] ?? '') === 'pubm') {
+            $cAffPubm = $cAff;
+        }
+    }
+    check(
+        ($cPreview['ok'] ?? false) === true && $cCaptured === [] && ($cPreview['data']['preview'] ?? false) === true
+            && $cAffPubm !== null && in_array('/' . $cMemId . '/playlist.m3u8', (array)$cAffPubm['old_urls'], true)
+            && in_array('/live/' . $cMemId . '/playlist.m3u8', (array)$cAffPubm['new_urls'], true),
+        't487 publish settings preview returns affected old/new URLs without applying',
+        json_encode($cPreview['data'] ?? $cPreview, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    $cBadDigest = $cReq('publish.settings.save', ['defaultPath' => '/live', 'if_digest' => 'wrong']);
+    check(($cBadDigest['status'] ?? 0) === 409 && ($cBadDigest['code'] ?? '') === 'publish.conflict', 't487 publish settings wrong if_digest 409');
+    foreach ([
+        ['/admin', 'auto', '保留名'],
+        ['/Live', 'auto', '大写'],
+        ['/a//b', 'auto', '空段'],
+        ['/../x', 'auto', '..'],
+    ] as $cCase) {
+        $cBad = $cReq('publish.settings.save', ['defaultPath' => $cCase[0], 'root' => 'auto', 'if_digest' => $cDigest]);
+        check(
+            ($cBad['status'] ?? 0) === 422 && ($cBad['code'] ?? '') === 'publish.invalid' && str_contains((string)($cBad['message'] ?? ''), 'publish.defaultPath'),
+            't487 publish invalid prefix ' . $cCase[2],
+            json_encode($cBad, JSON_UNESCAPED_UNICODE)
+        );
+    }
+    foreach ([
+        [['root' => 'relative/dir'], 'publish.root'],
+        [['root' => $cTmp . '/no-such-root'], 'publish.root'],
+        [['aliases' => [['prefix' => '/live', 'root' => 'auto'], ['prefix' => '/live', 'root' => 'auto']]], 'publish.aliases'],
+        [['aliases' => [['prefix' => '/live/a', 'root' => 'auto'], ['prefix' => '/live', 'root' => 'auto']]], 'publish.aliases'],
+        [['defaultPath' => '/live', 'aliases' => [['prefix' => '/live/sub', 'root' => 'auto']]], 'publish.aliases'],
+    ] as $cCase) {
+        $cBad = $cReq('publish.settings.save', $cCase[0] + ['if_digest' => $cDigest]);
+        check(
+            ($cBad['status'] ?? 0) === 422 && ($cBad['code'] ?? '') === 'publish.invalid' && str_contains((string)($cBad['message'] ?? ''), $cCase[1]),
+            't487 publish invalid ' . $cCase[1],
+            json_encode($cBad, JSON_UNESCAPED_UNICODE)
+        );
+    }
+    // 保存 defaultPath=/live → 生成 /live/<id> 映射并应用；幂等重复保存 affected 为空。
+    $cSaved = $cReq('publish.settings.save', ['defaultPath' => '/live', 'root' => 'auto', 'aliases' => [], 'if_digest' => $cDigest]);
+    $cDigest2 = (string)($cSaved['data']['digest'] ?? '');
+    $cPaths = [];
+    foreach ($cCaptured as $cEntry) {
+        if (is_array($cEntry) && !empty($cEntry['mapping'])) {
+            $cPaths[] = (string)($cEntry['path'] ?? '');
+        }
+    }
+    check(
+        ($cSaved['ok'] ?? false) === true && $cDigest2 !== '' && $cDigest2 !== $cDigest
+            && in_array('/live/' . $cDiskId, $cPaths, true)
+            && (!$cLinux || in_array('/live/' . $cMemId, $cPaths, true)),
+        't487 publish settings save applies multi-prefix mapping entries',
+        json_encode(['paths' => $cPaths, 'saved' => $cSaved['data']['apply'] ?? null, 'resp' => array_intersect_key($cSaved, array_flip(['ok', 'code', 'message', 'status'])), 'digest2' => $cDigest2, 'digest1' => $cDigest], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    $cIdem = $cReq('publish.settings.save', ['defaultPath' => '/live', 'root' => 'auto', 'aliases' => [], 'if_digest' => $cDigest2]);
+    check(
+        ($cIdem['ok'] ?? false) === true && (array)($cIdem['data']['affected'] ?? null) === [],
+        't487 publish settings repeated save idempotent (no affected)',
+        json_encode($cIdem, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    // 额外前缀 /live 与 default '/' 同时生效；删除前缀后对应映射消失。
+    $cDigest3 = (string)($cIdem['data']['digest'] ?? '');
+    $cWithAlias = $cReq('publish.settings.save', ['defaultPath' => '/', 'root' => 'auto', 'aliases' => [['prefix' => '/live', 'root' => 'auto']], 'if_digest' => $cDigest3]);
+    $cDigest4 = (string)($cWithAlias['data']['digest'] ?? '');
+    $cAliasPaths = [];
+    foreach ($cCaptured as $cEntry) {
+        if (is_array($cEntry) && !empty($cEntry['mapping']) && ($cEntry['channel_id'] ?? '') === $cDiskId) {
+            $cAliasPaths[] = (string)($cEntry['path'] ?? '');
+        }
+    }
+    check(
+        ($cWithAlias['ok'] ?? false) === true
+            && in_array('/' . $cDiskId, $cAliasPaths, true) && in_array('/live/' . $cDiskId, $cAliasPaths, true),
+        't487 alias prefix yields both URLs',
+        json_encode($cAliasPaths)
+    );
+    $cRemoved = $cReq('publish.settings.save', ['defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'if_digest' => $cDigest4]);
+    $cRemainPaths = [];
+    foreach ($cCaptured as $cEntry) {
+        if (is_array($cEntry) && !empty($cEntry['mapping']) && ($cEntry['channel_id'] ?? '') === $cDiskId) {
+            $cRemainPaths[] = (string)($cEntry['path'] ?? '');
+        }
+    }
+    check(
+        ($cRemoved['ok'] ?? false) === true && in_array('/' . $cDiskId, $cRemainPaths, true) && !in_array('/live/' . $cDiskId, $cRemainPaths, true),
+        't487 removed alias no longer mapped'
+    );
+    // 显式存储根（磁盘目录）：pubd 按显式根暴露；内存输出 pubm 不在该根下 → 未暴露（自定义）。
+    $cRootDir = $cTmp . '/media/hls';
+    $cDigest5 = (string)($cRemoved['data']['digest'] ?? '');
+    $cExplicit = $cReq('publish.settings.save', ['defaultPath' => '/live', 'root' => $cRootDir, 'aliases' => [], 'if_digest' => $cDigest5]);
+    $cExpGet = $cReq('publish.settings', []);
+    $cPubdUrls = (array)($cExpGet['data']['channels']['pubd']['outputs'][0]['urls'] ?? []);
+    $cPubmUrls = (array)($cExpGet['data']['channels']['pubm']['outputs'][0]['urls'] ?? []);
+    check(
+        ($cExplicit['ok'] ?? false) === true
+            && in_array('/live/' . $cDiskId . '/playlist.m3u8', $cPubdUrls, true)
+            && ($cLinux
+                ? ($cPubmUrls === [] && ($cExpGet['data']['channels']['pubm']['outputs'][0]['custom'] ?? false) === true)
+                : (in_array('/live/' . $cMemId . '/playlist.m3u8', $cPubmUrls, true) || $cExpGet['data']['channels']['pubm']['outputs'][0]['custom'] === true)),
+        't487 explicit publish root exposes only outputs under root and marks others custom',
+        json_encode(['pubd' => $cPubdUrls, 'pubm' => $cPubmUrls], JSON_UNESCAPED_UNICODE)
+    );
+    // 合成映射片段（多前缀 handle_path）与旧条目并存。
+    $cDigest6 = (string)($cExplicit['data']['digest'] ?? '');
+    $cEntrySaved = $cReq('publish.save', ['channel' => 'pubd', 'output' => '', 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'access' => 'public']);
+    $cLegacyPaths = [];
+    foreach ($cCaptured as $cEntry) {
+        if (is_array($cEntry)) {
+            $cLegacyPaths[] = (string)($cEntry['path'] ?? '');
+        }
+    }
+    check(
+        ($cEntrySaved['ok'] ?? false) === true && in_array('/live/' . $cDiskId, $cLegacyPaths, true)
+            && !in_array('/live/' . $cDiskId . '/extra', $cLegacyPaths, true),
+        't488 legacy publish entry still saves /live/<id> path',
+        json_encode($cLegacyPaths)
+    );
+    file_put_contents($cTmp . '/site.caddy', ":19999 {\n\troute {\n\t}\n}\n");
+    $cFragment = new \Streaming\Kernel\PublishFragment($cTmp . '/site.caddy', $cTmp . '/rules');
+    $cRender = $cFragment->render([
+        ['id' => 'map-1', 'channel' => 'pubd', 'channel_id' => $cDiskId, 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'path' => '/live/' . $cDiskId, 'target' => $cRootDir . '/' . $cDiskId, 'access' => 'intranet', 'mapping' => true],
+        ['id' => 'map-2', 'channel' => 'pubd', 'channel_id' => $cDiskId, 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'path' => '/' . $cDiskId, 'target' => $cRootDir . '/' . $cDiskId, 'access' => 'intranet', 'mapping' => true],
+    ], \Streaming\Kernel\PublishFragment::MODE_REMOTE_IP);
+    check(
+        str_contains($cRender['content'], 'handle_path /live/' . $cDiskId . '/*')
+            && str_contains($cRender['content'], 'handle_path /' . $cDiskId . '/*')
+            && str_contains($cRender['content'], 'root * ' . $cRootDir . '/' . $cDiskId),
+        't487 publish fragment renders multi-prefix handle_path mappings'
+    );
+    $cMapping = $cFragment->mapping(['mode' => 'frampp-subpath', 'channel_id' => $cDiskId, 'target' => $cRootDir . '/' . $cDiskId, 'path' => '/live/' . $cDiskId, 'kind' => 'HLS']);
+    check(
+        is_array($cMapping) && $cMapping['paths'] === ['/live/' . $cDiskId, '/live/' . $cDiskId . '/*']
+            && $cMapping['url'] === '/live/' . $cDiskId . '/playlist.m3u8',
+        't487 publish fragment mapping uses configured prefix'
+    );
+    // 服务访问页形态与页面脚本接线。
+    $cPage = \Streaming\Http\View::services([
+        'services' => [], 'channels' => [], 'source' => 'derived',
+        'publishSettings' => [
+            'settings' => ['defaultPath' => '/', 'root' => 'auto', 'aliases' => [['prefix' => '/live', 'root' => 'auto']], 'port' => 0],
+            'digest' => 'd1', 'hasSettings' => false,
+            'exposure' => ['pubc' => ['outputs' => [['name' => 'hls', 'kind' => 'HLS', 'target' => '/x/pubc', 'urls' => []]], 'urls' => [], 'custom' => true, 'note' => '自定义输出目录，未通过服务访问提供']],
+            'tmpfs' => ['default' => '/dev/shm', 'serviceRoot' => 'streaming2026/live-transcoder'],
+        ],
+    ], ['caps' => []]);
+    check(
+        str_contains($cPage, '缺省路径与存储根映射') && str_contains($cPage, 'id="publish-settings-init"')
+            && str_contains($cPage, 'data-action="publish-settings-save"') && str_contains($cPage, 'data-action="publish-settings-apply"')
+            && str_contains($cPage, 'data-action="pub-alias-add"') && str_contains($cPage, '自定义输出目录，未通过服务访问提供')
+            && str_contains($cPage, 'value="/live"'),
+        't487 services page renders mapping settings card and custom output notice'
+    );
+    $cAppJs = (string)file_get_contents($root . '/public/assets/app.js');
+    check(
+        str_contains($cAppJs, 'publish-settings-save') && str_contains($cAppJs, 'pub-alias-add')
+            && str_contains($cAppJs, '/api/v1/publish/settings') && str_contains($cAppJs, 'preview: true')
+            && str_contains($cAppJs, '/api/v1/publish/apply'),
+        't487 app.js wires publish settings save/preview/apply'
+    );
+    $cViewSrc = (string)file_get_contents($root . '/src/Http/View.php');
+    check(
+        str_contains($cViewSrc, "publishExposure") && str_contains($cViewSrc, "publish_custom"),
+        't487 channel list/detail render custom output notice'
+    );
+    $cHttpSrc = (string)file_get_contents($root . '/src/Http/HttpKernel.php');
+    check(
+        str_contains($cHttpSrc, '/api/v1/publish/settings') && str_contains($cHttpSrc, 'publish.settings.save')
+            && str_contains($cHttpSrc, '/api/v1/publish/apply'),
+        't487 http routes for publish settings/apply'
+    );
+
     $savedSettings = $setServer->handle([
         'request_id' => 'req-set-1', 'actor' => 'test', 'action' => 'settings.save',
         'payload' => ['runtime' => ['tick_ms' => 2000, 'log_keep_days' => 14]],

@@ -201,6 +201,9 @@ final class ControlServer
             'publish.delete' => $this->deletePublish($payload),
             'publish.test' => $this->testPublish($payload),
             'publish.apply' => $this->applyPublish($payload),
+            'publish.settings' => $this->publishSettingsGet($payload),
+            'publish.settings.save' => $this->savePublishSettings($payload),
+            'publish.apply_mapping' => $this->applyPublishMapping(),
             'user.passwd' => $this->userPasswd($payload),
             'quality.check' => $this->qualityCheck($channelName),
             'tools.status' => $this->toolsStatus(),
@@ -1359,13 +1362,160 @@ final class ControlServer
     }
 
     /**
+     * T4-87：频道输出数据（tvlist）列表，供映射计算/受影响列表使用。
+     *
+     * @return list<array{channel:string,channel_id:string,data:array<string,mixed>}>
+     */
+    private function publishChannelList(): array
+    {
+        $out = [];
+        $loader = new ConfigLoader();
+        foreach (glob(rtrim($this->tvlistDir(), '/\\') . '/*.tvlist') ?: [] as $file) {
+            $name = basename($file, '.tvlist');
+            try {
+                $config = $loader->loadFile($file);
+            } catch (\Throwable $e) {
+                continue;
+            }
+            $out[] = ['channel' => $name, 'channel_id' => $this->channelIdFor($name), 'data' => $config->data];
+        }
+        return $out;
+    }
+
+    private function tvlistDir(): string
+    {
+        return (string)($this->config['paths']['tvlist'] ?? '');
+    }
+
+    /**
+     * @param array<string,mixed> $settings
+     * @return array<string,mixed>
+     */
+    private function publishSettingsSummary(array $settings, ?string $channelId = null): array
+    {
+        $resolved = \Streaming\Kernel\PublishSettings::resolve($settings);
+        $data = [
+            'settings' => $resolved,
+            'digest' => \Streaming\Kernel\PublishSettings::digest($resolved),
+            'auto' => \Streaming\Infrastructure\TmpfsManager::detect(['storage' => (array)($this->config['storage'] ?? [])]),
+            'memorySweepSeconds' => \Streaming\Infrastructure\TmpfsManager::settings(['storage' => (array)($this->config['storage'] ?? [])])['memorySweepSeconds'],
+        ];
+        if ($channelId !== null && $channelId !== '') {
+            $data['examples'] = \Streaming\Kernel\PublishSettings::exampleUrls($resolved, $channelId);
+        }
+        $affected = [];
+        foreach ($this->publishChannelList() as $channel) {
+            $exposure = \Streaming\Kernel\PublishMapping::exposureForChannel($this->config, $resolved, $channel['channel_id'], $channel['data']);
+            if ($exposure['outputs'] !== []) {
+                $affected[(string)$channel['channel']] = $exposure;
+            }
+        }
+        $data['channels'] = $affected;
+        return $data;
+    }
+
+    /**
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function publishSettingsGet(array $payload): array
+    {
+        $registry = $this->publishRegistry();
+        $channelId = trim((string)($payload['channelId'] ?? ''));
+        if ($channelId === '' && ($payload['channel'] ?? '') !== '') {
+            $channelId = $this->channelIdFor($this->safeChannelName((string)$payload['channel']));
+        }
+        return $this->publishSettingsSummary($registry->settings(), $channelId);
+    }
+
+    /**
+     * T4-87：保存服务访问映射设置（if_digest 冲突 409）→ 生成站点映射 → 应用/探针，失败回滚设置。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function savePublishSettings(array $payload): array
+    {
+        $registry = $this->publishRegistry();
+        $oldRaw = $registry->settings();
+        $old = \Streaming\Kernel\PublishSettings::resolve($oldRaw);
+        $oldDigest = \Streaming\Kernel\PublishSettings::digest($old);
+        $givenDigest = trim((string)($payload['if_digest'] ?? ''));
+        if ($givenDigest === '' || $givenDigest !== $oldDigest) {
+            throw new ControlError('publish.conflict', 'publish.conflict: 服务访问设置已被修改，请刷新后重试（if_digest 缺失或不匹配）', 409);
+        }
+        try {
+            $new = \Streaming\Kernel\PublishSettings::validate($payload, $this->config);
+        } catch (\InvalidArgumentException $e) {
+            throw new ControlError('publish.invalid', $e->getMessage(), 422);
+        }
+        $channels = $this->publishChannelList();
+        $affected = \Streaming\Kernel\PublishMapping::affected($this->config, $old, $new, $channels);
+        // 二次确认：preview=true 只校验并返回受影响频道/输出与新旧 URL，不保存、不应用。
+        if (!empty($payload['preview'])) {
+            return ['settings' => $new, 'digest' => $oldDigest, 'affected' => $affected, 'preview' => true];
+        }
+        $registry->saveSettings($new);
+        try {
+            $synced = $this->syncPublish($registry->all(), true, true, true);
+        } catch (\Throwable $e) {
+            if ($registry->hasSettings() && $oldRaw !== []) {
+                $registry->saveSettings($oldRaw);
+            } elseif ($oldRaw === []) {
+                // 恢复为无 settings 状态（publish.json 仅保留 entries）。
+                $file = $registry->path();
+                $data = json_decode((string)@file_get_contents($file), true);
+                if (is_array($data)) {
+                    unset($data['settings'], $data['settings_updated_at']);
+                    @file_put_contents($file, (string)json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+                }
+            }
+            throw $e;
+        }
+        $pid = '';
+        if (($synced['pending'] ?? false) === true) {
+            $pid = $this->spawnFinalizer($this->enrichPublishEntries($registry->all()), true, (string)($synced['backup'] ?? ''), 'settings');
+            $synced['finalizer_pid'] = $pid;
+        }
+        $this->store->addEvent(null, '', 'publish.settings_saved', null, 'ok', 'control', 'defaultPath=' . $new['defaultPath'] . ' root=' . $new['root'] . ' aliases=' . count($new['aliases']) . ' affected=' . count($affected));
+        return [
+            'settings' => $new,
+            'digest' => \Streaming\Kernel\PublishSettings::digest($new),
+            'affected' => $affected,
+            'apply' => $synced,
+        ];
+    }
+
+    /**
+     * 按当前映射设置重新生成并应用多前缀站点映射（显式「应用/发布」）。
+     *
+     * @return array<string,mixed>
+     */
+    private function applyPublishMapping(): array
+    {
+        $registry = $this->publishRegistry();
+        $settings = \Streaming\Kernel\PublishSettings::resolve($registry->settings());
+        $synced = $this->syncPublish($registry->all(), true, true, true);
+        if (($synced['pending'] ?? false) === true) {
+            $synced['finalizer_pid'] = $this->spawnFinalizer($this->enrichPublishEntries($registry->all()), true, (string)($synced['backup'] ?? ''), 'mapping');
+        }
+        $this->store->addEvent(null, '', 'publish.mapping_applied', null, 'applied', 'control', 'defaultPath=' . $settings['defaultPath'] . ' aliases=' . count($settings['aliases']) . ' groups=' . (int)($synced['groups'] ?? 0));
+        return ['settings' => $settings, 'digest' => \Streaming\Kernel\PublishSettings::digest($settings), 'apply' => $synced];
+    }
+
+    /**
      * 同步发布片段：校验所有入口路径、调用 PublishAccessSync，并把异常转成控制面错误码。
      *
      * @param list<array<string,mixed>> $entries
      * @return array<string,mixed>
      */
-    private function syncPublish(array $entries, bool $selfTest, bool $defer = false): array
+    private function syncPublish(array $entries, bool $selfTest, bool $defer = false, bool $includeMapping = false): array
     {
+        if ($includeMapping) {
+            $settings = $this->publishRegistry()->settings();
+            $mappingEntries = \Streaming\Kernel\PublishMapping::mappingEntries($this->config, $settings, $this->publishChannelList(), $entries);
+            $entries = array_merge($entries, $mappingEntries);
+        }
         $entries = $this->enrichPublishEntries($entries);
         $this->validatePublishEntries($entries);
         try {
@@ -1518,7 +1668,7 @@ final class ControlServer
                 continue;
             }
             $channel = (string)($entry['channel'] ?? '');
-            if ($channel !== '') {
+            if ($channel !== '' && empty($entry['mapping'])) {
                 if (!\Streaming\Kernel\ChannelId::isValid((string)($entry['channel_id'] ?? ''))) {
                     $entry['channel_id'] = $this->channelIdFor($channel);
                 }
@@ -1549,6 +1699,25 @@ final class ControlServer
     private function validatePublishEntries(array $entries): void
     {
         $mediaRoot = (string)($this->config['paths']['media'] ?? '');
+        // T4-87：允许的发布根集合——媒体根、探测到的可写内存盘挂载点（内存输出 serviceRoot 下）、显式映射根。
+        $allowedRoots = [];
+        if ($mediaRoot !== '') {
+            $allowedRoots[] = $mediaRoot;
+        }
+        $detect = \Streaming\Infrastructure\TmpfsManager::detect(['storage' => (array)($this->config['storage'] ?? [])]);
+        foreach ((array)($detect['mounts'] ?? []) as $mountInfo) {
+            if (is_array($mountInfo) && !empty($mountInfo['writable'])) {
+                // 只允许内存盘上的服务专属目录 <mount>/<serviceRoot>，不放开整个挂载点。
+                $allowedRoots[] = rtrim((string)$mountInfo['mount'], '/') . '/' . (string)($detect['serviceRoot'] ?? 'streaming2026/live-transcoder');
+            }
+        }
+        $settings = \Streaming\Kernel\PublishSettings::resolve($this->publishRegistry()->settings());
+        foreach (array_merge([['root' => $settings['root']]], $settings['aliases']) as $mapping) {
+            $root = (string)($mapping['root'] ?? 'auto');
+            if ($root !== 'auto' && $root !== '') {
+                $allowedRoots[] = rtrim($root, '/\\');
+            }
+        }
         foreach ($entries as $entry) {
             if ((string)($entry['mode'] ?? '') !== 'frampp-subpath') {
                 continue;
@@ -1562,8 +1731,25 @@ final class ControlServer
                 || preg_match('#^(?:[A-Za-z]:[\\\\/]|/)#', $target) !== 1) {
                 throw new ControlError('publish.invalid', "发布输出目录无效: {$target}", 422);
             }
-            if ($mediaRoot !== '' && !\Streaming\Kernel\PublishFragment::withinRoot($target, $mediaRoot)) {
-                throw new ControlError('publish.invalid', "发布输出目录必须位于媒体根目录内: {$target}", 422);
+            $within = false;
+            foreach (array_values(array_unique($allowedRoots)) as $root) {
+                if ($root === '') {
+                    continue;
+                }
+                if (is_dir($root)) {
+                    if (\Streaming\Kernel\PublishFragment::withinRoot($target, $root)) {
+                        $within = true;
+                        break;
+                    }
+                } elseif (\Streaming\Infrastructure\StorageGuard::isTmpfs($root) === true
+                    && str_starts_with(rtrim($target, '/') . '/', rtrim($root, '/') . '/')) {
+                    // 内存盘服务目录可能尚未创建（频道启动时自动重建）：按路径前缀与挂载点校验。
+                    $within = true;
+                    break;
+                }
+            }
+            if (!$within) {
+                throw new ControlError('publish.invalid', "发布输出目录必须位于媒体根目录、内存盘挂载点或映射根内: {$target}", 422);
             }
             if (\Streaming\Kernel\PublishFragment::containsSymlink($target)) {
                 throw new ControlError('publish.invalid', "发布输出目录包含符号链接: {$target}", 422);
