@@ -173,7 +173,9 @@ final class PublishSettings
                     throw new \InvalidArgumentException("publish.aliases.{$i}.prefix 与 publish.aliases.{$j}.prefix 重叠");
                 }
             }
-            if ($settings['defaultPath'] !== '/' && str_starts_with($alias['prefix'] . '/', $settings['defaultPath'] . '/')) {
+            if ($settings['defaultPath'] !== '/'
+                && (str_starts_with($alias['prefix'] . '/', $settings['defaultPath'] . '/')
+                    || str_starts_with($settings['defaultPath'] . '/', $alias['prefix'] . '/'))) {
                 throw new \InvalidArgumentException("publish.aliases.{$i}.prefix 与缺省路径重叠");
             }
         }

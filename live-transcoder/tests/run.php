@@ -2621,6 +2621,7 @@ TV;
         [['aliases' => [['prefix' => '/live', 'root' => 'auto'], ['prefix' => '/live', 'root' => 'auto']]], 'publish.aliases'],
         [['aliases' => [['prefix' => '/live/a', 'root' => 'auto'], ['prefix' => '/live', 'root' => 'auto']]], 'publish.aliases'],
         [['defaultPath' => '/live', 'aliases' => [['prefix' => '/live/sub', 'root' => 'auto']]], 'publish.aliases'],
+        [['defaultPath' => '/a/b', 'aliases' => [['prefix' => '/a', 'root' => 'auto']]], 'publish.aliases'],
     ] as $cCase) {
         $cBad = $cReq('publish.settings.save', $cCase[0] + ['if_digest' => $cDigest]);
         check(

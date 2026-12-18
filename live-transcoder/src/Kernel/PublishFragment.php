@@ -154,7 +154,8 @@ final class PublishFragment
             $ruleFile = rtrim($this->rulesDir, '/\\') . '/tva-access-' . $key . '.rules';
             if ($mode === self::MODE_ACCESS_FILTER) {
                 $rules[$ruleFile] = $this->renderRules($policy);
-                $blocks[] = $this->renderAccessFilterBlock($entry, $matcher, $ruleFile, $policy['default']);
+                // 专用流端口与主站点在同一 Caddy 进程内：access_filter 实例名必须唯一，避免重名冲突。
+                $blocks[] = $this->renderAccessFilterBlock($entry, $matcher, $ruleFile, $policy['default'], 'tva_stream_');
             } else {
                 $blocks[] = $this->renderRemoteIpBlock($entry, $matcher, $policy);
             }
@@ -181,6 +182,7 @@ final class PublishFragment
             . "\t\t@tva_stream_admin path /admin /admin/*\n"
             . "\t\trespond @tva_stream_admin 404\n"
             . $indented
+            . "\t\trespond 404\n"
             . "\t}\n}\n";
         return ['content' => $content, 'rules' => $rules, 'groups' => $groups, 'maps' => $maps, 'mode' => $mode];
     }
@@ -383,14 +385,14 @@ final class PublishFragment
     /**
      * @param array<string,mixed> $entry
      */
-    private function renderAccessFilterBlock(array $entry, string $matcher, string $ruleFile, string $default): string
+    private function renderAccessFilterBlock(array $entry, string $matcher, string $ruleFile, string $default, string $instancePrefix = 'tva_access_'): string
     {
         $key = substr($matcher, strlen('@tvaacc_'));
         return "\t# 入口 {$this->comment($entry)}：access_filter（默认 {$default}）\n"
             . "\t{$matcher} path " . implode(' ', $this->entryPaths($entry)) . "\n"
             . "\troute {$matcher} {\n"
             . "\t\taccess {\n"
-            . "\t\t\tname tva_access_{$key}\n"
+            . "\t\t\tname {$instancePrefix}{$key}\n"
             . "\t\t\trules file {$ruleFile}\n"
             . "\t\t\tdefault_action {$default}\n"
             . "\t\t}\n"

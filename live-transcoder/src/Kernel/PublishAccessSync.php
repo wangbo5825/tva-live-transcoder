@@ -337,7 +337,8 @@ final class PublishAccessSync
      */
     private function validateFile(string $file): array
     {
-        return ($this->run)([$this->caddyBin, 'validate', '--config', $file]);
+        // 专用片段文件名不是 Caddyfile，需显式 caddyfile 适配器（真实环境实测 validate 需要）。
+        return ($this->run)([$this->caddyBin, 'validate', '--config', $file, '--adapter', 'caddyfile']);
     }
 
     private function selfTest(array $groups, int $streamPort = 0, array $streamGroups = []): void
