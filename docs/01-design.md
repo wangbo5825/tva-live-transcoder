@@ -480,7 +480,7 @@ legacy 别名 `hls/timeshift/streampush` 映射到 `transcode` 的不同默认�
 **1. 界面模式**：提供 **简单模式（默认）** 与 **高级模式**，只影响界面呈现，不改变后端、配置、校验与运行行为；可随时切换、不丢配置；切换偏好由浏览器记住（可设默认）。
 
 - 简单模式：列表只显示基础列（频道名/ID、状态、质量徽标、输入摘要、最近更新、缓存大小、操作）；新建/编辑只暴露 5 项（2.6.4）；详情只显示「服务基本视图」（下表）与常用操作。
-- 高级模式：原完整列（类型/输出协议/码率/CPU/内存/重启次数/运行时长/最近事件/批量操作）、完整步骤式表单与原 11 个标签页全部可见；详情「概览」= 服务基本视图 + 原概览内容。
+- 高级模式：原完整列（类型/输出协议/码率/CPU/内存/重启次数/运行时长/最近事件/批量操作）、完整步骤式表单与原 11 个标签页全部可见（规划新增「进程」「运行输出」tab 后为 13 个，见 §3.7/§3.17）；详情「概览」= 服务基本视图 + 原概览内容。
 - 简单模式不删除高级/诊断能力：原标签页收进「高级信息（配置/输入源/转码/输出/运行实例/日志/预览/事件/健康/质量）」；运行诊断入口（5.4.1：本次运行指令、完整输出、退出原因）属 T4-77~T4-79（未实现），就绪后仍通过异常状态旁链接与「高级信息」可达；当前 A 批只保证「高级信息」可进入原日志/运行实例页。
 
 **2. 频道详情基本数据（服务基本视图）**：按顺序给出 4 组，全部来自真实数据，缺失显示空/未知，不编造。
@@ -1376,6 +1376,27 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 - 日志保留：默认 7 天 + 500MB/频道上限；按大小轮转、按年龄清理；UI 提供最近实例日志尾部。
 - 清理与预览/质量任务失败写事件，不阻塞主循环。
 
+### 3.17 外部进程可见性与预期核对（规划，未实现；T4-92~T4-94，2026-12-18 用户要求）
+
+**目标**：能显示本服务当前涉及的全部外部进程，并在频道详情与系统级总览里对照“应运行/实际运行”，特别是发现**应该有转码但没有的进程**与**意外残留进程**，用于判断运行是否正常。
+
+**范围**：本服务 supervisor 启动/管理的外部进程——转码引擎（ffmpeg 转码进程）、预览图/雪碧图批处理、质量检查/探测（ffprobe）、源预检、抓包/解析工具（tcpdump/tshark）、运行期 hooks；以及与本服务运行目录/输出/日志标记匹配的残留进程。**不含**守护进程自身、Web/站点服务与系统其他进程。
+- **按需短进程**（预览/雪碧图/质量/探测/抓包/解析/hook 等）只在运行期间列出，退出即移除，**不作为“应有未运行”**。
+- **“应有”核对只针对按期望态应常驻的转码引擎进程**：按频道当前期望态（启用、计划窗口内/按需活跃、未被暂停）与当前 `plan` 的进程角色，得到应存在的转码进程集合。
+
+**判定口径**：
+- **应有（expected）**：应常驻的转码进程按计划存在；手动停用、窗口外、按需空闲、暂停、删除 → 标「按计划不运行」，不算缺失；启动失败、异常退出、退避、隔离等 → 标「应有未运行」并显示原因（取任务状态与最近事件）。
+- **实际（actual）**：supervisor 登记的进程身份 + `/proc` 复核（`(pid, start_ticks, boot_id)` 与 cmdline，防 PID 复用误认）。`/proc` 不可读、守护进程未运行或快照过期 → 「无法核验」，不得显示为 0 或“缺失”。
+- **状态**：`running`（应有且实际）、`missing`（应有未运行，附原因）、`unexpected`（实际存在但不被当前计划/登记承认：残留/孤儿/旧运行）、`transient`（按需短进程运行中，不参与缺失核对）。
+- **防止瞬时误报**：启动中/重启中的预期进程给启动宽限（默认 5s，或至少 2 个核验周期），连续 2 个核验周期仍缺失且非计划性不运行才记为 `missing`；避免启动/切换瞬间抖动。**正常** = 应有转码进程全部 `running` 且 `unexpected` 为 0。
+
+**数据与更新**：新增**当前快照表** `runtime_processes`（不保留历史）：`key, channel, kind, role, expected, state, pid, pgid, start_ticks, boot_id, argv, started_at, last_seen_at, reason, run_id, log_path, updated_at`；`kind` 为 `transcode|preview|sprite|quality|probe|capture|hook|other`。supervisor 每个核验周期（运行设置 `process_audit` 默认开、`process_audit_interval` 默认 1s，范围 1–10s）刷新/清理快照；所有外部进程启动时登记、退出时注销；`/proc` 中命令行匹配本服务标记但不在登记/预期内的进程列为 `unexpected`（身份校验复用现有孤儿/进程身份逻辑，避免误杀无关进程）。Web/API 只读快照；快照超过 3 个周期未更新标 `stale` 并按「无法核验」展示。`argv` 按统一规则脱敏；`log_path` 仅用于诊断视图关联，不进入普通页面/其他接口。
+
+**接口**：
+- `GET /api/v1/channels/{name}/processes`：该频道当前外部进程与对照：`{daemon_ok, stale, updated_at, expected_count, running_count, missing_count, unexpected_count, processes[]}`；每项含 `key, channel, kind, role, expected, state, pid, pgid, started_at, uptime_ms, argv(脱敏), reason, run_id, log_available`；另有 `plan_state`/`schedule_state`（按计划不运行原因）。缺失进程没有 PID；按计划不运行的频道返回空进程并给原因。
+- `GET /api/v1/system/processes?status=missing|unexpected|all`：全局总览：`{daemon_ok, stale, updated_at, summary:{expected_transcode, running_transcode, missing, unexpected, transient}, rows[]}`；`rows` 含 channel/kind/role/expected/state/pid/started_at/reason/run_id；`status=missing` 只返回应有未运行，`unexpected` 只返回意外残留。
+- 进程视图只读，不新增杀进程动作；残留进程按现有孤儿回收/重启流程处理或从「运行输出」看退出原因；设置项走 `POST /api/v1/system/settings`（`process_audit`/`process_audit_interval`）。
+
 ---
 
 ## 4. 配置模型
@@ -1694,6 +1715,27 @@ CREATE TABLE task_runs (
     log_full        INTEGER           -- 规划（未实现，T4-77）：本次运行是否完整输出（1/0）
 );
 
+-- 规划（未实现，T4-92）：外部进程当前快照（仅当前状态，每核验周期刷新，见 3.17）
+CREATE TABLE runtime_processes (
+    key             TEXT PRIMARY KEY, -- channel|kind|role|run_id/expect_key
+    channel         TEXT,
+    kind            TEXT NOT NULL,    -- transcode|preview|sprite|quality|probe|capture|hook|other
+    role            TEXT,
+    expected        INTEGER NOT NULL DEFAULT 0,
+    state           TEXT NOT NULL,    -- running|missing|unexpected|transient
+    pid             INTEGER,
+    pgid            INTEGER,
+    start_ticks     INTEGER,
+    boot_id         TEXT,
+    argv            TEXT,             -- 脱敏后的命令
+    started_at      INTEGER,
+    last_seen_at    INTEGER,
+    reason          TEXT,
+    run_id          TEXT,
+    log_path        TEXT,
+    updated_at      INTEGER NOT NULL
+);
+
 CREATE TABLE task_events (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id         TEXT,
@@ -1886,6 +1928,7 @@ transcoderd run [--interval=1000]
 | DELETE | `/api/v1/channels/{name}` | REMOVED → 等待停止 → 归档 → 清源池 |
 | POST | `/api/v1/channels/{name}/actions/enable\|disable\|restart\|duplicate` | 控制动作 |
 | GET | `/api/v1/channels/{name}/logs` | 日志尾部（完整输出见 `runs/{run_id}/log` 与高级模式「运行输出」，规划未实现） |
+| GET | `/api/v1/channels/{name}/processes` | **规划（未实现，T4-92）**：频道当前外部进程与应有/实际对照（`expected/running/missing/unexpected/transient`、PID/PGID/启动时间/脱敏命令/原因/run_id、按计划不运行原因）；见 §3.17 |
 | GET | `/api/v1/events` | 全局事件（支持 type/channel/since） |
 | GET/POST | `/api/v1/profiles` | 编码参数列表/新建 |
 | GET/POST | `/api/v1/profiles/{name}/versions` | 版本列表/新增版本 |
@@ -1896,6 +1939,7 @@ transcoderd run [--interval=1000]
 | GET | `/api/v1/system/tmpfs` | **已实现（未发版），`2fef0f9`（T4-80）**：系统 tmpfs 探测列表（挂载点/总容量/可用/可写/推荐）、`default`/`serviceRoot`/`sweep`/`hot`、serviceRoot 初始化状态与频道目录占用 |
 | POST | `/api/v1/system/tmpfs/prepare` | **已实现（未发版），`2fef0f9`（T4-80）**：初始化/重建 serviceRoot（body `mount` 可选；幂等；仅管理员）；返回各挂载点服务目录状态 |
 | POST | `/api/v1/system/tmpfs/cleanup` | **已实现（未发版），`2fef0f9`**：清理未引用的服务目录（系统页「清理未引用目录」按钮；仅管理员）；返回清理结果 |
+| GET | `/api/v1/system/processes?status=missing\|unexpected\|all` | **规划（未实现，T4-92）**：全部频道外部进程总览（应运行/运行/应有未运行/意外残留/按需短进程计数 + 列表，缺失/残留筛选）；快照过期或守护进程离线时标 `stale`/无法核验；见 §3.17 |
 | GET | `/api/v1/channels/{name}/service-summary` | **已实现（未发版），`a245f77`（T4-90）**：详情基本视图汇总（状态、切片情况、缓存大小、更新情况） |
 | GET | `/api/v1/channels/{name}/update-history?limit=&since=&kind=` | **已实现（未发版），`a245f77`（T4-90）**：更新历史记录分页/筛选（保留 24h/500 条） |
 
