@@ -1005,7 +1005,7 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 **6. 配置界面与默认/回退（03 §5.3 / §5.8.1、04 §3.5）**
 
 - 新建/编辑向导：HLS/DASH 输出新增「输出存储」二选一：**内存盘（推荐）**（检测到可用 tmpfs 时默认选中）/ 磁盘；显示自动所选挂载点与可用容量、配额输入、预计占用（≈ `(listSize+deleteThreshold) × 平均切片大小`）；未检测到 tmpfs 时默认磁盘并提示；选择内存盘但容量不足/无挂载点时阻止保存并给原因与「改用磁盘」动作。**快速配置默认（已实现，`2fef0f9`）**：有推荐 tmpfs 时默认 memory、配额 `min(1GiB, 可用×50%)`（下限 `min(16MiB, 可用×80%)`）、`storage.maxAge 10m`、`deleteThreshold 1`；无 tmpfs 或 `storageMode:"disk"` 时磁盘 `<media>/hls/<id>`、`deleteThreshold 3`。快速创建载荷新增可选 `storageMode`（`disk` 强制磁盘；错误时可回退磁盘重试）。**C 批 T4-87 起**：默认输出目录取服务访问缺省根（`publish.root=auto` 时即上述默认；显式根时落在该根 `<id>/`），快速配置不询问路径；高级配置/编辑显示「跟随服务访问（默认）」或自定义路径，并显示是否服务访问子目录、前缀/根与类型（内存盘/磁盘/自定义），见 2.9。
-- 服务访问页：设置缺省路径、存储根（`auto`/内存盘目录/磁盘目录）、额外前缀与专用端口映射（已实现，未发版，`b373412`/`6726dbf`/`d6814de`；真实站点验收待补 W94；见 §2.9，T4-87/T4-98）；`outputs[].publish.storage.*` 仅兼容读取；内存盘探测/初始化在系统页 5.8.1 与 T4-80。
+- 服务访问页：设置缺省路径、存储根（`auto`/内存盘目录/磁盘目录）、额外前缀与专用端口映射（已实现，未发版，`b373412`/`6726dbf`/`d6814de`/`a67586a`；真实站点验收待补 W94；见 §2.9，T4-87/T4-98）；`outputs[].publish.storage.*` 仅兼容读取；内存盘探测/初始化在系统页 5.8.1 与 T4-80。
 
 ### 2.8 扩展新流/协议的步骤
 
@@ -1022,7 +1022,7 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 - 所有管理页面与 API 统一挂 `/admin`：`/admin/signin`、`/admin/channels`、`/admin/legacy`、`/admin/api/v1/...`；根路径不再进入管理台。
 - 根路径与 `/live` 留给媒体发布；保留名 `admin`、`api`、`assets`、`legacy`、`live` 禁止作为频道 ID 或流名，ID 生成器与发布校验双重拒绝。
 
-**服务访问默认路径与存储根映射（重新设计，代码已实现（未发版），`b373412`/`6726dbf`/`d6814de`；真实站点验收待补 W94；T4-87~T4-88、T4-98）**
+**服务访问默认路径与存储根映射（重新设计，代码已实现（未发版），`b373412`/`6726dbf`/`d6814de`/`a67586a`；真实站点验收待补 W94；T4-87~T4-88、T4-98）**
 
 服务访问由「**前缀 → 存储根**」的映射表组成；URL 统一为 `<前缀>/<channel_id>/<playlist>`，不再要求先选发布模式。
 
@@ -1039,7 +1039,7 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 - **修改影响**：修改缺省路径、存储根或额外前缀会改变受影响频道的 URL 与映射；保存前二次确认并列出受影响频道/输出与新旧 URL；应用走 validate → apply → 探针，失败回滚。未发布入口仍返回 404（属未发布预期，0.6.1 语义不变）。
 - **兼容（0.6.2 及更早）**：旧 `publish.mode`：`root-compat` ≡ 缺省路径 `/`；`dedicated-port` ≡ 同一映射 + 独立流端口；`none` ≡ 不设映射；旧 `live-path` 的 `/live/<id>.m3u8` 与 `/live/<id>/` 保留兼容别名，新配置统一 `<前缀>/<id>/playlist.m3u8`（`/live/<id>/playlist.m3u8` 按新规则）；旧 `outputs[].publish.storage.*` 仅兼容读取；旧配置升级不改写，默认按 `/` 映射读；旧 `publish.mode=dedicated-port` 只保留旧 entry，**不自动转成新 `publish.port`**。
 - **API（实现，未验证真实站点）**：`GET /api/v1/publish/settings`（返回 `defaultPath`、`root`、`storage`、`aliases[]`、`port`，可带 `?channelId=abc` 返回各前缀示例 URL）、`PUT /api/v1/publish/settings`（校验/规范化；`preview:true` 预演；带 `if_digest`；返回受影响频道与新旧 URL）、`POST /api/v1/publish/apply`（应用并发布映射）、`POST /api/v1/publish/path-check`（follow/custom 目录实时校验与归属解析）；发布/应用/探针接口覆盖多前缀。频道详情/输出接口（`GET /api/v1/channels/{name}`）返回每个输出的目录归属解析：`service_access: {followsDefault, inServiceRoot, prefix, root, rootType: memory|disk|custom, exposed, url?, effectiveMaxBytes, derivedMaxBytes}`，供高级配置/详情显示“是否服务访问子目录及类型”；`PUT publish/settings` 受影响列表带 `changeKind: follow|custom` 区分“跟随默认（随根变化）”与“自定义目录（仅重新判定是否落在映射根下）”。
-- **实现补充（代码已实现，未发版，`b373412`/`6726dbf`/`d6814de`；真实站点验收待补 W94）**：输出 `pathMode=follow|custom`（follow 时由服务端按 publish 设置推导目录，快速创建写 follow 不写死 path/storage；旧频道无 pathMode 不迁移）；快速配置/默认高级配置的输出默认跟随服务访问缺省根；follow 输出解析为内存盘且未显式配置 `storage.maxBytes` 时按 `min(1GiB, 挂载可用×50%)`（下限 `min(16MiB, 可用×80%)`）**运行时派生默认配额**（不写回 tvlist；显式配额优先；显式 0 或非法仍 422；custom 内存输出仍要求显式配额）；`service_access` 增加 `effectiveMaxBytes/derivedMaxBytes`；`storageMode:"disk"` 回退为 custom 目录；旧频道 `/live` 兼容不变。发布状态通过 `mapping_state` 区分已保存未应用/已应用未发布/已发布；未发布 404 不计 error；新映射入口访问策略默认 `intranet`，同频道/同目录的旧 entry 沿用其 access/allow/deny（本轮不新增访问策略编辑 UI）；旧 per-entry 发布不更新 `mapping_state`；`service_access` 只覆盖 HLS/DASH 输出。**以上代码未做真实站点与浏览器验收（W94），不能标已验证。**
+- **实现补充（代码已实现，未发版，`b373412`/`6726dbf`/`d6814de`/`a67586a`；真实站点验收待补 W94）**：输出 `pathMode=follow|custom`（follow 时由服务端按 publish 设置推导目录，快速创建写 follow 不写死 path/storage；旧频道无 pathMode 不迁移）；快速配置/默认高级配置的输出默认跟随服务访问缺省根；follow 输出解析为内存盘且未显式配置 `storage.maxBytes` 时按 `min(1GiB, 挂载可用×50%)`（下限 `min(16MiB, 可用×80%)`）**运行时派生默认配额**（不写回 tvlist；显式配额优先；显式 0 或非法仍 422；custom 内存输出仍要求显式配额）；`service_access` 增加 `effectiveMaxBytes/derivedMaxBytes`；`storageMode:"disk"` 回退为 custom 目录；旧频道 `/live` 兼容不变。发布状态通过 `mapping_state` 区分已保存未应用/已应用未发布/已发布；未发布 404 不计 error；新映射入口访问策略默认 `intranet`，同频道/同目录的旧 entry 沿用其 access/allow/deny（本轮不新增访问策略编辑 UI）；旧 per-entry 发布不更新 `mapping_state`；`service_access` 只覆盖 HLS/DASH 输出。**以上代码未做真实站点与浏览器验收（W94），不能标已验证。**
 
 **发布模式（仅 HLS/DASH 文件型输出；0.6.2 现状）**
 
@@ -1068,7 +1068,7 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 - 发布入口必须完整配置：模式 + 根路径（`/` 或可配置前缀，如 `/live`）+ 可选端口；路径唯一、规范化，禁止 `..` 与 symlink 逃逸。
 - 发布根目录可位于磁盘或 tmpfs；支持 `/dev/shm/live` 或 `/dev/shm` 下其他子目录（允许用符号链接指向内存盘）。**已实现（未发版，`2fef0f9`；T4-80~T4-84，见 2.7.12）**：存储选择归输出级/服务根映射（内存盘为 HLS/DASH 推荐默认，自动探测系统 tmpfs + 初始化服务子目录）；本处 `publish.storage.*` 示例仅兼容读取，不再作为新配置入口；内存输出的清理间隔更严（默认 sweep 15s、热检查 1s、`deleteThreshold` 默认 1）。
 - **内存盘容量与频道数**：按 `storage.hotInterval`（默认 5s；**规划：内存输出 1s**）检查使用率（**不检查 inode**）；80% 预警、90% 热清理、95% 拒绝新发布并暂停低优先级频道。按 `quota / 单频道预留` 估算可用频道数上限，在创建/启动时做准入，不允许写满内存盘。
-- 输出目标默认引用发布根；自定义其他目录需提示“可能无法通过发布入口访问”。**已实现（未发版，`b373412`/`6726dbf`/`d6814de`；真实站点验收待补 W94；T4-87/T4-98）**：默认输出目录 = 缺省路径存储根下 `<channel_id>/`（follow 可随根解析）；高级配置自定义到任何映射根之外时不生成 URL、不对外暴露（见上文）。
+- 输出目标默认引用发布根；自定义其他目录需提示“可能无法通过发布入口访问”。**已实现（未发版，`b373412`/`6726dbf`/`d6814de`/`a67586a`；真实站点验收待补 W94；T4-87/T4-98）**：默认输出目录 = 缺省路径存储根下 `<channel_id>/`（follow 可随根解析）；高级配置自定义到任何映射根之外时不生成 URL、不对外暴露（见上文）。
 - 映射由 reconcile 创建/清理；禁止目录列表；修改根/前缀/端口必须提示 URL 变化。
 - **发布是独立步骤（0.6.1，`9af1a53`，已发布）**：站点片段里的发布映射由管理员在「服务访问」**显式发布**后动态插入，**默认不自动发布**（对外暴露应是显式动作）。发布前 `/live/<id>/` 的 **404 属「未发布」预期行为，不是 `install-site` 缺块，也不是故障**；推导出的入口标 `published=false`、`status=unpublished`，**不计入异常**（`errors=0`），行内显示「发布后生效」并提供一键发布。实测：发布后 3 秒 200、删除入口 4 秒后 404、重新发布 3 秒后 200。
 

@@ -106,12 +106,19 @@ version number is not decided yet.
 
 ### Fixed
 
+- **C batch real-site fixes (W92, `a67586a`).** The dedicated stream-port fragment now validates
+  with `--adapter caddyfile`; dedicated `access_filter` instances are renamed
+  `tva_stream_<key>` to avoid colliding with the main site; the dedicated fragment ends with
+  `respond 404` so unmatched paths do not return an empty 200; prefix overlap validation now also
+  rejects an extra prefix that is a parent of the default path (e.g. default `/a/b` plus `/a`).
+  Real-site acceptance remains partially complete (W94); code is implemented but not yet called
+  verified.
 - **tvlist line splitting with non-UTF-8 PHP (`a245f77`).** `ConfigLoader`, `HttpKernel`, `View` and
   `ControlServer` used `preg_split('/\R/')`, which in non-UTF-8 mode treats byte 0x85 inside Chinese
   text as a line break; a Chinese description could split into a bogus input line and break the plan.
   Splitting now uses explicit `\r\n|\n|\r`.
-- Release verification for this unreleased batch: WSL core **1075 passed / 0 failed** (default
-  user) and **1079 passed / 0 failed** (root, including 4 real tmpfs cases); `node --check
+- Release verification for this unreleased batch: WSL core **1076 passed / 0 failed** (default
+  user) and **1080 passed / 0 failed** (root, including 4 real tmpfs cases); `node --check
   public/assets/app.js` passes (Chief ran these). A batch was 987/991 and B batch 1024/1028 on
   their commits. The 0.6.3 package does not contain these changes. **C batch (T4-87/88/98) real
   site acceptance and browser walkthrough are still pending (W94)**; the code is implemented but
