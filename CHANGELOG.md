@@ -74,6 +74,35 @@ version number is not decided yet.
   `round_durations`, `periodic_rekey`, `second_level_segment_*`, `segment_size` and `enc*` are
   rejected with 422 `hls.flag.unsupported` listing the allowed ones. `hls.initTime` still drops
   `append_list` when active.
+- **Service access prefix → storage-root mapping (T4-87/T4-88, `b373412`).** New
+  `publish.defaultPath` (default `/`; channel `abc` → `/abc/playlist.m3u8`, configurable to `/live`
+  → `/live/abc/playlist.m3u8`), `publish.root` (default `auto`, or an explicit memory-filesystem /
+  disk / custom directory), `publish.aliases[]` for extra prefixes and `publish.port` for a
+  dedicated stream port. Prefix/root validation returns 422 `publish.invalid`; duplicate/overlapping
+  prefixes, reserved names and unsafe paths are rejected. Mapping changes return affected
+  channels/outputs with old/new URLs and require `if_digest`; publish/apply/selftest/rollback keep
+  the existing `PublishAccessSync` chain. Old `publish.mode` entries and `/live/<id>.m3u8` /
+  `/live/<id>/` remain compatible; old `publish.storage.*` is read-only.
+- **Default output follows service access; directory ownership/type hints (T4-98, `6726dbf`).**
+  New channels and fast-create outputs default to `<service-access default root>/<channel_id>/`
+  (`publish.root=auto`: memory-first or disk default; explicit root: that root); fast create no
+  longer asks for a path. Output mode supports `pathMode=follow|custom`; advanced config/edit shows
+  whether a directory follows service access, is a service-access subdirectory (default path or
+  extra prefix, memory/disk/custom type, exposed URL) or is a user-managed custom directory (not
+  exposed). `service_access` metadata is returned by the channel/output APIs; `POST
+  /api/v1/publish/path-check` validates paths live. Mapping changes move follow-default outputs
+  with the root, leave custom directories in place and recompute their exposure; affected lists
+  distinguish `changeKind: follow|custom`.
+- **Dedicated stream port, derived quota and publish-status prompts (T4-87/T4-98, `d6814de`).**
+  `publish.port` (0 or 1024–65535, no conflict with the management port) renders an independent
+  stream-only site fragment (no `/admin*`, 404/403) and follows validate→restart→selftest→rollback;
+  `publish.stream_site_fragment` can override the fragment path. Follow outputs on a memory root
+  without explicit `storage.maxBytes` derive the default quota at runtime
+  `min(1GiB, free×50%)` (floor `min(16MiB, free×80%)`) without writing it back to tvlist; explicit
+  quota wins, explicit 0 is 422, custom memory outputs still require an explicit quota;
+  `service_access` adds `effectiveMaxBytes`/`derivedMaxBytes`. Publish-status prompts use
+  `mapping_state` to distinguish saved-not-applied, applied/not-published and published; the
+  unpublished 404 remains expected and is not an error.
 
 ### Fixed
 
@@ -81,13 +110,22 @@ version number is not decided yet.
   `ControlServer` used `preg_split('/\R/')`, which in non-UTF-8 mode treats byte 0x85 inside Chinese
   text as a line break; a Chinese description could split into a bogus input line and break the plan.
   Splitting now uses explicit `\r\n|\n|\r`.
-- Release verification for this unreleased batch: WSL core **1024 passed / 0 failed** (default
-  user) and **1028 passed / 0 failed** (root, including 4 real tmpfs cases); `node --check
-  public/assets/app.js` passes (Chief ran these). The 0.6.3 package does not contain these changes.
+- Release verification for this unreleased batch: WSL core **1075 passed / 0 failed** (default
+  user) and **1079 passed / 0 failed** (root, including 4 real tmpfs cases); `node --check
+  public/assets/app.js` passes (Chief ran these). A batch was 987/991 and B batch 1024/1028 on
+  their commits. The 0.6.3 package does not contain these changes. **C batch (T4-87/88/98) real
+  site acceptance and browser walkthrough are still pending (W94)**; the code is implemented but
+  must not be called verified until those complete.
   Known limits: `storage.tmpfs.serviceRoot`, `preferMount`, `memorySweepSeconds` and
   `memoryHotInterval` are config/environment settings only (not editable on the runtime settings
   page yet); old channel-level `storage.type=tmpfs` keeps its 0.6.2 directory/validation behavior;
-  WSL lists extra tmpfs mounts (`/run/shm`, `/mnt/wsl`, `/mnt/wslg`) after `/dev/shm`.
+  WSL lists extra tmpfs mounts (`/run/shm`, `/mnt/wsl`, `/mnt/wslg`) after `/dev/shm`. C batch:
+  old `publish.mode=dedicated-port` entries do not automatically convert to the new `publish.port`
+  (old entries remain); new mapping entries default to `intranet` (matching old entries keep their
+  access); old channels without `pathMode` are not migrated; `storageMode:"disk"` fallback uses a
+  custom directory; `service_access` covers HLS/DASH outputs only; the dedicated-stream fragment
+  path must be imported by the Caddyfile (real-site check pending); old per-entry publishes do not
+  update `mapping_state`.
 
 ## [0.6.3] — 2026-12-17
 
