@@ -7,8 +7,9 @@ release notes — not in the README.
 ## [Unreleased]
 
 Fast channel setup, simple/advanced console mode, channel detail basic view and update history
-(T4-85/86/89/90/91, `a245f77`). Not included in the 0.6.3 package; the next version number is not
-decided yet.
+(T4-85/86/89/90/91, `a245f77`); memory-first output storage, tmpfs detection/prepare, stricter
+cleanup and HLS options (T4-80~T4-84, `2fef0f9`). Not included in the 0.6.3 package; the next
+version number is not decided yet.
 
 ### Added
 
@@ -35,6 +36,44 @@ decided yet.
   `GET /api/v1/channels/{name}/service-summary` and
   `GET /api/v1/channels/{name}/update-history?limit=&since=&kind=&offset=`. Cards refresh every 5s
   and pause while the page is hidden.
+- **Memory-first output storage (T4-81, `2fef0f9`).** New output-level
+  `outputs[].storage.mode=memory|disk` (plus `mount`/`root`); new configurations default to
+  `memory` when a recommended tmpfs is available. Old configurations without `storage` read as
+  `disk` (not migrated); channel-level `storage.type=tmpfs` maps to `memory` with the 0.6.2
+  directory and checks kept. Memory output requires `storage.maxBytes>0` and at most 80% of the
+  mount's available space (`storage.tmpfs.insufficient`); no usable tmpfs returns 422
+  `storage.tmpfs.unavailable`; invalid mount/path returns 422 `storage.tmpfs.invalid`. Default
+  directory: `<mount>/<serviceRoot>/<channelId>` for memory, `<media>/hls/<channelId>` for new disk
+  outputs (old empty path stays `<media>/<channelId>`). Fast create defaults to memory with quota
+  `min(1GiB, free×50%)` (floor `min(16MiB, free×80%)`), `storage.maxAge 10m`, `deleteThreshold 1`;
+  without tmpfs it uses disk (`<media>/hls/<id>`, `deleteThreshold 3`); `storageMode: "disk"`
+  forces/falls back to disk.
+- **tmpfs detection and service directories (T4-80, `2fef0f9`).** Reads `/proc/mounts` for tmpfs and
+  rechecks with `statfs` magic `0x01021994`; read-only, root and system mounts are excluded;
+  `/dev/shm` is preferred, then other mounts by free space; mounts under 128MiB are not recommended
+  and a small `/dev/shm` suggests `--shm-size`. `storage.tmpfs.serviceRoot` defaults to
+  `streaming2026/live-transcoder`; `preferMount` selects a mount. The channel directory is created
+  at save (`storage.tmpfs.prepared`), rechecked/rebuilt at start; a missing or read-only mount makes
+  the output FAILED with `storage.tmpfs.unavailable` instead of silently writing to disk. Stop
+  clears the directory contents, restart keeps it, delete removes it, and the sweep removes
+  unreferenced directories. New APIs `GET /api/v1/system/tmpfs`,
+  `POST /api/v1/system/tmpfs/prepare`, `POST /api/v1/system/tmpfs/cleanup`; the system page has the
+  probe card with re-detect/prepare/cleanup buttons; `tvatask doctor` prints `storage.tmpfs.*`.
+- **Stricter cleanup for memory output and previews (T4-82, `2fef0f9`).** Memory outputs default
+  `deleteThreshold` to 1 (disk 3) and the fallback window is `max(15, (list+threshold)×segment)`
+  seconds. `cleanup.segments` sweeps memory outputs every 15s (`storage.memorySweepSeconds`, 5–60,
+  cannot be disabled when a memory output exists; disk stays 300s) and starts with a sweep;
+  `storage.hot` checks memory outputs every 1s (`storage.memoryHotInterval`, 1–5; disk 5s). Leftover
+  `.tmp` files are swept. Preview/sprite output defaults to `<paths.media>/preview/<channelId>` via
+  the new `preview.path`; when explicitly on tmpfs, retention must be ≤30m or off, otherwise 422
+  `preview.retention.too_long_for_tmpfs`; tmpfs previews are swept every 15s, disk previews 300s.
+  New `tasks.preview_dir` column locates the directory.
+- **ffmpeg HLS flags (T4-83, `2fef0f9`).** `hls.flags` is a comma/space-separated string; default
+  flags include `temp_file` and `independent_segments` for normal/ABR/tee outputs;
+  `program_date_time` is allowed (default off). `single_file`, `split_by_time`, `iframes_only`,
+  `round_durations`, `periodic_rekey`, `second_level_segment_*`, `segment_size` and `enc*` are
+  rejected with 422 `hls.flag.unsupported` listing the allowed ones. `hls.initTime` still drops
+  `append_list` when active.
 
 ### Fixed
 
@@ -42,9 +81,13 @@ decided yet.
   `ControlServer` used `preg_split('/\R/')`, which in non-UTF-8 mode treats byte 0x85 inside Chinese
   text as a line break; a Chinese description could split into a bogus input line and break the plan.
   Splitting now uses explicit `\r\n|\n|\r`.
-- Release verification for this unreleased batch: WSL core **987 passed / 0 failed**; with root-only
-  real tmpfs cases **991 passed / 0 failed** (Chief ran both). The 0.6.3 package does not contain
-  these changes.
+- Release verification for this unreleased batch: WSL core **1024 passed / 0 failed** (default
+  user) and **1028 passed / 0 failed** (root, including 4 real tmpfs cases); `node --check
+  public/assets/app.js` passes (Chief ran these). The 0.6.3 package does not contain these changes.
+  Known limits: `storage.tmpfs.serviceRoot`, `preferMount`, `memorySweepSeconds` and
+  `memoryHotInterval` are config/environment settings only (not editable on the runtime settings
+  page yet); old channel-level `storage.type=tmpfs` keeps its 0.6.2 directory/validation behavior;
+  WSL lists extra tmpfs mounts (`/run/shm`, `/mnt/wsl`, `/mnt/wslg`) after `/dev/shm`.
 
 ## [0.6.3] — 2026-12-17
 

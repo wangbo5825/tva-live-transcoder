@@ -506,7 +506,7 @@ legacy 别名 `hls/timeshift/streampush` 映射到 `transcode` 的不同默认�
 #### 2.6.4 快速配置与高级配置（重新设计，已实现（未发版），`a245f77`；T4-85~T4-86）
 
 - 新建频道默认走**快速配置**：仅 5 项——**频道名**、**频道 ID**（自动生成/手填/重新生成，创建后不可变）、**输入地址**（一个主源 URL，自动识别协议）、**编码配置**（默认单码率 CPU HLS 或已有编码参数）、**描述**（可选，≤200 字）。其余字段由服务端补默认值生成完整配置，仍落标准 tvlist。
-- **快速配置补全的默认值**：插件 `transcode`；1 个 HLS 主输出（编码参数=所选/默认；输出存储按 T4-81 内存盘优先，T4-81 未实现时沿用 0.6.2 默认；切片 2s、列表 6、`hls.initTime` 1s）；`enabled=false`（默认停用）；不自动发布（未发布，发布后生效）；预览图/质量检查/定期重启/钩子/源池/多输入/访问策略均默认关/空。
+- **快速配置补全的默认值**：插件 `transcode`；1 个 HLS 主输出（编码参数=所选/默认；**输出存储按 T4-81 内存盘优先，B 批已实现（`2fef0f9`）：有推荐 tmpfs 时 memory，配额 `min(1GiB, 可用×50%)`（下限 `min(16MiB, 可用×80%)`）、`storage.maxAge 10m`、`deleteThreshold 1`；无 tmpfs 或 `storageMode:"disk"` 时磁盘 `<media>/hls/<channelId>`、`deleteThreshold 3`**；切片 2s、列表 6、`hls.initTime` 1s）；`enabled=false`（默认停用）；不自动发布（未发布，发布后生效）；预览图/质量检查/定期重启/钩子/源池/多输入/访问策略均默认关/空。
 - **同一校验链路**：快速创建与高级配置共用 Schema 校验、plan dry-run、预检与原子保存（不绕过校验、不直写 tvlist）；预检 fatal 不创建并提示进入高级配置；成功返回频道摘要（`channel_id`、`description`、`digest`）。
 - **高级配置**：原完整步骤式表单保留为高级配置；从快速配置「展开高级配置」带入已填 5 项。编辑时详情顶部快速修改只作用于基础字段（输入地址/编码配置/描述；频道名与 ID 不可改），**不重置高级配置**；改地址/编码配置触发滚动重启，改描述不触发。
 - **描述字段**：新增 `#description`（可选，≤200 字，仅展示与备注），不参与计划与配置摘要判定（变更不触发重启）；随频道详情/列表返回，不进入其它正式页面文案。
@@ -597,7 +597,7 @@ legacy 别名 `hls/timeshift/streampush` 映射到 `transcode` 的不同默认�
 | `kind` | hls/dash/flv/rtmp/srt/udp-ts/file/image2 |
 | `master` / `rendition` | HLS ABR：`master=true` 的输出生成 master playlist；子档输出用 `rendition=<ladder名>` 挂到主输出 |
 | `target` | 按 kind 决定：HLS/DASH 目录（默认取服务访问路径）、推流 URL、文件路径、image2 目录/模板 |
-| `storage` | **规划（未实现，T4-81，见 2.7.12）**：HLS/DASH 输出存储选择 `mode=memory|disk`（内存盘推荐/默认）、`mount`、`root`；旧配置缺省 `disk` 兼容 |
+| `storage` | **已实现（未发版），`2fef0f9`（T4-81，见 2.7.12）**：HLS/DASH 输出存储选择 `mode=memory|disk`（内存盘推荐/默认）、`mount`、`root`；旧配置缺省 `disk` 兼容 |
 | `container` | ffmpeg `-f` 复用器；可填任意可用值（hls/dash/flv/mpegts/mp4/matroska/image2…） |
 | `profile` | 引用命名编码参数；为空则使用频道默认参数 |
 | `rendition` | ABR 档位选择：`all` 或某个 `abr.ladder[].name`；非 ABR 输出留空 |
@@ -937,9 +937,11 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 - 优先分析本地产物，默认不二次拉源，避免与主转码争抢带宽。
 - 结果写入 `quality_samples`，并可触发告警；连续劣化可联动定期重启。
 
-#### 2.7.12 输出存储配置与内存盘优先（重新设计，规划，未实现；T4-80~T4-84）
+#### 2.7.12 输出存储配置与内存盘优先（重新设计，已实现（未发版），`2fef0f9`；T4-80~T4-84）
 
-0.6.2 已实现频道级 `storage.type=disk|tmpfs` 与 `storage.root/maxBytes/maxAge`（T4-46）；本设计把**内存盘**提升为 HLS/DASH 输出的**推荐默认**，补齐系统 tmpfs 探测、服务子目录初始化与更严格的清理。**未实现前保持 0.6.2 行为**（0.6.2 频道级 `storage.*` 仍生效）。
+0.6.2 已实现频道级 `storage.type=disk|tmpfs` 与 `storage.root/maxBytes/maxAge`（T4-46）；本设计把**内存盘**提升为 HLS/DASH 输出的**推荐默认**，补齐系统 tmpfs 探测、服务子目录初始化与更严格的清理。**B 批已实现（未发版，`2fef0f9`；WSL 1024 / root 1028，Chief 实跑）**；0.6.3 包内仍是 0.6.2 行为；以下保留设计口径并标注实现细节与限制。
+
+**实现（未发版）补充**：输出级 `storage.mode/mount/root`、tmpfs 探测与 `serviceRoot` 目录（保存时 `storage.tmpfs.prepared`，启动复检/重建，挂载丢失 FAILED `storage.tmpfs.unavailable`，停止清空/重启保留/删除移除）、配额 ≤80% 与 422 错误码、`preview.path`（默认 `<paths.media>/preview/<channelId>`，tmpfs 预览 retention ≤30m 或 off，越限 422 `preview.retention.too_long_for_tmpfs`）、内存 `deleteThreshold` 1、`storage.memorySweepSeconds=15`、`storage.memoryHotInterval=1`、`hls.flags`（默认 `temp_file`+`independent_segments`，可选 `program_date_time`，逗号/空格分隔字符串，拒绝项 422 `hls.flag.unsupported`）、新增 `tasks.preview_dir` 列与 `POST /api/v1/system/tmpfs/cleanup`。**快速创建默认**：有推荐 tmpfs 时写 memory、配额 `min(1GiB, 可用×50%)`（下限 `min(16MiB, 可用×80%)`）、`storage.maxAge 10m`、`deleteThreshold 1`；无 tmpfs 或 `storageMode:"disk"` 时磁盘 `<media>/hls/<id>`、`deleteThreshold 3`。**限制**：`storage.tmpfs.serviceRoot/preferMount/memorySweepSeconds/memoryHotInterval` 本轮仅 config/env 可改（运行设置页可编辑未实现）；旧频道级 `storage.type=tmpfs` 兼容映射 memory 并沿用 0.6.2 目录与校验，不强制探测/80%；WSL 额外列出 `/run/shm`、`/mnt/wsl`、`/mnt/wslg` 等其他可写 tmpfs。
 
 **1. 配置模型（输出级，兼容 0.6.2）**
 
@@ -968,7 +970,7 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 - 启动/preflight 复检：挂载仍为 tmpfs、可写、目录存在；缺失（容器重启后 tmpfs 清空）**自动重建**并记事件；挂载点丢失/只读/容量不足 → 该输出启动失败，明确原因 `storage.tmpfs.unavailable`（FAILED，**不静默写磁盘**）。
 - 路径安全：只允许在 `serviceRoot` 下创建/删除；realpath 必须在挂载点内且不是挂载点本身；拒绝符号链接穿越；删除只删 `<serviceRoot>/<channelId>`，不碰系统目录与其它数据。
 - 生命周期：频道删除时删 `<serviceRoot>/<channelId>/`；`memory` 输出所在频道**普通停止/禁用时清空其内存输出目录**（内存盘不长期留产物）；重启保留目录；未引用残留目录由 sweep 与系统页「清理未引用目录」处理。
-- 接口/CLI：`GET /api/v1/system/tmpfs`、`POST /api/v1/system/tmpfs/prepare`（初始化/重建 serviceRoot，body `mount` 可选；幂等；仅系统页管理员）、`tvatask doctor` 输出 `storage.tmpfs.*`。
+- 接口/CLI：`GET /api/v1/system/tmpfs`、`POST /api/v1/system/tmpfs/prepare`（初始化/重建 serviceRoot，body `mount` 可选；幂等；仅系统页管理员）、`POST /api/v1/system/tmpfs/cleanup`（清理未引用服务目录；系统页按钮用）、`tvatask doctor` 输出 `storage.tmpfs.*`。
 - **容器注意**：Docker 默认 `/dev/shm` 可能只有 64MB，探测会因容量不满足而跳过该挂载点并选择其它 tmpfs 或给出 `--shm-size` 提示；部署指引写入文档，不是硬错误。
 
 **4. 内存输出的更严格清理（T4-82）**
@@ -996,11 +998,11 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 | `-hls_flags second_level_segment_*` | 不采用 | 文件名固定 `%06d.ts`，无 `strftime` 二级目录需求 |
 | `-hls_fmp4_init_resend` | 不采用 | `init.mp4` 常驻输出目录且永不删，无重发需求 |
 
-- `hls.flags[]` 对拒绝项校验 422 `hls.flag.unsupported` 并给出可用清单；`hls.initTime` 生效时去 `append_list` 的规则保持不变（不受 `temp_file` 影响）；LL-HLS 仍未实现。
+- `hls.flags`（实现为逗号/空格分隔字符串；非重复键列表）对拒绝项校验 422 `hls.flag.unsupported` 并给出可用清单；`hls.initTime` 生效时去 `append_list` 的规则保持不变（不受 `temp_file` 影响）；LL-HLS 仍未实现。
 
 **6. 配置界面与默认/回退（03 §5.3 / §5.8.1、04 §3.5）**
 
-- 新建/编辑向导：HLS/DASH 输出新增「输出存储」二选一：**内存盘（推荐）**（检测到可用 tmpfs 时默认选中）/ 磁盘；显示自动所选挂载点与可用容量、配额输入、预计占用（≈ `(listSize+deleteThreshold) × 平均切片大小`）；未检测到 tmpfs 时默认磁盘并提示；选择内存盘但容量不足/无挂载点时阻止保存并给原因与「改用磁盘」动作。
+- 新建/编辑向导：HLS/DASH 输出新增「输出存储」二选一：**内存盘（推荐）**（检测到可用 tmpfs 时默认选中）/ 磁盘；显示自动所选挂载点与可用容量、配额输入、预计占用（≈ `(listSize+deleteThreshold) × 平均切片大小`）；未检测到 tmpfs 时默认磁盘并提示；选择内存盘但容量不足/无挂载点时阻止保存并给原因与「改用磁盘」动作。**快速配置默认（已实现，`2fef0f9`）**：有推荐 tmpfs 时默认 memory、配额 `min(1GiB, 可用×50%)`（下限 `min(16MiB, 可用×80%)`）、`storage.maxAge 10m`、`deleteThreshold 1`；无 tmpfs 或 `storageMode:"disk"` 时磁盘 `<media>/hls/<id>`、`deleteThreshold 3`。快速创建载荷新增可选 `storageMode`（`disk` 强制磁盘；错误时可回退磁盘重试）。
 - 服务访问页：设置缺省路径、存储根（`auto`/内存盘目录/磁盘目录）与额外前缀映射（重新设计见 §2.9，T4-87）；`outputs[].publish.storage.*` 仅兼容读取；内存盘探测/初始化在系统页 5.8.1 与 T4-80。
 
 ### 2.8 扩展新流/协议的步骤
@@ -1025,7 +1027,7 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 | 配置 | 默认 | 说明 |
 |---|---|---|
 | `publish.defaultPath`（缺省路径） | `/` | 缺省前缀：`/` 时频道 `abc` → `/abc/playlist.m3u8`（根目录 URL）；设为 `/live` → `/live/abc/playlist.m3u8`。以 `/` 开头，段仅 `[a-z0-9_-]`（可多段），不含 `..`，首段不得为保留名（`admin/api/assets/legacy`）；空视为 `/`；规范化去尾斜杠 |
-| `publish.root` / `publish.storage`（缺省路径的存储根） | `auto`（跟随各频道/输出存储默认根：**内存盘优先** `<挂载点>/<serviceRoot>/`，否则磁盘 `<paths.media>/hls`；T4-80/81 未实现前按 0.6.2 默认） | `auto`：按频道目录生成站点映射，同前缀下各频道可来自不同根；或显式设为内存文件系统目录（如 `/dev/shm/streaming2026/live-transcoder`）、磁盘目录或自定义绝对目录作为该前缀下所有频道的根。须绝对路径、可写、无 `..`/symlink 逃逸；内存盘目录须经 T4-80 探测校验并按内存输出规则保护/清理（1s 热检查、15s 兜底清理、配额与 `PAUSED`） |
+| `publish.root` / `publish.storage`（缺省路径的存储根） | `auto`（跟随各频道/输出存储默认根：**内存盘优先** `<挂载点>/<serviceRoot>/`，否则磁盘 `<paths.media>/hls`；T4-80/81 已实现（B 批 `2fef0f9`）） | `auto`：按频道目录生成站点映射，同前缀下各频道可来自不同根；或显式设为内存文件系统目录（如 `/dev/shm/streaming2026/live-transcoder`）、磁盘目录或自定义绝对目录作为该前缀下所有频道的根。须绝对路径、可写、无 `..`/symlink 逃逸；内存盘目录须经 T4-80 探测校验并按内存输出规则保护/清理（1s 热检查、15s 兜底清理、配额与 `PAUSED`） |
 | `publish.aliases[]`（额外前缀） | `[]` | 为缺省根或另一个根（`auto`/内存盘目录/磁盘目录）增加前缀，如 `{prefix:"/live", root:auto}` → `/abc/playlist.m3u8` 与 `/live/abc/playlist.m3u8` 同时可访问（按频道输出目录所属 root 生成映射）；前缀规则同缺省路径；重复/重叠/保留名冲突/不安全路径保存 422 |
 | `publish.port`（可选） | 跟随管理端口（18100） | 独立流端口（如 18101）仍按原端口边界提供流、拒绝 `/admin*`；根集合相同 |
 
@@ -1060,7 +1062,7 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 ```
 
 - 发布入口必须完整配置：模式 + 根路径（`/` 或可配置前缀，如 `/live`）+ 可选端口；路径唯一、规范化，禁止 `..` 与 symlink 逃逸。
-- 发布根目录可位于磁盘或 tmpfs；支持 `/dev/shm/live` 或 `/dev/shm` 下其他子目录（允许用符号链接指向内存盘）。**规划（未实现，T4-80~T4-84，见 2.7.12）**：存储选择归输出级/服务根映射（内存盘为 HLS/DASH 推荐默认，自动探测系统 tmpfs + 初始化服务子目录）；本处 `publish.storage.*` 示例仅兼容读取，不再作为新配置入口；内存输出的清理间隔更严（默认 sweep 15s、热检查 1s、`deleteThreshold` 默认 1）。
+- 发布根目录可位于磁盘或 tmpfs；支持 `/dev/shm/live` 或 `/dev/shm` 下其他子目录（允许用符号链接指向内存盘）。**已实现（未发版，`2fef0f9`；T4-80~T4-84，见 2.7.12）**：存储选择归输出级/服务根映射（内存盘为 HLS/DASH 推荐默认，自动探测系统 tmpfs + 初始化服务子目录）；本处 `publish.storage.*` 示例仅兼容读取，不再作为新配置入口；内存输出的清理间隔更严（默认 sweep 15s、热检查 1s、`deleteThreshold` 默认 1）。
 - **内存盘容量与频道数**：按 `storage.hotInterval`（默认 5s；**规划：内存输出 1s**）检查使用率（**不检查 inode**）；80% 预警、90% 热清理、95% 拒绝新发布并暂停低优先级频道。按 `quota / 单频道预留` 估算可用频道数上限，在创建/启动时做准入，不允许写满内存盘。
 - 输出目标默认引用发布根；自定义其他目录需提示“可能无法通过发布入口访问”。**规划（T4-87）**：默认输出目录 = 缺省路径存储根下 `<channel_id>/`；高级配置自定义到任何映射根之外时不生成 URL、不对外暴露（见上文）。
 - 映射由 reconcile 创建/清理；禁止目录列表；修改根/前缀/端口必须提示 URL 变化。
@@ -1368,7 +1370,7 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
   - 准入：`capacity = floor(挂载总量×90% / 本频道 maxBytes)`；创建请求 → 422，启动 → `PAUSED` + `storage.admission_denied`。
   - 限制：**不检查 inode**；依赖 Linux `/proc/mounts`；95% 暂停按 `maxBytes` 估算；保护只识别任务行（`tasks.storage_max_age` / `priority`，`channels.storage_paused` / `storage_paused_at`）。
   - 系统页提供内存盘卡片；新建向导提供 storage 字段。
-- **内存输出更严格清理（规划，未实现，T4-82，见 2.7.12）**：含 `memory` 输出的频道 `cleanup.segments` 按 `storage.memorySweepSeconds` 默认 **15s**（纯磁盘仍 300s），启动前先跑一次；`storage.hot` 按 `storage.memoryHotInterval` 默认 **1s**（纯磁盘 5s）；`outputs[].deleteThreshold` 内存默认 1（磁盘 3）；兜底窗口下限内存 15s（磁盘 60s）；预览/雪碧图默认落磁盘，显式落内存时 `preview.retention ≤ 30 分钟`；停止/禁用/删除频道清空内存输出目录。
+- **内存输出更严格清理（已实现（未发版），`2fef0f9`；T4-82，见 2.7.12）**：含 `memory` 输出的频道 `cleanup.segments` 按 `storage.memorySweepSeconds` 默认 **15s**（纯磁盘仍 300s），启动前先跑一次；`storage.hot` 按 `storage.memoryHotInterval` 默认 **1s**（纯磁盘 5s）；`outputs[].deleteThreshold` 内存默认 1（磁盘 3）；兜底窗口下限内存 15s（磁盘 60s）；预览/雪碧图默认落磁盘，显式落内存时 `preview.retention ≤ 30 分钟`；停止/禁用/删除频道清空内存输出目录。
 - 日志保留：默认 7 天 + 500MB/频道上限；按大小轮转、按年龄清理；UI 提供最近实例日志尾部。
 - 清理与预览/质量任务失败写事件，不阻塞主循环。
 
@@ -1505,7 +1507,7 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 | `hls.segmentDuration` / `initDuration` | 10 / 1 | 秒 |
 | `hls.playlistSize` | 5 | 0–100 |
 | `hls.segmentType` | `mpegts` | mpegts/fmp4 |
-| `hls.flags[]` | `delete_segments` | append_list/omit_endlist 由 HLS 连续性强制；**0.6.2 已发布：`hls.initTime` 生效时去掉 `append_list`**；**规划（未实现，T4-83）：默认加 `temp_file`、`independent_segments`；允许可选 `program_date_time`；拒绝 `split_by_time`/`single_file` 等（422 `hls.flag.unsupported`）** |
+| `hls.flags`（逗号/空格分隔字符串） | 默认含 `temp_file`、`independent_segments`（原 `delete_segments` 仍加） | append_list/omit_endlist 由 HLS 连续性强制；**0.6.2 已发布：`hls.initTime` 生效时去掉 `append_list`**；**B 批已实现（未发版，`2fef0f9`，T4-83）**：普通/ABR/tee 三处统一默认 `temp_file+independent_segments`；允许可选 `program_date_time`（默认关）；拒绝 `single_file`、`split_by_time`、`iframes_only`、`round_durations`、`periodic_rekey`、`second_level_segment_*`、`segment_size`、`enc*`（422 `hls.flag.unsupported` 列出可用项）；`temp_file` 遗留 `.tmp` 纳入兜底清理 |
 | `hls.segmentFilename` | `%06d.ts` | 避免同秒撞名 |
 | `hls.startNumberSource` | `epoch` | 重启/切源接续 |
 | `hls.lowLatency` | `off` | LL-HLS **未实现**（ffmpeg 8.0.1 无低延迟参数，只有明确报不支持）；开关保留设计位，不具备能力时不得显示为可用 |
@@ -1522,20 +1524,20 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 | `quality.interval` / `sampleDuration` | `300s` / `10s` | 频率与单次采样时长 |
 | `quality.checks[]` | `streams,timestamps,continuity,decode` | 检查项 |
 | `preview.enabled` / `interval` | `false` / `60s` | 预览图生成 |
-| `preview.retention` / `size` / `format` | `6h` / `320x180` / `jpg` | 保留与格式；**0.6.2 已发布：`preview.retention` 真正清理过期图片**（off/0 关闭，雪碧图每扩展名保留最新一份）；**规划（T4-81/82）：`memory` 输出默认 `preview.path=<paths.media>/preview/<channelId>`（磁盘）；显式落 tmpfs 时 retention ≤ 30m** |
-| `storage.type` / `maxBytes` / `maxAge` | `disk` / `0` / `0` | **0.6.2 已发布**：tmpfs 必须设置配额（`maxBytes>0`，否则 422）；`maxAge` off/0 关闭。**规划（未实现，2.7.12）：存储选择改为输出级 `outputs[].storage`（默认 `memory` 推荐），`storage.type` 保留兼容** |
-| `storage.root` | 派生 `<media>/<channelId>` | **0.6.2 已发布** 新增，可显式指定；**规划（未实现，T4-81）：`memory` 默认派生 `<mount>/<serviceRoot>/<channelId>`** |
+| `preview.retention` / `size` / `format` | `6h` / `320x180` / `jpg` | 保留与格式；**0.6.2 已发布：`preview.retention` 真正清理过期图片**（off/0 关闭，雪碧图每扩展名保留最新一份）；**B 批已实现（未发版，`2fef0f9`）**：`preview.path` 默认 `<paths.media>/preview/<channelId>`（磁盘，不随内存输出落 tmpfs）；显式落 tmpfs 时 retention 必须 ≤30m 或 off，越限 422 `preview.retention.too_long_for_tmpfs`；tmpfs 预览随 15s sweep、磁盘 300s；`tasks.preview_dir` 定位 |
+| `storage.type` / `maxBytes` / `maxAge` | `disk` / `0` / `0` | **0.6.2 已发布**：tmpfs 必须设置配额（`maxBytes>0`，否则 422）；`maxAge` off/0 关闭。**B 批已实现（未发版，`2fef0f9`）**：新配置用输出级 `outputs[].storage`（默认 `memory` 推荐）；频道级 `storage.type=tmpfs` 兼容映射 memory，沿用 0.6.2 目录与校验、不强制探测/80%；`storage.maxBytes` 内存输出必填且 ≤ 可用×80% |
+| `storage.root` | 派生 `<media>/<channelId>` | **0.6.2 已发布** 新增，可显式指定；**B 批已实现（未发版，`2fef0f9`）**：`memory` 默认 `<mount>/<serviceRoot>/<channelId>`；新磁盘输出默认 `<media>/hls/<channelId>`（旧空 path 保持 `<media>/<channelId>` 不迁移） |
 | `storage.hotInterval` | `5s` | tmpfs/配额热检查（80/90/95 与准入见 3.x 存储保护；**不检查 inode**） |
-| `storage.tmpfs.serviceRoot` / `preferMount` | `streaming2026/live-transcoder` / 空 | **规划（未实现，T4-80）**：服务专属子目录名与首选挂载点；自动探测 `/proc/mounts` 的 tmpfs（`/dev/shm` 优先） |
-| `storage.memorySweepSeconds` / `storage.memoryHotInterval` | `15s` / `1s` | **规划（未实现，T4-82）**：含 `memory` 输出的频道清理间隔与热检查间隔（磁盘频道仍 300s/5s） |
+| `storage.tmpfs.serviceRoot` / `preferMount` | `streaming2026/live-transcoder` / 空 | **B 批已实现（未发版，`2fef0f9`）**：服务专属子目录名与首选挂载点；自动探测 `/proc/mounts` 的 tmpfs（`/dev/shm` 优先），`statfs` 魔数复核；**本轮仅 config/env（`TVA_TMPFS_SERVICE_ROOT`/`TVA_TMPFS_PREFER_MOUNT`）可改，运行设置页编辑未实现** |
+| `storage.memorySweepSeconds` / `storage.memoryHotInterval` | `15s` / `1s` | **B 批已实现（未发版，`2fef0f9`）**：含 `memory` 输出的频道清理间隔（5–60，不可关）与热检查间隔（1–5）；磁盘频道仍 300s/5s；**本轮仅 config/env 可改，运行设置页编辑未实现** |
 
 **执行 / 资源 / 产物**
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `outputs[].alias` | 空 | HLS 软链别名 |
-| `outputs[].storage.mode` / `mount` / `root` | 新配置 `memory`（有可用 tmpfs 时）/ 自动 / 派生；旧配置 `disk` | **规划（未实现，T4-81，见 2.7.12）**：HLS/DASH 输出存储；内存盘推荐默认；旧配置缺省 `disk` 不静默迁移 |
-| `outputs[].deleteThreshold` | `3`（**规划：memory 输出默认 1**） | **0.6.2 已发布**（`fe53b04`）：`-hls_delete_threshold` 的条数，范围 1–100；**0 会被拒**；保留窗口 ≈ `list + threshold` |
+| `outputs[].storage.mode` / `mount` / `root` | 新配置 `memory`（有推荐 tmpfs 时）/ 自动 / 派生；旧配置 `disk` | **B 批已实现（未发版，`2fef0f9`，见 2.7.12）**：HLS/DASH 输出存储；内存盘推荐默认；旧配置缺省 `disk` 不静默迁移；memory 要求 `maxBytes>0` 且 ≤ 可用×80%；422 `storage.tmpfs.insufficient/.unavailable/.invalid` |
+| `outputs[].deleteThreshold` | `3`（**B 批已实现：memory 输出默认 1**） | **0.6.2 已发布**（`fe53b04`）：`-hls_delete_threshold` 的条数，范围 1–100；**0 会被拒**；保留窗口 ≈ `list + threshold`；**B 批（`2fef0f9`）** 内存默认 1、磁盘 3 |
 | `outputs[].container` | `inherit` | mpegts/fmp4/flv/mp4/mkv |
 | `hwaccel.decode` / `tonemap` | false / off | 硬解、HDR→SDR |
 | `restart.backoff` | `exponential` | fixed/exponential |
@@ -1886,8 +1888,9 @@ transcoderd run [--interval=1000]
 | GET/POST | `/api/v1/publish` | 服务访问入口 |
 | GET/PUT | `/api/v1/publish/settings` | **规划（未实现，T4-87）**：服务访问缺省路径/存储根/额外前缀映射（`defaultPath`、`root`、`storage`、`aliases[]`）；GET 带 `channelId` 返回各前缀示例 URL；PUT 校验/规范化并返回受影响频道新旧 URL，带 `if_digest` |
 | GET | `/api/v1/system/capabilities` | 编码器/GPU 三态与探测时间 |
-| GET | `/api/v1/system/tmpfs` | **规划（未实现，T4-80）**：系统 tmpfs 探测列表（挂载点/总容量/可用/可写/推荐）、serviceRoot 初始化状态与频道目录占用 |
-| POST | `/api/v1/system/tmpfs/prepare` | **规划（未实现，T4-80）**：初始化/重建 serviceRoot（body `mount` 可选；幂等；仅管理员）；返回各挂载点服务目录状态 |
+| GET | `/api/v1/system/tmpfs` | **已实现（未发版），`2fef0f9`（T4-80）**：系统 tmpfs 探测列表（挂载点/总容量/可用/可写/推荐）、`default`/`serviceRoot`/`sweep`/`hot`、serviceRoot 初始化状态与频道目录占用 |
+| POST | `/api/v1/system/tmpfs/prepare` | **已实现（未发版），`2fef0f9`（T4-80）**：初始化/重建 serviceRoot（body `mount` 可选；幂等；仅管理员）；返回各挂载点服务目录状态 |
+| POST | `/api/v1/system/tmpfs/cleanup` | **已实现（未发版），`2fef0f9`**：清理未引用的服务目录（系统页「清理未引用目录」按钮；仅管理员）；返回清理结果 |
 | GET | `/api/v1/channels/{name}/service-summary` | **已实现（未发版），`a245f77`（T4-90）**：详情基本视图汇总（状态、切片情况、缓存大小、更新情况） |
 | GET | `/api/v1/channels/{name}/update-history?limit=&since=&kind=` | **已实现（未发版），`a245f77`（T4-90）**：更新历史记录分页/筛选（保留 24h/500 条） |
 
@@ -2222,7 +2225,7 @@ live-transcoder/
   - `0.6.1`（2026-12-13）：multi-pass 收敛根因修复（仍默认关闭、仅文件型单输出）、雪碧图 `sprite.refresh` 周期刷新、按需转码空闲唤醒 404→2–4 秒可取新列表、`LICENSE`/`NOTICE` 随包分发并由安装器部署到前缀（`e7455e4`）；另含**隔离任务人工恢复**（`task.retry`）与**发布入口「未发布」语义**（默认不自动发布，未发布时 `/live` 404 属预期）。已发布，tag `v0.6.1`——标准版 `live-transcoder-0.6.1-linux-x86_64.tar.gz`（**285,403 字节 / 133 条目**，sha256 `f32262631668309cc7d4df0d8de5f0438aade015696c93c983b7a0af1f9bf251`，`MANIFEST edition: standard`、`files 111`）；测试 core **832**（含 2 条许可部署断言）；发版验收 24/24：新装 PASS=8、0.6.0→0.6.1 升级 PASS=21 WARN=3、回滚 PASS=10、`--no-site` PASS=17 WARN=4；CLI 含 `retry`。0.6.0 包/tag 冻结。
   - `0.6.2`（2026-12-17）：**已发布**，tag `v0.6.2`——标准版 `live-transcoder-0.6.2-linux-x86_64.tar.gz`（**307,581 字节 / 134 条目**，sha256 `5e7ce6e1017e0d57c70549826c12931d971ed1eee88859901ac67c3d87285b18`，`MANIFEST edition: standard`、`files 112`，含 `LICENSE`/`NOTICE`，无 `plugins/`/`maintain/`/`*.pem`/`*.key`/`*.tpkg`）；提交 `0dcda6e` 安装默认不装 systemd、`fe53b04` HLS 过期切片删除与默认输出路径、`a2cbeef` 过期切片周期兜底、`b08145b` 预览/雪碧图保留期清理、`5879e57` 启动快速起播 `hls.initTime`、`9396244` tmpfs 存储配额与保护 T4-46）：core **944**（root 下含真实 tmpfs 用例 **947**）；0.6.2 已发布，发版状态以 `CHANGELOG.md` 为准；已被 0.6.3 取代。
   - `0.6.3`（2026-12-17）：**已发布**，tag `v0.6.3` → `682bbce`——标准版 `live-transcoder-0.6.3-linux-x86_64.tar.gz`（**307,669 字节 / 134 条目**，sha256 `4adc7bcce66f0c96bef7bd93ef64918bcfc1f7adf199d30c00ebb22bf5efbe5f`，`MANIFEST edition: standard`、`files 112`，含 `LICENSE`/`NOTICE`，无 `plugins/`/`maintain/`/`*.pem`/`*.key`/`*.tpkg`）；修复 0.6.2 管理台按钮全部失效：`app.js` 的 click 监听在非 `async` 函数里使用 `await`，整份脚本语法错误（`7593bf0` 改为 `async` 并加窄断言）；发版验收：默认不装 systemd 新装 → `start.sh` → `/health` 200、0.6.2→0.6.3 升级 `PASS=18 WARN=3 FAIL=0`、回滚 `PASS=10 FAIL=0`、`node --check` 0.6.3 包通过/0.6.2 包失败；测试 core **947**（WSL 默认用户，root 未单独跑）。0.6.2 及更早包/tag 冻结。
-  - `Unreleased`（2026-12-18）：**A 批已实现（未发版，`a245f77`）**：T4-85/86 快速配置与 `#description`、T4-89/91 简单/高级模式、T4-90 详情基本视图与 `stream_update_history`（24h/500 条）、`service-summary`/`update-history` 接口，并修 tvlist 非 UTF-8 拆行；测试 WSL core **987**、root **991**（Chief 实跑）；未包含在 0.6.3 包内，版本号待定。
+  - `Unreleased`（2026-12-18）：**A 批已实现（未发版，`a245f77`）**：T4-85/86 快速配置与 `#description`、T4-89/91 简单/高级模式、T4-90 详情基本视图与 `stream_update_history`（24h/500 条）、`service-summary`/`update-history` 接口，并修 tvlist 非 UTF-8 拆行；**B 批已实现（未发版，`2fef0f9`）**：T4-80~84 内存优先输出、tmpfs 探测与目录、15s/1s 清理与 `preview.path`、HLS flags、系统页探测卡与 tmpfs API/doctor；测试 WSL core **1024**、root **1028**（含 4 条真实 tmpfs 用例；Chief 实跑）；未包含在 0.6.3 包内，版本号待定。
 - 升级与回滚以 `VERSION` + manifest 为准：正常升级只允许版本递增；回滚恢复备份时的版本号与代码/状态库，不“就地降级”。与人沟通回滚目标时用完整版本号（如 `0.5.3`）。
 - 发布流程：改代码 → 递增 `VERSION` → 更新 manifest/迁移说明 → `upgrade.sh --check` → 冒烟 → 发布。
 - **版本形态（标准版/商用插件）**：许可、功能矩阵、分发与额度口径见 [11-editions.md](11-editions.md)（唯一准据）；**社区版（标准版）采用 Apache License 2.0，可商用**，商用版为闭源插件、按单独商业协议；`0.6.3` 已发布（tag `v0.6.3`，2026-12-17）：**公开仓只发标准版**；商用能力与授权由私有仓的商用插件另行分发（版本、校验值与安装细节不在公开文档）；标准版装完即用、无授权门禁。同源升级/回滚会同步刷新 `install/` 脚本。剩余 T6-08 公开仓库推送、T6-14/15 后续。
