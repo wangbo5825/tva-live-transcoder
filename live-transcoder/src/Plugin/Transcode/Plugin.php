@@ -127,6 +127,24 @@ final class Plugin implements PluginInterface
         foreach ($outputs as $index => $output) {
             $type = (string)$output['type'];
             if (in_array($type, ['hls', 'dash'], true)) {
+                // T4-98：follow（跟随服务访问缺省根）由服务端按 publish settings 推导目录；custom 保持显式目录。
+                $declaredPathMode = strtolower(trim((string)($output['pathMode'] ?? '')));
+                $hasExplicitDir = trim((string)($output['path'] ?? '')) !== '' || trim((string)($output['storageRoot'] ?? '')) !== '';
+                $followsDefault = $declaredPathMode === 'follow';
+                if ($followsDefault) {
+                    $pubFile = rtrim((string)($context->paths['config'] ?? ''), '/\\') . '/publish.json';
+                    $pubSettings = is_file($pubFile) ? (new \Streaming\Kernel\PublishRegistry($pubFile))->settings() : [];
+                    $followTarget = \Streaming\Kernel\PublishSettings::followTarget(
+                        ['paths' => $context->paths, 'storage' => (array)($context->storage ?? [])],
+                        $pubSettings,
+                        $defaultId
+                    );
+                    $output['storageMode'] = $followTarget['mode'];
+                    $output['storageMount'] = $followTarget['mount'];
+                    $output['storageRoot'] = $followTarget['root'];
+                    $output['path'] = $followTarget['root'];
+                    $output['target'] = $followTarget['root'];
+                }
                 $declaredMode = (string)($output['storageMode'] ?? '');
                 $mode = $declaredMode !== '' ? $declaredMode : ($legacyTmpfs ? 'memory' : 'disk');
                 $legacyMemory = $declaredMode === '' && $legacyTmpfs;
@@ -234,6 +252,8 @@ final class Plugin implements PluginInterface
                         $outputs[$index]['deleteThreshold'] = 3;
                     }
                 }
+                $outputs[$index]['followsDefault'] = $followsDefault;
+                $outputs[$index]['storage']['followsDefault'] = $followsDefault;
             } elseif ($type === 'image2' && (string)$output['path'] === '') {
                 if ($pathBase === '') {
                     $errors[] = "outputs.{$index}.path 不能为空（未配置媒体根目录或 storage.root）";
@@ -973,8 +993,14 @@ final class Plugin implements PluginInterface
                 continue;
             }
             $this->rejectUnknownKeys($item, [
-                'name', 'type', 'profile', 'path', 'url', 'target', 'segment', 'list', 'map', 'abr', 'deleteThreshold', 'storage',
+                'name', 'type', 'profile', 'path', 'url', 'target', 'segment', 'list', 'map', 'abr', 'deleteThreshold', 'storage', 'pathMode',
             ], "outputs.{$index}", $errors);
+            // T4-98：输出目录模式 follow（跟随服务访问缺省根）或 custom（用户自定义目录）。
+            $pathMode = strtolower(trim((string)($item['pathMode'] ?? '')));
+            if ($pathMode !== '' && !in_array($pathMode, ['follow', 'custom'], true)) {
+                $errors[] = "outputs.{$index}.pathMode 只能是 follow/custom";
+                $pathMode = '';
+            }
             // T4-81：输出级存储（仅 HLS/DASH 有效）：mode=memory|disk、mount、root。
             $storageMode = '';
             $storageMount = '';
@@ -1051,6 +1077,7 @@ final class Plugin implements PluginInterface
                 'options' => is_array($item['options'] ?? null) ? $item['options'] : [],
                 'abr' => $abr,
                 // T4-81：输出级存储声明（未声明由 plan 按频道 storage.type 兼容映射与默认派生）。
+                'pathMode' => $pathMode,
                 'storageMode' => $storageMode,
                 'storageMount' => $storageMount,
                 'storageRoot' => $storageRoot,

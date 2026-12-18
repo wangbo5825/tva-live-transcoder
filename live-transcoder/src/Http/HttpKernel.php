@@ -900,6 +900,11 @@ final class HttpKernel
             return;
         }
 
+        if ($method === 'POST' && $path === '/api/v1/publish/path-check') {
+            $this->respondControl($this->forward('publish.path_check', $this->jsonBody()));
+            return;
+        }
+
         if (preg_match('#^/api/v1/publish/([^/]+)/apply$#', $path, $m) === 1) {
             if ($method !== 'POST') {
                 throw new HttpError(405, '请使用 POST');
@@ -999,7 +1004,12 @@ final class HttpKernel
                 throw new HttpError(405, '请使用 GET');
             }
             $name = $this->safeName(rawurldecode($m[1]));
-            $this->json(['ok' => true, 'data' => $this->channelPayload($name)]);
+            $payload = $this->channelPayload($name);
+            // T4-98：每个输出返回 service_access 归属解析（followsDefault/inServiceRoot/prefix/root/rootType/exposed/url）。
+            $publishMap = $this->publishMappingData($this->channelIdForName($name));
+            $payload['publishExposure'] = $publishMap['exposure'][$name] ?? null;
+            $payload['publish_settings'] = ['settings' => $publishMap['settings'], 'hasSettings' => $publishMap['hasSettings']];
+            $this->json(['ok' => true, 'data' => $payload]);
             return;
         }
 
@@ -1581,21 +1591,32 @@ final class HttpKernel
         $lines[] = '#outputs.0.name hls';
         $lines[] = '#outputs.0.type hls';
         $lines[] = '#outputs.0.profile ' . $profile;
-        if ($useMemory) {
-            $lines[] = '#outputs.0.storage.mode memory';
-            if (($defaultTmpfs['mount'] ?? null) !== null) {
-                $lines[] = '#outputs.0.storage.mount ' . $defaultTmpfs['mount'];
-                $lines[] = '#outputs.0.storage.root ' . $defaultTmpfs['root'];
-                $lines[] = '#storage.maxBytes ' . max(1, (int)$defaultTmpfs['quota']);
-                $lines[] = '#storage.maxAge 10m';
-            }
-            $lines[] = '#outputs.0.deleteThreshold 1';
-        } else {
+        // T4-98：默认输出目录跟随服务访问缺省根（follow 不写死 path/storage.root）；storageMode=disk 可强制独立磁盘目录。
+        if ($storageModeRequest === 'disk') {
+            $lines[] = '#outputs.0.pathMode custom';
             $lines[] = '#outputs.0.storage.mode disk';
             if ($outDir !== '') {
                 $lines[] = '#outputs.0.path ' . $outDir;
             }
             $lines[] = '#outputs.0.deleteThreshold 3';
+        } else {
+            $pubRegistry = new \Streaming\Kernel\PublishRegistry(rtrim((string)($this->config['paths']['config'] ?? ''), '/\\') . '/publish.json');
+            $follow = \Streaming\Kernel\PublishSettings::followTarget(
+                ['paths' => $this->config['paths'] ?? [], 'storage' => (array)($this->config['storage'] ?? [])],
+                $pubRegistry->settings(),
+                $pathId
+            );
+            $lines[] = '#outputs.0.pathMode follow';
+            if ($follow['mode'] === 'memory') {
+                $lines[] = '#outputs.0.storage.mode memory';
+                $quota = (int)($defaultTmpfs['quota'] ?? 0) > 0 ? (int)$defaultTmpfs['quota'] : 1073741824;
+                $lines[] = '#storage.maxBytes ' . max(1, $quota);
+                $lines[] = '#storage.maxAge 10m';
+                $lines[] = '#outputs.0.deleteThreshold 1';
+            } else {
+                $lines[] = '#outputs.0.storage.mode disk';
+                $lines[] = '#outputs.0.deleteThreshold 3';
+            }
         }
         $lines[] = '#outputs.0.segment 2';
         $lines[] = '#outputs.0.list 6';
@@ -3351,6 +3372,8 @@ final class HttpKernel
             'caps' => $this->extensions?->capabilityStates() ?? \Streaming\Kernel\CapabilityCatalog::states(),
             // T4-80/T4-81：内存盘探测结果（向导/系统页默认存储与提示用）。
             'tmpfs' => \Streaming\Infrastructure\TmpfsManager::detect($this->config),
+            // T4-98：服务访问映射设置（向导默认输出目录/归属提示用）。
+            'publishSettings' => $this->publishMappingData(),
         ];
     }
 

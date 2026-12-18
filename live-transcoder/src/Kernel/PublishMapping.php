@@ -32,13 +32,13 @@ final class PublishMapping
      * @param array<string,mixed> $data tvlist 解析数据（outputs/storage）
      * @return list<array{name:string,type:string,kind:string,abr:bool,target:string,mode:string}>
      */
-    public static function outputs(array $appConfig, array $data, string $channelId): array
+    public static function outputs(array $appConfig, array $data, string $channelId, array $settings = []): array
     {
         $storage = is_array($data['storage'] ?? null) ? $data['storage'] : [];
         $channelTmpfs = strtolower((string)($storage['type'] ?? 'disk')) === 'tmpfs';
         $media = rtrim((string)($appConfig['paths']['media'] ?? ''), '/\\');
         $storageConfig = ['storage' => is_array($appConfig['storage'] ?? null) ? $appConfig['storage'] : []];
-        $settings = \Streaming\Infrastructure\TmpfsManager::settings($storageConfig);
+        $tmpfsCfgSettings = \Streaming\Infrastructure\TmpfsManager::settings($storageConfig);
         $detect = null;
         $out = [];
         foreach ((array)($data['outputs'] ?? []) as $index => $output) {
@@ -52,11 +52,21 @@ final class PublishMapping
             $st = is_array($output['storage'] ?? null) ? $output['storage'] : [];
             $declared = strtolower(trim((string)($st['mode'] ?? '')));
             $mode = $declared !== '' ? $declared : ($channelTmpfs ? 'memory' : 'disk');
-            $target = trim((string)($output['path'] ?? ''));
-            if ($target === '') {
-                $target = trim((string)($st['root'] ?? ''));
+            $declaredPathMode = strtolower(trim((string)($output['pathMode'] ?? '')));
+            $explicitDir = trim((string)($output['path'] ?? '')) !== '' || trim((string)($st['root'] ?? '')) !== '';
+            $follows = $declaredPathMode === 'follow';
+            $target = '';
+            if ($follows) {
+                $ft = PublishSettings::followTarget($appConfig, $settings, $channelId);
+                $target = $ft['root'];
+                $mode = $ft['mode'];
+            } else {
+                $target = trim((string)($output['path'] ?? ''));
+                if ($target === '') {
+                    $target = trim((string)($st['root'] ?? ''));
+                }
             }
-            if ($target === '') {
+            if ($target === '' && !$follows) {
                 if ($mode === 'memory') {
                     $mount = trim((string)($st['mount'] ?? ''));
                     if ($mount === '') {
@@ -64,7 +74,7 @@ final class PublishMapping
                         $mount = (string)($detect['default'] ?? '');
                     }
                     if ($mount !== '') {
-                        $target = rtrim($mount, '/') . '/' . $settings['serviceRoot'] . '/' . $channelId;
+                        $target = rtrim($mount, '/') . '/' . $tmpfsCfgSettings['serviceRoot'] . '/' . $channelId;
                     } elseif ($channelTmpfs && trim((string)($storage['root'] ?? '')) !== '') {
                         $target = rtrim((string)$storage['root'], '/\\') . '/' . $channelId;
                     }
@@ -83,6 +93,7 @@ final class PublishMapping
                 'abr' => $abbr,
                 'target' => rtrim($target, '/\\'),
                 'mode' => $mode,
+                'followsDefault' => $follows,
             ];
         }
         return $out;
@@ -136,12 +147,16 @@ final class PublishMapping
     public static function exposureForChannel(array $appConfig, array $settings, string $channelId, array $data): array
     {
         $prefixes = self::prefixes($settings);
+        $media = rtrim((string)($appConfig['paths']['media'] ?? ''), '/\\');
         $outputs = [];
         $allUrls = [];
         $anyCustom = false;
-        foreach (self::outputs($appConfig, $data, $channelId) as $out) {
+        foreach (self::outputs($appConfig, $data, $channelId, $settings) as $out) {
             $target = $out['target'];
             $urls = [];
+            $matchedPrefix = null;
+            $matchedRoot = null;
+            $matchedType = null;
             foreach ($prefixes as $mapping) {
                 $base = $mapping['root'] === 'auto'
                     ? self::autoBase($appConfig, $out, $channelId)
@@ -154,6 +169,14 @@ final class PublishMapping
                 }
                 $suffix = $out['kind'] === 'DASH' ? 'manifest.mpd' : ($out['abr'] ? 'master.m3u8' : 'playlist.m3u8');
                 $urls[] = PublishSettings::basePath((string)$mapping['prefix'], $channelId) . '/' . $suffix;
+                if ($matchedPrefix === null) {
+                    $matchedPrefix = (string)$mapping['prefix'];
+                    $matchedRoot = $base;
+                    $inMedia = $media !== '' && \Streaming\Infrastructure\TmpfsManager::pathWithin((string)$mapping['root'], $media);
+                    $matchedType = $mapping['root'] === 'auto'
+                        ? ($out['mode'] === 'memory' ? 'memory' : 'disk')
+                        : ($inMedia ? 'disk' : (\Streaming\Infrastructure\StorageGuard::isTmpfs((string)$mapping['root']) === true ? 'memory' : 'custom'));
+                }
             }
             $urls = array_values(array_unique($urls));
             $exposed = $urls !== [];
@@ -161,9 +184,20 @@ final class PublishMapping
                 $anyCustom = true;
             }
             $allUrls = array_merge($allUrls, $urls);
+            $serviceAccess = [
+                'followsDefault' => (bool)($out['followsDefault'] ?? false),
+                'inServiceRoot' => $exposed,
+                'prefix' => $matchedPrefix,
+                'root' => $matchedRoot,
+                'rootType' => $exposed ? (string)$matchedType : 'custom',
+                'exposed' => $exposed,
+                'url' => $exposed ? $urls[0] : null,
+            ];
             $outputs[] = [
                 'name' => $out['name'], 'type' => $out['type'], 'kind' => $out['kind'], 'target' => $target,
                 'exposed' => $exposed, 'custom' => !$exposed, 'urls' => $urls,
+                'followsDefault' => (bool)($out['followsDefault'] ?? false),
+                'service_access' => $serviceAccess,
             ];
         }
         return [
@@ -172,6 +206,55 @@ final class PublishMapping
             'urls' => array_values(array_unique($allUrls)),
             'custom' => $anyCustom && $allUrls === [],
             'note' => ($anyCustom && $allUrls === []) ? '自定义输出目录，未通过服务访问提供' : '',
+        ];
+    }
+
+    /**
+     * T4-98：对某个显式路径判定归属（高级配置实时校验用）。
+     *
+     * @param array<string,mixed> $appConfig
+     * @param array<string,mixed> $settings
+     * @return array<string,mixed>
+     */
+    public static function classifyTarget(array $appConfig, array $settings, string $channelId, string $target, string $kind = 'HLS', string $mode = 'disk', bool $followsDefault = false, ?string $followPath = null): array
+    {
+        $prefixes = self::prefixes($settings);
+        $media = rtrim((string)($appConfig['paths']['media'] ?? ''), '/\\');
+        $urls = [];
+        $matchedPrefix = null;
+        $matchedRoot = null;
+        $matchedType = null;
+        foreach ($prefixes as $mapping) {
+            $base = $mapping['root'] === 'auto'
+                ? self::autoBase($appConfig, ['target' => $target, 'mode' => $mode, 'kind' => strtoupper($kind)], $channelId)
+                : rtrim((string)$mapping['root'], '/\\');
+            if ($base === null || $base === '') {
+                continue;
+            }
+            if ($target === $base || !\Streaming\Infrastructure\TmpfsManager::pathWithin($target, $base)) {
+                continue;
+            }
+            $suffix = strtoupper($kind) === 'DASH' ? 'manifest.mpd' : 'playlist.m3u8';
+            $urls[] = PublishSettings::basePath((string)$mapping['prefix'], $channelId) . '/' . $suffix;
+            if ($matchedPrefix === null) {
+                $matchedPrefix = (string)$mapping['prefix'];
+                $matchedRoot = $base;
+                $inMedia = $media !== '' && \Streaming\Infrastructure\TmpfsManager::pathWithin((string)$mapping['root'], $media);
+                $matchedType = $mapping['root'] === 'auto'
+                    ? ($mode === 'memory' ? 'memory' : 'disk')
+                    : ($inMedia ? 'disk' : (\Streaming\Infrastructure\StorageGuard::isTmpfs((string)$mapping['root']) === true ? 'memory' : 'custom'));
+            }
+        }
+        $exposed = $urls !== [];
+        return [
+            'followsDefault' => $followsDefault,
+            'inServiceRoot' => $exposed,
+            'prefix' => $matchedPrefix,
+            'root' => $matchedRoot,
+            'rootType' => $exposed ? (string)$matchedType : 'custom',
+            'exposed' => $exposed,
+            'url' => $exposed ? $urls[0] : null,
+            'followPath' => $followPath,
         ];
     }
 
@@ -198,7 +281,7 @@ final class PublishMapping
             $name = (string)$channel['channel'];
             $id = (string)$channel['channel_id'];
             $data = is_array($channel['data'] ?? null) ? $channel['data'] : [];
-            foreach (self::outputs($appConfig, $data, $id) as $out) {
+            foreach (self::outputs($appConfig, $data, $id, $settings) as $out) {
                 $target = $out['target'];
                 foreach ($prefixes as $mapping) {
                     $base = $mapping['root'] === 'auto'
@@ -276,6 +359,8 @@ final class PublishMapping
                         'channel' => (string)$channel['channel'],
                         'channel_id' => $id,
                         'output' => (string)$o['name'],
+                        'changeKind' => !empty($o['followsDefault']) ? 'follow' : 'custom',
+                        'followsDefault' => !empty($o['followsDefault']),
                         'old_urls' => array_values($oldUrls),
                         'new_urls' => array_values((array)$o['urls']),
                     ];

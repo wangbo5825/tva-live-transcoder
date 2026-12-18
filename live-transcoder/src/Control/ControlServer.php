@@ -204,6 +204,7 @@ final class ControlServer
             'publish.settings' => $this->publishSettingsGet($payload),
             'publish.settings.save' => $this->savePublishSettings($payload),
             'publish.apply_mapping' => $this->applyPublishMapping(),
+            'publish.path_check' => $this->publishPathCheck($payload),
             'user.passwd' => $this->userPasswd($payload),
             'quality.check' => $this->qualityCheck($channelName),
             'tools.status' => $this->toolsStatus(),
@@ -1484,6 +1485,52 @@ final class ControlServer
             'affected' => $affected,
             'apply' => $synced,
         ];
+    }
+
+    /**
+     * T4-98：高级配置/编辑的目录归属实时校验与类型解析（follow 或自定义路径）。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function publishPathCheck(array $payload): array
+    {
+        $channel = trim((string)($payload['channel'] ?? ''));
+        $channelId = $channel !== '' ? $this->channelIdFor($this->safeChannelName($channel)) : trim((string)($payload['channelId'] ?? ''));
+        if (!\Streaming\Kernel\ChannelId::isValid($channelId)) {
+            throw new ControlError('publish.invalid', '频道 ID 不合法', 422);
+        }
+        $settings = \Streaming\Kernel\PublishSettings::resolve($this->publishRegistry()->settings());
+        $appConfig = ['paths' => $this->config['paths'] ?? [], 'storage' => (array)($this->config['storage'] ?? [])];
+        $mode = strtolower(trim((string)($payload['mode'] ?? 'custom')));
+        if ($mode === 'follow') {
+            $ft = \Streaming\Kernel\PublishSettings::followTarget($appConfig, $settings, $channelId);
+            return \Streaming\Kernel\PublishMapping::classifyTarget(
+                $appConfig, $settings, $channelId, (string)$ft['root'], (string)($payload['kind'] ?? 'HLS'), (string)$ft['mode'], true, (string)$ft['root']
+            ) + ['followRootType' => (string)$ft['type']];
+        }
+        $path = trim((string)($payload['path'] ?? ''));
+        if ($path === '' || preg_match('#^(/|[A-Za-z]:[\\\\/])#', $path) !== 1 || preg_match('#(^|[\\\\/])\.\.([\\\\/]|$)#', $path) === 1) {
+            throw new ControlError('publish.invalid', 'publish.path: 输出目录必须是绝对路径且不含 ..', 422);
+        }
+        $path = rtrim($path, '/\\');
+        if (in_array(strtolower(basename($path)), \Streaming\Kernel\PublishSettings::RESERVED_SEGMENTS, true)) {
+            throw new ControlError('publish.invalid', 'publish.path: 不能使用保留名作为输出目录', 422);
+        }
+        $probe = $path;
+        while ($probe !== '' && $probe !== '/' && !is_link($probe)) {
+            $parent = dirname($probe);
+            if ($parent === $probe) {
+                break;
+            }
+            $probe = $parent;
+        }
+        if (is_link($probe) || \Streaming\Kernel\PublishFragment::containsSymlink($path)) {
+            throw new ControlError('publish.invalid', 'publish.path: 输出目录包含符号链接，拒绝使用', 422);
+        }
+        return \Streaming\Kernel\PublishMapping::classifyTarget(
+            $appConfig, $settings, $channelId, $path, (string)($payload['kind'] ?? 'HLS'), (string)($payload['storageMode'] ?? 'disk'), false
+        );
     }
 
     /**

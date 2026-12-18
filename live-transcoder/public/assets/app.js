@@ -551,6 +551,7 @@
         target: "",
         segment: "2", list: "6",
         deleteThreshold: memory ? "1" : (defaultOutputStorage.threshold || "3"),
+        pathMode: "follow",
         storageMode: memory ? "memory" : "disk",
         storageMount: memory ? defaultOutputStorage.mount : "",
         storageRoot: "",
@@ -569,6 +570,8 @@
     let storage = { type: "disk", root: "", maxBytes: "", maxAge: "0" };
     let tmpfsInfo = { mounts: [], default: null, serviceRoot: "", hint: "", memorySweepSeconds: 15, memoryHotInterval: 1 };
     let defaultOutputStorage = { mode: "disk", mount: "", threshold: "3" };
+    let publishInfo = { settings: { defaultPath: "/", aliases: [] }, defaultPath: "/", followRootType: "disk", followRoot: "" };
+    let pathHintTimer = null;
     try {
       const init = initEl ? JSON.parse(initEl.textContent || "{}") : {};
       inputs = Array.isArray(init.inputs) && init.inputs.length ? init.inputs : [emptyInput()];
@@ -578,12 +581,13 @@
       storage = Object.assign({ type: "disk", root: "", maxBytes: "", maxAge: "0" }, init.storage || {});
       tmpfsInfo = Object.assign(tmpfsInfo, init.tmpfs || {});
       defaultOutputStorage = Object.assign(defaultOutputStorage, init.defaultOutputStorage || {});
+      publishInfo = Object.assign(publishInfo, init.publish || {});
     } catch (e) {
       inputs = [emptyInput()];
       outputs = [newOutputRow()];
     }
     const INPUT_KEYS = ["kind", "url", "loop", "proto", "priority", "role", "format", "rtspTransport", "bufferSize", "timeout", "pattern", "size", "rate", "duration", "audio", "frequency", "timecode", "font"];
-    const OUTPUT_KEYS = ["name", "type", "profile", "target", "segment", "list", "deleteThreshold", "storageMode", "storageMount", "storageRoot"];
+    const OUTPUT_KEYS = ["name", "type", "profile", "target", "segment", "list", "deleteThreshold", "storageMode", "storageMount", "storageRoot", "pathMode"];
     const typeOptions = (selected) => ["hls", "dash", "rtmp", "udp", "image2"]
       .map((t) => '<option value="' + t + '"' + (t === selected ? " selected" : "") + ">" + t + "</option>").join("");
     const inputTypeOptions = (selected) => [["url", "网络流 / 本地文件"], ["test", "测试信号"]]
@@ -678,6 +682,16 @@
             ? "输出写内存盘；停止或删除频道会清空内存输出；兜底清理 " + sweepSec + " 秒、健康检查 " + hotSec + " 秒；容器共享内存可能较小，需预留足够容量。"
             : "输出写磁盘目录；可用内存盘时建议改用内存盘以提升出流性能。") +
           "</span></div>");
+        const pathMode = isFileType ? ((row.pathMode === "custom" || (!row.pathMode && (row.target || row.storageRoot))) ? "custom" : "follow") : "";
+        const pathFields = !isFileType ? "" : ("" +
+          '<div class="field"><label>输出目录</label><select data-field="pathMode">' +
+          '<option value="follow"' + (pathMode === "follow" ? " selected" : "") + ">跟随服务访问（默认）</option>" +
+          '<option value="custom"' + (pathMode === "custom" ? " selected" : "") + ">自定义目录</option></select></div>" +
+          (pathMode === "custom"
+            ? '<div class="field"><label>自定义目录</label><input type="text" data-field="target" value="' + escapeHtml(row.target || "") + '" placeholder="绝对路径，例如 /dev/shm/... 或 /var/media/..."></div>'
+            : "") +
+          '<div class="field full"><span class="hint" data-path-hint="' + i + '">跟随服务访问（缺省根下 &lt;频道ID&gt;/，类型由服务访问存储根决定）</span></div>' +
+          (pathMode === "custom" ? storageFields : ""));
         return "" +
           '<div class="wiz-row" data-output-row="' + i + '">' +
           '<div class="form-grid">' +
@@ -686,9 +700,7 @@
           '<div class="field"><label>类型</label><select data-field="type">' + typeOptions(type) + "</select></div>" +
           '<div class="field"><label>编码参数</label>' +
           '<select data-field="profile">' + profileOptions(row.profile || "") + "</select></div>" +
-          '<div class="field"><label>目标（磁盘目录）</label>' +
-          '<input type="text" data-field="target" value="' + escapeHtml(row.target || "") + '"></div>' +
-          storageFields +
+          pathFields +
           '<div class="field"><label>切片时长</label>' +
           '<input type="number" data-field="segment" value="' + escapeHtml(row.segment || "2") + '"></div>' +
           '<div class="field"><label>列表长度</label>' +
@@ -753,18 +765,23 @@
         lines.push("#outputs." + i + ".name " + (row.name || "hls"));
         lines.push("#outputs." + i + ".type " + (row.type || "hls"));
         if (row.profile) lines.push("#outputs." + i + ".profile " + row.profile);
-        if (row.target) {
-          if (["hls", "dash", "image2"].includes(row.type)) lines.push("#outputs." + i + ".path " + row.target);
-          else lines.push("#outputs." + i + ".url " + row.target);
+        const isSvcFile = ["hls", "dash"].includes(row.type || "hls");
+        const rowPathMode = isSvcFile ? ((row.pathMode === "custom" || (!row.pathMode && (row.target || row.storageRoot))) ? "custom" : "follow") : "";
+        if (isSvcFile) lines.push("#outputs." + i + ".pathMode " + rowPathMode);
+        if (rowPathMode !== "follow") {
+          if (row.target) {
+            if (["hls", "dash", "image2"].includes(row.type)) lines.push("#outputs." + i + ".path " + row.target);
+            else lines.push("#outputs." + i + ".url " + row.target);
+          }
+          if (isSvcFile) {
+            const sm = row.storageMode || defaultOutputStorage.mode || "disk";
+            lines.push("#outputs." + i + ".storage.mode " + (sm === "memory" ? "memory" : "disk"));
+            if (sm === "memory" && row.storageMount) lines.push("#outputs." + i + ".storage.mount " + row.storageMount);
+            if (row.storageRoot) lines.push("#outputs." + i + ".storage.root " + row.storageRoot);
+          }
         }
         if (row.segment) lines.push("#outputs." + i + ".segment " + row.segment);
         if (row.list) lines.push("#outputs." + i + ".list " + row.list);
-        if (["hls", "dash"].includes(row.type || "hls")) {
-          const sm = row.storageMode || defaultOutputStorage.mode || "disk";
-          lines.push("#outputs." + i + ".storage.mode " + (sm === "memory" ? "memory" : "disk"));
-          if (sm === "memory" && row.storageMount) lines.push("#outputs." + i + ".storage.mount " + row.storageMount);
-          if (row.storageRoot) lines.push("#outputs." + i + ".storage.root " + row.storageRoot);
-        }
         if (row.deleteThreshold !== undefined && row.deleteThreshold !== "") lines.push("#outputs." + i + ".deleteThreshold " + row.deleteThreshold);
       });
       // W70/T4-46：存储类型/根目录/配额/保留期。
@@ -775,11 +792,48 @@
       if (raw) raw.value = lines.join("\n") + "\n";
     };
 
+    const rootTypeText = (t) => (t === "memory" ? "内存盘" : t === "disk" ? "磁盘" : "自定义目录");
+    const refreshPathHints = async () => {
+      if (!outputsBox) return;
+      const channelName = (wizardNameInput && wizardNameInput.value || "").trim();
+      for (let i = 0; i < outputs.length; i++) {
+        const row = outputs[i];
+        const type = row.type || "hls";
+        if (!["hls", "dash"].includes(type)) continue;
+        const hintEl = outputsBox.querySelector('[data-path-hint="' + i + '"]');
+        if (!hintEl) continue;
+        const pathMode = (row.pathMode === "custom" || (!row.pathMode && (row.target || row.storageRoot))) ? "custom" : "follow";
+        const payload = { channel: channelName, kind: type.toUpperCase(), mode: pathMode, storageMode: row.storageMode || defaultOutputStorage.mode || "disk" };
+        if (pathMode === "custom") {
+          const path = String(row.target || row.storageRoot || "").trim();
+          if (!path) { hintEl.textContent = "自定义目录（用户管理）：请填写绝对路径"; continue; }
+          payload.path = path;
+        }
+        try {
+          const { response, data } = await api(appBase + "/api/v1/publish/path-check", { method: "POST", body: JSON.stringify(payload) });
+          if (!(response.ok && data && data.ok)) { hintEl.textContent = (data && data.message) || "目录无效"; hintEl.style.color = "var(--bad, #c33)"; continue; }
+          hintEl.style.color = "";
+          const d = data.data || {};
+          if (pathMode === "follow") {
+            const ft = d.followRootType || d.rootType || publishInfo.followRootType || "disk";
+            hintEl.textContent = "跟随服务访问（缺省根下 " + (channelName || "频道ID") + "/，" + rootTypeText(ft) + "）";
+          } else if (d.exposed) {
+            hintEl.textContent = "服务访问子目录 · " + (d.prefix === "/" ? "缺省路径 /" : "额外前缀 " + d.prefix) + " · " + rootTypeText(d.rootType);
+          } else {
+            hintEl.textContent = "自定义目录（用户管理）：不在服务访问根下，不通过服务访问提供";
+          }
+        } catch (e) {
+          hintEl.textContent = "目录检查失败：" + e.message;
+        }
+      }
+    };
+    const schedulePathHints = () => { if (pathHintTimer) clearTimeout(pathHintTimer); pathHintTimer = setTimeout(() => { pathHintTimer = null; refreshPathHints(); }, 350); };
     const refresh = () => {
       renderInputs();
       renderOutputs();
       mergePreview();
       buildRaw();
+      schedulePathHints();
     };
 
     const show = (index) => {
@@ -807,6 +861,7 @@
           list[index][field] = event.target.value;
           mergePreview();
           buildRaw();
+          if (field === "target" || field === "storageRoot") schedulePathHints();
         }
       });
       box.addEventListener("change", (event) => {
@@ -816,7 +871,7 @@
         const index = Number(row.getAttribute("data-input-row") || row.getAttribute("data-output-row"));
         if (list[index]) {
           list[index][field] = event.target.value;
-          if (field === "kind" || field === "storageMode" || field === "type") {
+          if (field === "kind" || field === "storageMode" || field === "type" || field === "pathMode") {
             refresh();
             return;
           }
@@ -827,6 +882,8 @@
     };
     bindRowEvents(inputsBox, inputs, INPUT_KEYS);
     bindRowEvents(outputsBox, outputs, OUTPUT_KEYS);
+    if (wizardNameInput) wizardNameInput.addEventListener("input", schedulePathHints);
+    setTimeout(schedulePathHints, 0);
 
     // W70/T4-46：存储保护字段（磁盘/内存盘、根目录、容量上限、保留期）。
     const storageTypeEl = document.getElementById("wiz-storage-type");

@@ -517,13 +517,24 @@ final class View
         }
         $useMemoryDefault = $tmpfsDefaultMount !== '';
         $serviceRoot = (string)($tmpfs['serviceRoot'] ?? 'streaming2026/live-transcoder');
-        $quickStorageHint = $useMemoryDefault
-            ? '默认输出存储：内存盘（挂载点 ' . self::e($tmpfsDefaultMount) . '，可用 '
-                . self::e(\Streaming\Infrastructure\StorageGuard::formatBytes($tmpfsDefaultFree)) . '，默认配额 '
+        // T4-98：快速配置默认输出目录跟随服务访问缺省根（<缺省根>/<频道ID>/）。
+        $pubSettingsForHint = is_array($ctx['publishSettings']['settings'] ?? null) ? (array)$ctx['publishSettings']['settings'] : [];
+        $followForHint = \Streaming\Kernel\PublishSettings::followTarget(
+            ['paths' => ['media' => $media], 'storage' => ['tmpfs' => ['serviceRoot' => $serviceRoot, 'preferMount' => ''], 'memorySweepSeconds' => 15, 'memoryHotInterval' => 1]],
+            $pubSettingsForHint,
+            'new-channel'
+        );
+        if ((string)(\Streaming\Kernel\PublishSettings::resolve($pubSettingsForHint)['root'] ?? 'auto') === 'auto' && $tmpfsDefaultMount === '') {
+            $followForHint = ['type' => 'disk', 'root' => $media !== '' ? $media . '/hls/new-channel' : '', 'mode' => 'disk', 'mount' => ''];
+        }
+        $followTypeLabel = ['memory' => '内存盘', 'disk' => '磁盘', 'custom' => '自定义目录'][$followForHint['type']] ?? '磁盘';
+        $followPrefix = (string)(\Streaming\Kernel\PublishSettings::resolve($pubSettingsForHint)['defaultPath'] ?? '/');
+        $quickStorageHint = '默认输出目录跟随服务访问：缺省路径 ' . self::e($followPrefix) . ' 根下 &lt;频道ID&gt;/（'
+            . self::e($followTypeLabel) . '，目录类型 ' . self::e($followTypeLabel) . '）'
+            . ($useMemoryDefault ? '；内存盘配额 '
                 . self::e(\Streaming\Infrastructure\StorageGuard::formatBytes($tmpfsDefaultQuota))
-                . '）；停止或删除频道会清空内存输出；需要磁盘或调整配额请展开高级配置'
-            : '默认输出存储：磁盘（当前未检测到可用内存盘'
-                . (((string)($tmpfs['hint'] ?? '')) !== '' ? '；' . self::e((string)$tmpfs['hint']) : '') . '）';
+                . '，停止或删除频道会清空内存输出' : '')
+            . '；需要自定义目录或调整配额请展开高级配置';
 
         if ($advanced) {
             // T4-85/T4-89：展开高级配置（原完整步骤向导），带入已填的 5 项。
@@ -533,10 +544,10 @@ final class View
                 'inputs' => [['url' => $prefillUrl !== '' ? $prefillUrl : 'rtsp://127.0.0.1/live/new-channel', 'proto' => 'auto', 'priority' => '10']],
                 'outputs' => [[
                     'name' => 'hls', 'type' => 'hls', 'profile' => $prefillProfile,
-                    'target' => $useMemoryDefault ? '' : $defaultTarget, 'segment' => '2', 'list' => '6',
+                    'pathMode' => 'follow', 'target' => '', 'segment' => '2', 'list' => '6',
                     'deleteThreshold' => $useMemoryDefault ? '1' : '3',
                     'storageMode' => $useMemoryDefault ? 'memory' : 'disk',
-                    'storageMount' => $useMemoryDefault ? $tmpfsDefaultMount : '',
+                    'storageMount' => '',
                     'storageRoot' => '',
                 ]],
                 // W70/T4-46：存储类型与内存盘配额/保留期/根目录（新配置默认 disk/无 type；内存输出用配额）。
@@ -550,9 +561,10 @@ final class View
                 . ($prefillDesc !== '' ? "#description {$prefillDesc}\n" : '')
                 . '#inputs.0.url ' . ($prefillUrl !== '' ? $prefillUrl : 'rtsp://127.0.0.1/live/new-channel') . "\n"
                 . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile " . $prefillProfile . "\n"
+                . "#outputs.0.pathMode follow\n"
                 . ($useMemoryDefault
-                    ? "#outputs.0.storage.mode memory\n#outputs.0.storage.mount {$tmpfsDefaultMount}\n#storage.maxBytes {$tmpfsDefaultQuota}\n#storage.maxAge 10m\n#outputs.0.deleteThreshold 1\n"
-                    : "#outputs.0.storage.mode disk\n" . ($defaultTarget !== '' ? "#outputs.0.path {$defaultTarget}\n" : '') . "#outputs.0.deleteThreshold 3\n");
+                    ? "#outputs.0.storage.mode memory\n#storage.maxBytes {$tmpfsDefaultQuota}\n#storage.maxAge 10m\n#outputs.0.deleteThreshold 1\n"
+                    : "#outputs.0.storage.mode disk\n#outputs.0.deleteThreshold 3\n");
             return self::layout('新建频道（高级配置）', 'channels', self::wizard('new', $values, $template, '', $ctx),
                 $ctx + ['crumb' => '频道 / 新建 / 高级配置', 'sub' => '高级配置与预检']);
         }
@@ -719,6 +731,8 @@ final class View
                 'storageMode' => strtolower(trim((string)($row['storage.mode'] ?? ''))),
                 'storageMount' => (string)($row['storage.mount'] ?? ''),
                 'storageRoot' => (string)($row['storage.root'] ?? ''),
+                // T4-98：输出目录模式（follow=跟随服务访问缺省根 / custom=自定义目录）。
+                'pathMode' => strtolower(trim((string)($row['pathMode'] ?? ''))),
             ];
         }
         if ($inList === []) {
@@ -729,7 +743,7 @@ final class View
             ];
         }
         if ($outList === []) {
-            $outList[] = ['name' => 'hls', 'type' => 'hls', 'profile' => '', 'target' => '', 'segment' => '2', 'list' => '6', 'deleteThreshold' => '', 'storageMode' => '', 'storageMount' => '', 'storageRoot' => ''];
+            $outList[] = ['name' => 'hls', 'type' => 'hls', 'profile' => '', 'target' => '', 'segment' => '2', 'list' => '6', 'deleteThreshold' => '', 'storageMode' => '', 'storageMount' => '', 'storageRoot' => '', 'pathMode' => ''];
         }
 
         $enabled = $map['enabled'] ?? 'false';
@@ -790,10 +804,28 @@ final class View
             'mount' => $useMemory ? (string)$tmpfsInit['default'] : '',
             'threshold' => $useMemory ? '1' : '3',
         ];
+        // T4-98：向导向导脚本提供当前服务访问映射（缺省路径/根与跟随默认解析）。
+        $pubInfo = is_array($ctx['publishSettings'] ?? null) ? $ctx['publishSettings'] : [];
+        $pubSettingsInit = is_array($pubInfo['settings'] ?? null) ? $pubInfo['settings'] : ['defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'port' => 0];
+        $followInit = \Streaming\Kernel\PublishSettings::followTarget(
+            ['paths' => ['media' => $media], 'storage' => ['tmpfs' => ['serviceRoot' => (string)($tmpfsInit['serviceRoot'] ?? ''), 'preferMount' => ''], 'memorySweepSeconds' => 15, 'memoryHotInterval' => 1]],
+            $pubSettingsInit,
+            'new-channel'
+        );
+        if ((string)(\Streaming\Kernel\PublishSettings::resolve($pubSettingsInit)['root'] ?? 'auto') === 'auto'
+            && (string)($tmpfsInit['default'] ?? '') === '') {
+            $followInit = ['type' => 'disk', 'root' => $media !== '' ? $media . '/hls/new-channel' : '', 'mode' => 'disk', 'mount' => ''];
+        }
         $init = json_encode(
             [
                 'inputs' => $v['inputs'], 'outputs' => $v['outputs'], 'profiles' => $profiles, 'media' => $media,
                 'storage' => $storage, 'tmpfs' => $tmpfsInit, 'defaultOutputStorage' => $defaultOutputStorage,
+                'publish' => [
+                    'settings' => $pubSettingsInit,
+                    'defaultPath' => (string)($pubSettingsInit['defaultPath'] ?? '/'),
+                    'followRootType' => (string)$followInit['type'],
+                    'followRoot' => (string)$followInit['root'],
+                ],
             ],
             JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP
         ) ?: '{"inputs":[],"outputs":[],"profiles":[],"media":"","storage":{"type":"disk","root":"","maxBytes":"","maxAge":"0"},"tmpfs":{"mounts":[],"default":null},"defaultOutputStorage":{"mode":"disk","mount":"","threshold":"3"}}';
@@ -1019,6 +1051,7 @@ final class View
       ' . ($profileSummary !== '' ? '<span>编码配置 <b>' . self::e($profileSummary) . '</b></span>' : '') . '
       ' . ($description !== '' ? '<span>描述 <b>' . self::e($description) . '</b></span>' : '') . '
       ' . (!empty($data['publishExposure']['custom']) ? '<span>自定义输出目录，未通过服务访问提供</span>' : '') . '
+      ' . (!empty($data['publishExposure']['urls'][0]) ? '<span>服务访问 <b>' . self::e((string)$data['publishExposure']['urls'][0]) . '</b></span>' : '') . '
     </div>
   </div>
   <div class="page-actions">

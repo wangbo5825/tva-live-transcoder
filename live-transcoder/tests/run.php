@@ -2763,6 +2763,135 @@ TV;
         't487 http routes for publish settings/apply'
     );
 
+    // ===== W88/T4-98：默认输出跟随服务访问、目录归属/类型与受影响分类 =====
+    $fApp = ['paths' => ['media' => $cTmp . '/media', 'config' => $cTmp . '/config'], 'storage' => $cCfg['storage']];
+    $fId = \Streaming\Kernel\ChannelId::derive('follow1', static fn (string $c): bool => false);
+    $fData = ['storage' => ['maxBytes' => 1048576], 'outputs' => [['name' => 'hls', 'type' => 'hls', 'pathMode' => 'follow', 'storage' => ['mode' => 'memory']]]];
+    $fAuto = \Streaming\Kernel\PublishMapping::exposureForChannel($fApp, ['defaultPath' => '/'], $fId, $fData)['outputs'][0] ?? [];
+    check(
+        ($fAuto['service_access']['followsDefault'] ?? false) === true
+            && ($fAuto['service_access']['exposed'] ?? false) === true
+            && ($fAuto['service_access']['prefix'] ?? '') === '/'
+            && ($fAuto['service_access']['url'] ?? '') === '/' . $fId . '/playlist.m3u8'
+            && ($fAuto['service_access']['rootType'] ?? '') === ($cLinux ? 'memory' : 'disk'),
+        't498 follow output auto root metadata',
+        json_encode($fAuto, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    $fLive = \Streaming\Kernel\PublishMapping::exposureForChannel($fApp, ['defaultPath' => '/live'], $fId, $fData)['outputs'][0] ?? [];
+    check(
+        ($fLive['service_access']['url'] ?? '') === '/live/' . $fId . '/playlist.m3u8'
+            && ($fLive['service_access']['prefix'] ?? '') === '/live',
+        't498 follow output moves with defaultPath'
+    );
+    $fExplicit = \Streaming\Kernel\PublishMapping::exposureForChannel($fApp, ['defaultPath' => '/live', 'root' => $cTmp . '/media/hls'], $fId, $fData)['outputs'][0] ?? [];
+    check(
+        ($fExplicit['service_access']['url'] ?? '') === '/live/' . $fId . '/playlist.m3u8'
+            && ($fExplicit['service_access']['rootType'] ?? '') === 'disk'
+            && ($fExplicit['service_access']['root'] ?? '') === $cTmp . '/media/hls',
+        't498 follow output under explicit publish root',
+        json_encode($fExplicit, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    $fCustData = ['outputs' => [['name' => 'hls', 'type' => 'hls', 'pathMode' => 'custom', 'path' => $cTmp . '/custom/' . $fId]]];
+    $fCust = \Streaming\Kernel\PublishMapping::exposureForChannel($fApp, ['defaultPath' => '/'], $fId, $fCustData)['outputs'][0] ?? [];
+    check(
+        ($fCust['service_access']['followsDefault'] ?? true) === false
+            && ($fCust['service_access']['exposed'] ?? true) === false
+            && ($fCust['service_access']['rootType'] ?? '') === 'custom'
+            && array_key_exists('url', $fCust['service_access']) && $fCust['service_access']['url'] === null
+            && ($fCust['custom'] ?? false) === true,
+        't498 custom output outside roots not exposed'
+    );
+    $fCustUnderData = ['outputs' => [['name' => 'hls', 'type' => 'hls', 'pathMode' => 'custom', 'path' => $cTmp . '/media/hls/' . $fId]]];
+    $fCustUnder = \Streaming\Kernel\PublishMapping::exposureForChannel($fApp, ['defaultPath' => '/'], $fId, $fCustUnderData)['outputs'][0] ?? [];
+    check(
+        ($fCustUnder['service_access']['followsDefault'] ?? true) === false
+            && ($fCustUnder['service_access']['exposed'] ?? false) === true
+            && ($fCustUnder['service_access']['url'] ?? '') === '/' . $fId . '/playlist.m3u8'
+            && ($fCustUnder['service_access']['rootType'] ?? '') === 'disk',
+        't498 custom output under root exposed with custom flag false'
+    );
+    $fAffFollow = \Streaming\Kernel\PublishMapping::affected($fApp, ['defaultPath' => '/'], ['defaultPath' => '/live'], [['channel' => 'follow1', 'channel_id' => $fId, 'data' => $fData]]);
+    $fAffCustom = \Streaming\Kernel\PublishMapping::affected($fApp, ['defaultPath' => '/'], ['defaultPath' => '/live'], [['channel' => 'follow1', 'channel_id' => $fId, 'data' => $fCustUnderData]]);
+    check(
+        ($fAffFollow[0]['changeKind'] ?? '') === 'follow' && ($fAffFollow[0]['followsDefault'] ?? false) === true
+            && in_array('/' . $fId . '/playlist.m3u8', (array)$fAffFollow[0]['old_urls'], true)
+            && in_array('/live/' . $fId . '/playlist.m3u8', (array)$fAffFollow[0]['new_urls'], true)
+            && ($fAffCustom[0]['changeKind'] ?? '') === 'custom' && ($fAffCustom[0]['followsDefault'] ?? true) === false,
+        't498 affected list distinguishes follow vs custom',
+        json_encode(['follow' => $fAffFollow, 'custom' => $fAffCustom], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    $fFtDisk = \Streaming\Kernel\PublishSettings::followTarget($fApp, ['root' => $cTmp . '/media/hls'], $fId);
+    $fFtCustom = \Streaming\Kernel\PublishSettings::followTarget($fApp, ['root' => $cTmp . '/custom'], $fId);
+    check(
+        ($fFtDisk['mode'] ?? '') === 'disk' && ($fFtDisk['root'] ?? '') === $cTmp . '/media/hls/' . $fId && ($fFtDisk['type'] ?? '') === 'disk'
+            && ($fFtCustom['root'] ?? '') === $cTmp . '/custom/' . $fId
+            && ($fFtCustom['type'] ?? '') === (\Streaming\Infrastructure\StorageGuard::isTmpfs($cTmp . '/custom') === true ? 'memory' : 'custom'),
+        't498 followTarget explicit disk/custom roots'
+    );
+    if ($cLinux) {
+        $fFtTmp = \Streaming\Kernel\PublishSettings::followTarget($fApp, ['root' => '/dev/shm'], $fId);
+        check(
+            ($fFtTmp['mode'] ?? '') === 'memory' && ($fFtTmp['root'] ?? '') === '/dev/shm/' . $fId
+                && ($fFtTmp['type'] ?? '') === 'memory' && ($fFtTmp['mount'] ?? '') === '/dev/shm',
+            't498 followTarget explicit tmpfs root'
+        );
+    } else {
+        check(true, 't498 followTarget explicit tmpfs root skipped on non-tmpfs platform');
+    }
+    $fChk = $cReq('publish.path_check', ['channel' => 'pubd', 'mode' => 'custom', 'path' => $cTmp . '/custom/' . $cDiskId]);
+    $fChkBad = $cReq('publish.path_check', ['channel' => 'pubd', 'mode' => 'custom', 'path' => 'relative/path']);
+    $fChkFollow = $cReq('publish.path_check', ['channel' => 'pubd', 'mode' => 'follow']);
+    check(
+        ($fChk['ok'] ?? false) === true && ($fChk['data']['rootType'] ?? '') === 'custom' && ($fChk['data']['exposed'] ?? true) === false
+            && ($fChkBad['status'] ?? 0) === 422 && ($fChkBad['code'] ?? '') === 'publish.invalid'
+            && ($fChkFollow['ok'] ?? false) === true && ($fChkFollow['data']['followsDefault'] ?? false) === true,
+        't498 publish path-check validates paths and follow mode',
+        json_encode(['chk' => $fChk['data'] ?? null, 'bad' => $fChkBad['message'] ?? null], JSON_UNESCAPED_UNICODE)
+    );
+    @mkdir($cTmp . '/config', 0700, true);
+    $fRegistry = new \Streaming\Kernel\PublishRegistry($cTmp . '/config/publish.json');
+    $fRegistry->saveSettings(['defaultPath' => '/', 'root' => $cTmp . '/media/hls', 'aliases' => [], 'port' => 0]);
+    $fCtx = new RuntimeContext(
+        root: $root,
+        paths: ['config' => $cTmp . '/config', 'encoding_params' => $root . '/config/encoding-params', 'tvlist' => $cTmp . '/tvlist', 'media' => $cTmp . '/media'],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: null,
+        storage: $cCfg['storage'],
+    );
+    $fPlanBase = "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n";
+    $fPlan = $planner->plan($loader->loadString($fPlanBase . "#outputs.0.pathMode follow\n#outputs.0.storage.mode disk\n#storage.maxBytes 1048576\n", 't498fl'), $fCtx);
+    $fPlanId = \Streaming\Kernel\ChannelId::derive('t498fl', static fn (string $c): bool => false);
+    $fRegistry->saveSettings(['defaultPath' => '/', 'root' => $cTmp . '/custom', 'aliases' => [], 'port' => 0]);
+    $fPlan2 = $planner->plan($loader->loadString($fPlanBase . "#outputs.0.pathMode follow\n#outputs.0.storage.mode disk\n#storage.maxBytes 1048576\n", 't498fl'), $fCtx);
+    check(
+        $fPlan->processes[0]->labels['outputTarget'] === $cTmp . '/media/hls/' . $fPlanId
+            && $fPlan2->processes[0]->labels['outputTarget'] === $cTmp . '/custom/' . $fPlanId
+            && $fPlan->processes[0]->labels['storageMode'] === 'disk',
+        't498 follow output target follows publish root without tvlist rewrite',
+        $fPlan->processes[0]->labels['outputTarget'] . ' / ' . $fPlan2->processes[0]->labels['outputTarget']
+    );
+    $fWizardCtx = ['profiles' => [], 'media' => $cTmp . '/media', 'tmpfs' => ['mounts' => [], 'default' => null, 'serviceRoot' => $cServiceRoot, 'memorySweepSeconds' => 15, 'memoryHotInterval' => 1], 'publishSettings' => ['settings' => ['defaultPath' => '/live', 'root' => 'auto', 'aliases' => [], 'port' => 0]]];
+    $fWizardHtml = \Streaming\Http\View::newChannel($fWizardCtx + ['advanced' => true]);
+    check(
+        str_contains($fWizardHtml, '#outputs.0.pathMode follow') && str_contains($fWizardHtml, 'id="wiz-init"')
+            && str_contains($fWizardHtml, '"followRootType"') && str_contains($fWizardHtml, 'id="quick-storage-hint"') === false,
+        't498 advanced wizard defaults to follow service access'
+    );
+    $fAppJs = (string)file_get_contents($root . '/public/assets/app.js');
+    check(
+        str_contains($fAppJs, 'pathMode') && str_contains($fAppJs, '/api/v1/publish/path-check') && str_contains($fAppJs, 'data-path-hint')
+            && str_contains($fAppJs, '跟随服务访问') && str_contains($fAppJs, '自定义目录（用户管理）') && str_contains($fAppJs, '服务访问子目录'),
+        't498 app.js renders follow/custom path mode, hints and live validation'
+    );
+    $fViewSrc = (string)file_get_contents($root . '/src/Http/View.php');
+    $fKernelSrc = (string)file_get_contents($root . '/src/Http/HttpKernel.php');
+    check(
+        str_contains($fViewSrc, '跟随服务访问') && str_contains($fKernelSrc, 'publishExposure')
+            && str_contains($fKernelSrc, '/api/v1/publish/path-check'),
+        't498 view/kernel wire follow hints and service_access metadata'
+    );
+
     $savedSettings = $setServer->handle([
         'request_id' => 'req-set-1', 'actor' => 'test', 'action' => 'settings.save',
         'payload' => ['runtime' => ['tick_ms' => 2000, 'log_keep_days' => 14]],
@@ -4592,7 +4721,7 @@ TV;
         if ($tmpfsDefault !== '') {
             check(
                 str_contains($quickRaw, '#outputs.0.storage.mode memory') && str_contains($quickRaw, '#outputs.0.deleteThreshold 1')
-                    && str_contains($quickRaw, '#outputs.0.storage.mount ' . $tmpfsDefault)
+                    && str_contains($quickRaw, '#outputs.0.pathMode follow') && !str_contains($quickRaw, '#outputs.0.storage.root') && !str_contains($quickRaw, '#outputs.0.path ')
                     && str_contains($quickRaw, '#storage.maxBytes '),
                 'w77 http quick create defaults to memory output with deleteThreshold 1',
                 $quickRaw
@@ -4600,7 +4729,7 @@ TV;
         } else {
             check(
                 str_contains($quickRaw, '#outputs.0.storage.mode disk') && str_contains($quickRaw, '#outputs.0.deleteThreshold 3')
-                    && str_contains($quickRaw, '#outputs.0.path '),
+                    && str_contains($quickRaw, '#outputs.0.pathMode follow') && !str_contains($quickRaw, '#outputs.0.path '),
                 'w77 http quick create defaults to disk output with deleteThreshold 3 when no tmpfs',
                 $quickRaw
             );
@@ -5554,7 +5683,8 @@ TV;
     $w65Media = $tmp . '/media-root';
     $w65NewHtml = \Streaming\Http\View::newChannel(['csrf' => 'c', 'user' => 'admin', 'online' => true, 'media' => $w65Media, 'advanced' => true]);
     check(
-        str_contains($w65NewHtml, $w65Media . '/hls/new-channel'),
+        str_contains($w65NewHtml, $w65Media . '/hls/new-channel')
+            || str_contains($w65NewHtml, str_replace('\\', '\\\\', $w65Media) . '/hls/new-channel'),
         'w65 new channel default output follows paths.media'
     );
     check(!str_contains($w65NewHtml, '/data/streaming'), 'w65 new channel default has no /data/streaming');

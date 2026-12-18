@@ -229,6 +229,41 @@ final class PublishSettings
     }
 
     /**
+     * T4-98：输出「跟随服务访问」时，缺省根下 <channelId>/ 的解析结果。
+     * publish.root=auto 按内存盘优先/磁盘默认；显式根时落在该根下（tmpfs 根为内存输出，其余为磁盘输出）。
+     *
+     * @param array<string,mixed> $appConfig
+     * @param array<string,mixed> $settings
+     * @return array{mode:string,mount:string,root:string,type:string}
+     */
+    public static function followTarget(array $appConfig, array $settings, string $channelId): array
+    {
+        $resolved = self::resolve($settings);
+        $rootConfig = $resolved['root'];
+        if ($rootConfig !== 'auto') {
+            $rootDir = rtrim($rootConfig, '/\\');
+            $dir = $rootDir . '/' . $channelId;
+            $media = rtrim((string)($appConfig['paths']['media'] ?? ''), '/\\');
+            $inMedia = $media !== '' && \Streaming\Infrastructure\TmpfsManager::pathWithin($rootDir, $media);
+            $isTmpfs = !$inMedia && \Streaming\Infrastructure\StorageGuard::isTmpfs($rootDir) === true;
+            $type = $inMedia ? 'disk' : ($isTmpfs ? 'memory' : 'custom');
+            return [
+                'mode' => $isTmpfs ? 'memory' : 'disk',
+                'mount' => $isTmpfs ? \Streaming\Infrastructure\StorageGuard::mountPoint($rootDir) : '',
+                'root' => $dir,
+                'type' => $type,
+            ];
+        }
+        $storageConfig = ['storage' => is_array($appConfig['storage'] ?? null) ? $appConfig['storage'] : []];
+        $choice = \Streaming\Infrastructure\TmpfsManager::defaultChoice($storageConfig, $channelId);
+        if (($choice['mount'] ?? null) !== null) {
+            return ['mode' => 'memory', 'mount' => (string)$choice['mount'], 'root' => (string)$choice['root'], 'type' => 'memory'];
+        }
+        $media = rtrim((string)($appConfig['paths']['media'] ?? ''), '/\\');
+        return ['mode' => 'disk', 'mount' => '', 'root' => ($media !== '' ? $media . '/hls/' . $channelId : ''), 'type' => 'disk'];
+    }
+
+    /**
      * 各前缀示例 URL。
      *
      * @param array<string,mixed> $settings
