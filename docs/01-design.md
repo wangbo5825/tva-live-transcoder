@@ -932,10 +932,12 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 | 连续性/丢包 | MPEG-TS CC 计数、ffmpeg 错误摘要 | 累积趋势用于判断是否重启 |
 | 解码错误 | ffmpeg stderr 摘要或抽样解码 | 只对指定流开启 |
 | 切片完整性 | 切片时长/序号 | 短切片、缺口、ENDLIST 异常 |
+| **日志丢包/损坏（新增，按频道可选）** | 当前/最近转码输出日志（建议开启 T4-77「保存完整输出」） | 在检查窗口内统计丢包/损坏/连续性/DTS/解码错误等日志模式（如 continuity error、packet corrupt、non-monotonous DTS、decode error 等）；属额外日志处理；日志不完整时标注“检测可能不完整”；阈值可配（默认窗口内 ≥1 为 warn、持续/≥3 为 bad） |
+| **切片大小变化（新增，按频道可选）** | 最近 N 个切片的文件大小（按输出，优先本地产物） | 与滚动基线（默认前 30 片中位数）及上一次检查比较：相对变化 ≥20% warn、≥40% bad（可配），或持续下降/异常波动 → 视为码率/丢包漂移信号；短切片/空切片单列；需要额外 stat/读取，低优先级执行 |
 
-- 默认关闭；开启后作为 `kind=periodic` 的低优先级任务，配置 `quality.interval`、`quality.sampleDuration`、CPU/IO 限制。
-- 优先分析本地产物，默认不二次拉源，避免与主转码争抢带宽。
-- 结果写入 `quality_samples`，并可触发告警；连续劣化可联动定期重启。
+- 默认关闭；开启后作为 `kind=periodic` 的低优先级任务，配置 `quality.interval`、`quality.sampleDuration`、CPU/IO 限制；新检查项（日志丢包、切片大小变化）可按频道单独开关，默认随质量监控启用或由配置决定；额外开销需在界面说明。
+- 优先分析本地产物，默认不二次拉源，避免与主转码争抢带宽；日志检查使用当前实例日志/完整输出（依赖 T4-77 记录设置），未开启完整输出时只按现有级别判断并提示不完整。
+- 结果写入 `quality_samples`（含新检查项、漂移指标与阈值），并可触发告警；**质量触发重启是可选项**：`quality.action` 默认仅告警（`alert`），显式设为 `restart` 时才按策略触发滚动重启（见 3.15），不得静默修改配置。
 
 #### 2.7.12 输出存储配置与内存盘优先（重新设计，已实现（未发版），`2fef0f9`；T4-80~T4-84）
 
@@ -1331,20 +1333,31 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 - `labels` 契约：每个 `ProcessSpec` 至少包含 `channel`、`role`、`protocol`、`rendition`、`inputIndex`、`sourceId`、`encoder`、`mergeUnit`；供筛选、指标、排队计数与重写定位使用。
 - 限定重写只影响被替换的占位符；任何需要改滤镜、映射、封装参数的变化都必须走“配置变更 → 新计划 → digest 变化 → 滚动重启”路径。
 
-### 3.15 定期重启策略
+### 3.15 重启策略：夜间通用重启 + 频道可选定期/质量重启（2026-12-18 调整；T4-95~T4-97）
 
-用于抑制少量丢包长期累积导致的逐步劣化。
+用于抑制少量丢包长期累积导致的逐步劣化（如码率/切片质量漂移、PID/时间戳变化等）。**默认必须有通用重启**：supervisor 每天在全局定义的夜间时段对运行中的频道做一次滚动重启；**频道级额外质量监控与更短周期的重启是可选的**。0.6.3 现状：全局/频道 `lifecycle.restartInterval`（默认 `off`）与 `lifecycle.restartJitter`（默认 5m），深度质量检查 `quality.enabled` 默认关；本设计改变默认并扩展。
 
-- 配置：
-  - 全局默认 `lifecycle.restartInterval`（`off`/`6h`/`12h`/`24h`）与 `lifecycle.restartJitter`（默认 5m）。
-  - 频道级 `#lifecycle.restartInterval` 覆盖；低质量源可设置更短间隔，高质量源可关闭。
-- 调度：
-  - 启动成功后写 `next_restart_at = started_at + interval ± jitter`。
-  - 到期由 `Scheduler` 触发 `restart.scheduled`，`Supervisor` 按正常停止/启动执行，保留输出目录与切片。
-  - 计划重启不计入失败次数、不触发熔断、不改变 `desired_state`；完成后重置失败窗口。
-  - 启动中、退避中、隔离中不重复触发；多频道使用抖动避免同时重启。
-- 可观测：UI 显示“下次定期重启”、剩余时间与最近一次计划重启；事件记录 `restart.scheduled` 或 `restart.scheduled.skipped`（原因）。
-- 与源质量联动：深度质量检查连续劣化时可临时缩短间隔或建议人工处理，但不得静默修改配置。
+**1. 全局夜间重启（默认开启）**
+
+- 全局设置（系统设置「运行设置」/`config/runtime.json`）：`lifecycle.nightlyRestart` 默认 **true**；`lifecycle.nightlyRestartAt` 默认 **04:00**（服务器本地时区，HH:MM）；`lifecycle.nightlyRestartSpread` 默认 **30m**（0–120m 错峰窗口）。
+- 调度：对每个正在运行且期望运行的频道，每天在 `at + 频道稳定偏移(0..spread)` 触发一次滚动重启；偏移按频道固定/稳定计算，避免所有频道同一秒重启；使用 `Scheduler`，由 `Supervisor` 按正常停止/启动执行，保留输出目录、切片与时移窗口，不删除配置/数据。
+- 跳过：启动中/重启中/退避中/隔离中/已暂停/按需空闲/窗口外/已停用/正在停止 → 跳过并记 `restart.scheduled.skipped`（原因），不计异常；同一频道同一时刻只触发一个计划重启。
+- 规则：计划重启不计入失败次数、不触发熔断、不改变 `desired_state`；完成后重置失败窗口；与录制窗口结束/外部手动启停冲突时以正常停止/跳过为准，不重复拉起。
+- 可观测：事件 `restart.scheduled` / `restart.scheduled.skipped`；频道「健康」页显示生效策略、下次计划重启（时间/剩余）与最近一次计划重启；系统设置显示夜间重启时间与错峰窗口。
+- 兼容（旧配置）：保留 `lifecycle.restartInterval`/`lifecycle.restartJitter` 兼容读取；**显式**设 `lifecycle.restartInterval` 非 `off` 的频道/全局按原固定间隔模式（夜间重启不叠加）；**显式 `off` 的频道保持关闭**；未显式设置的频道升级后按新默认启用夜间重启。旧全局默认 `off` 不等于“用户显式关闭”。
+
+**2. 频道可选定期重启**
+
+- 频道高级配置 `#lifecycle.restartMode`：`inherit`（默认，继承全局夜间重启）/ `off`（本频道不做定期重启）/ `interval`（自定义周期）。
+- `interval` 时 `#lifecycle.restartInterval`：整数小时（1–24，常用 2/4/6/12/24；默认 6h）与 `#lifecycle.restartJitter`（默认继承全局 5m）。适用于少数需要每几小时重启的频道（如源 PID/时间戳漂移、丢包敏感频道）；启用后该频道不再叠加全局夜间重启。
+- 保存后按新策略调度（不作为质量重启、不立即强停正在运行的频道；下次调度生效）。计划重启规则同上（保留数据、不计失败、跳过条件）。
+
+**3. 频道可选质量监控与质量触发重启**
+
+- 深度质量检查按频道可选（`quality.enabled` 默认 false）；检查项扩展见 2.7.11：流存在、时间戳、连续性/丢包、解码、切片完整性，新增**日志丢包/损坏分析**与**切片大小变化**（可选/可配）；`quality.interval` 默认 300s。
+- 额外代价：日志/切片分析比普通健康采样重，作为 `kind=periodic` 低优先级任务，不二次拉源；**默认关闭**；建议只对丢包/漂移敏感频道开启。日志丢包检查依赖转码输出（建议启用 T4-77「保存完整输出」并适当提高日志级别；未开启时页面标注“日志可能不完整”，不静默改配置）。
+- 质量触发重启（可选）：`quality.action` 默认 `alert`（仅告警/事件）；显式设为 `restart` 时，连续 N 次（默认 2）warn 或出现 bad 且距上次质量重启 ≥ `quality.restartCooldown`（默认 30m）才触发滚动重启；不计失败/不熔断、不改配置；事件 `restart.quality`；不运行/暂停/退避/隔离跳过；质量仍差继续告警，冷却后可再次触发。**默认不自动重启**；`lifecycle.restartMode=off` 只关闭定期重启，质量触发仍由 `quality.action=restart` 显式决定。
+- 告警/展示：质量样本记录新检查项与是否由质量触发重启；频道「质量」/「健康」页、事件与告警可查；连续劣化只建议或按显式策略重启，**不得静默修改配置**。
 
 ### 3.16 周期任务与资源清理调度
 
@@ -1541,11 +1554,14 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `lifecycle.restartInterval` | `off` | off/6h/12h/24h；频道级覆盖全局 |
-| `lifecycle.restartJitter` | `5m` | 防止同时重启 |
-| `quality.enabled` | `false` | 深度质量检查，仅指定频道 |
+| `lifecycle.nightlyRestart` | `true`（T4-95 规划；0.6.3 为 `restartInterval` off） | 全局夜间通用重启默认开启；显式关闭的频道保持关闭 |
+| `lifecycle.nightlyRestartAt` / `nightlyRestartSpread` | `04:00` / `30m` | 服务器本地时区 HH:MM；错峰窗口 0–120m，按频道稳定偏移分布，避免同时重启 |
+| `lifecycle.restartMode`（频道级） | `inherit` | `inherit`/`off`/`interval`；`interval` 用 `#lifecycle.restartInterval`（1–24h，默认 6h）与 `#lifecycle.restartJitter`（默认继承全局 5m）；适用于需要每几小时重启的少数频道 |
+| `lifecycle.restartInterval` / `restartJitter` | `off` / `5m`（0.6.3 现状；兼容保留） | 兼容读：显式非 off（全局/频道）→ 固定间隔模式（夜间重启不叠加）；显式 off 的频道保持关闭；未显式设置按新默认夜间重启 |
+| `quality.enabled` | `false`（按频道可选） | 深度质量检查；额外读取日志/切片，默认关 |
 | `quality.interval` / `sampleDuration` | `300s` / `10s` | 频率与单次采样时长 |
-| `quality.checks[]` | `streams,timestamps,continuity,decode` | 检查项 |
+| `quality.checks[]` | `streams,timestamps,continuity,decode`（0.6.3）→ 新增可选 `segment_size`、`log`（T4-96 规划） | 检查项；`segment_size`=切片大小变化（相对基线 warn 20%/bad 40% 可配）；`log`=日志丢包/损坏（建议开启完整输出，否则提示检测可能不完整） |
+| `quality.action` / `quality.restartCooldown` | `alert` / `30m`（T4-96 规划） | `alert`=仅告警（默认）；`restart`=连续 2 次 warn 或 bad 且距上次质量重启≥冷却 → 滚动重启（事件 `restart.quality`，不计失败、不改配置）；仅显式选择时生效 |
 | `preview.enabled` / `interval` | `false` / `60s` | 预览图生成 |
 | `preview.retention` / `size` / `format` | `6h` / `320x180` / `jpg` | 保留与格式；**0.6.2 已发布：`preview.retention` 真正清理过期图片**（off/0 关闭，雪碧图每扩展名保留最新一份）；**B 批已实现（未发版，`2fef0f9`）**：`preview.path` 默认 `<paths.media>/preview/<channelId>`（磁盘，不随内存输出落 tmpfs）；显式落 tmpfs 时 retention 必须 ≤30m 或 off，越限 422 `preview.retention.too_long_for_tmpfs`；tmpfs 预览随 15s sweep、磁盘 300s；`tasks.preview_dir` 定位 |
 | `storage.type` / `maxBytes` / `maxAge` | `disk` / `0` / `0` | **0.6.2 已发布**：tmpfs 必须设置配额（`maxBytes>0`，否则 422）；`maxAge` off/0 关闭。**B 批已实现（未发版，`2fef0f9`）**：新配置用输出级 `outputs[].storage`（默认 `memory` 推荐）；频道级 `storage.type=tmpfs` 兼容映射 memory，沿用 0.6.2 目录与校验、不强制探测/80%；`storage.maxBytes` 内存输出必填且 ≤ 可用×80% |
