@@ -506,7 +506,7 @@ legacy 别名 `hls/timeshift/streampush` 映射到 `transcode` 的不同默认�
 #### 2.6.4 快速配置与高级配置（重新设计，已实现（未发版），`a245f77`；T4-85~T4-86）
 
 - 新建频道默认走**快速配置**：仅 5 项——**频道名**、**频道 ID**（自动生成/手填/重新生成，创建后不可变）、**输入地址**（一个主源 URL，自动识别协议）、**编码配置**（默认单码率 CPU HLS 或已有编码参数）、**描述**（可选，≤200 字）。其余字段由服务端补默认值生成完整配置，仍落标准 tvlist。
-- **快速配置补全的默认值**：插件 `transcode`；1 个 HLS 主输出（编码参数=所选/默认；**输出存储按 T4-81 内存盘优先，B 批已实现（`2fef0f9`）：有推荐 tmpfs 时 memory，配额 `min(1GiB, 可用×50%)`（下限 `min(16MiB, 可用×80%)`）、`storage.maxAge 10m`、`deleteThreshold 1`；无 tmpfs 或 `storageMode:"disk"` 时磁盘 `<media>/hls/<channelId>`、`deleteThreshold 3`**；切片 2s、列表 6、`hls.initTime` 1s）；`enabled=false`（默认停用）；不自动发布（未发布，发布后生效）；预览图/质量检查/定期重启/钩子/源池/多输入/访问策略均默认关/空。
+- **快速配置补全的默认值**：插件 `transcode`；1 个 HLS 主输出（编码参数=所选/默认；**输出存储按 T4-81 内存盘优先，B 批已实现（`2fef0f9`）：有推荐 tmpfs 时 memory，配额 `min(1GiB, 可用×50%)`（下限 `min(16MiB, 可用×80%)`）、`storage.maxAge 10m`、`deleteThreshold 1`；无 tmpfs 或 `storageMode:"disk"` 时磁盘 `<media>/hls/<channelId>`、`deleteThreshold 3`；**C 批 T4-87 起默认输出目录跟随服务访问缺省根（`publish.root=auto` 时即上述内存优先/磁盘默认；`publish.root` 显式内存盘或其他目录时输出落在该根下 `<channelId>/`），以服务访问设置优先**；切片 2s、列表 6、`hls.initTime` 1s）；`enabled=false`（默认停用）；不自动发布（未发布，发布后生效）；预览图/质量检查/定期重启/钩子/源池/多输入/访问策略均默认关/空。
 - **同一校验链路**：快速创建与高级配置共用 Schema 校验、plan dry-run、预检与原子保存（不绕过校验、不直写 tvlist）；预检 fatal 不创建并提示进入高级配置；成功返回频道摘要（`channel_id`、`description`、`digest`）。
 - **高级配置**：原完整步骤式表单保留为高级配置；从快速配置「展开高级配置」带入已填 5 项。编辑时详情顶部快速修改只作用于基础字段（输入地址/编码配置/描述；频道名与 ID 不可改），**不重置高级配置**；改地址/编码配置触发滚动重启，改描述不触发。
 - **描述字段**：新增 `#description`（可选，≤200 字，仅展示与备注），不参与计划与配置摘要判定（变更不触发重启）；随频道详情/列表返回，不进入其它正式页面文案。
@@ -943,7 +943,7 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 
 0.6.2 已实现频道级 `storage.type=disk|tmpfs` 与 `storage.root/maxBytes/maxAge`（T4-46）；本设计把**内存盘**提升为 HLS/DASH 输出的**推荐默认**，补齐系统 tmpfs 探测、服务子目录初始化与更严格的清理。**B 批已实现（未发版，`2fef0f9`；WSL 1024 / root 1028，Chief 实跑）**；0.6.3 包内仍是 0.6.2 行为；以下保留设计口径并标注实现细节与限制。
 
-**实现（未发版）补充**：输出级 `storage.mode/mount/root`、tmpfs 探测与 `serviceRoot` 目录（保存时 `storage.tmpfs.prepared`，启动复检/重建，挂载丢失 FAILED `storage.tmpfs.unavailable`，停止清空/重启保留/删除移除）、配额 ≤80% 与 422 错误码、`preview.path`（默认 `<paths.media>/preview/<channelId>`，tmpfs 预览 retention ≤30m 或 off，越限 422 `preview.retention.too_long_for_tmpfs`）、内存 `deleteThreshold` 1、`storage.memorySweepSeconds=15`、`storage.memoryHotInterval=1`、`hls.flags`（默认 `temp_file`+`independent_segments`，可选 `program_date_time`，逗号/空格分隔字符串，拒绝项 422 `hls.flag.unsupported`）、新增 `tasks.preview_dir` 列与 `POST /api/v1/system/tmpfs/cleanup`。**快速创建默认**：有推荐 tmpfs 时写 memory、配额 `min(1GiB, 可用×50%)`（下限 `min(16MiB, 可用×80%)`）、`storage.maxAge 10m`、`deleteThreshold 1`；无 tmpfs 或 `storageMode:"disk"` 时磁盘 `<media>/hls/<id>`、`deleteThreshold 3`。**限制**：`storage.tmpfs.serviceRoot/preferMount/memorySweepSeconds/memoryHotInterval` 本轮仅 config/env 可改（运行设置页可编辑未实现）；旧频道级 `storage.type=tmpfs` 兼容映射 memory 并沿用 0.6.2 目录与校验，不强制探测/80%；WSL 额外列出 `/run/shm`、`/mnt/wsl`、`/mnt/wslg` 等其他可写 tmpfs。
+**实现（未发版）补充**：输出级 `storage.mode/mount/root`、tmpfs 探测与 `serviceRoot` 目录（保存时 `storage.tmpfs.prepared`，启动复检/重建，挂载丢失 FAILED `storage.tmpfs.unavailable`，停止清空/重启保留/删除移除）、配额 ≤80% 与 422 错误码、`preview.path`（默认 `<paths.media>/preview/<channelId>`，tmpfs 预览 retention ≤30m 或 off，越限 422 `preview.retention.too_long_for_tmpfs`）、内存 `deleteThreshold` 1、`storage.memorySweepSeconds=15`、`storage.memoryHotInterval=1`、`hls.flags`（默认 `temp_file`+`independent_segments`，可选 `program_date_time`，逗号/空格分隔字符串，拒绝项 422 `hls.flag.unsupported`）、新增 `tasks.preview_dir` 列与 `POST /api/v1/system/tmpfs/cleanup`。**快速创建默认**：有推荐 tmpfs 时写 memory、配额 `min(1GiB, 可用×50%)`（下限 `min(16MiB, 可用×80%)`）、`storage.maxAge 10m`、`deleteThreshold 1`；无 tmpfs 或 `storageMode:"disk"` 时磁盘 `<media>/hls/<id>`、`deleteThreshold 3`；**C 批 T4-87 起：默认输出目录跟随服务访问缺省根**（`publish.root=auto` 时即上述默认，显式根时输出落在该根 `<channelId>/`；高级配置/编辑可覆盖并显示归属与类型）。**限制**：`storage.tmpfs.serviceRoot/preferMount/memorySweepSeconds/memoryHotInterval` 本轮仅 config/env 可改（运行设置页可编辑未实现）；旧频道级 `storage.type=tmpfs` 兼容映射 memory 并沿用 0.6.2 目录与校验，不强制探测/80%；WSL 额外列出 `/run/shm`、`/mnt/wsl`、`/mnt/wslg` 等其他可写 tmpfs。
 
 **1. 配置模型（输出级，兼容 0.6.2）**
 
@@ -1004,7 +1004,7 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 
 **6. 配置界面与默认/回退（03 §5.3 / §5.8.1、04 §3.5）**
 
-- 新建/编辑向导：HLS/DASH 输出新增「输出存储」二选一：**内存盘（推荐）**（检测到可用 tmpfs 时默认选中）/ 磁盘；显示自动所选挂载点与可用容量、配额输入、预计占用（≈ `(listSize+deleteThreshold) × 平均切片大小`）；未检测到 tmpfs 时默认磁盘并提示；选择内存盘但容量不足/无挂载点时阻止保存并给原因与「改用磁盘」动作。**快速配置默认（已实现，`2fef0f9`）**：有推荐 tmpfs 时默认 memory、配额 `min(1GiB, 可用×50%)`（下限 `min(16MiB, 可用×80%)`）、`storage.maxAge 10m`、`deleteThreshold 1`；无 tmpfs 或 `storageMode:"disk"` 时磁盘 `<media>/hls/<id>`、`deleteThreshold 3`。快速创建载荷新增可选 `storageMode`（`disk` 强制磁盘；错误时可回退磁盘重试）。
+- 新建/编辑向导：HLS/DASH 输出新增「输出存储」二选一：**内存盘（推荐）**（检测到可用 tmpfs 时默认选中）/ 磁盘；显示自动所选挂载点与可用容量、配额输入、预计占用（≈ `(listSize+deleteThreshold) × 平均切片大小`）；未检测到 tmpfs 时默认磁盘并提示；选择内存盘但容量不足/无挂载点时阻止保存并给原因与「改用磁盘」动作。**快速配置默认（已实现，`2fef0f9`）**：有推荐 tmpfs 时默认 memory、配额 `min(1GiB, 可用×50%)`（下限 `min(16MiB, 可用×80%)`）、`storage.maxAge 10m`、`deleteThreshold 1`；无 tmpfs 或 `storageMode:"disk"` 时磁盘 `<media>/hls/<id>`、`deleteThreshold 3`。快速创建载荷新增可选 `storageMode`（`disk` 强制磁盘；错误时可回退磁盘重试）。**C 批 T4-87 起**：默认输出目录取服务访问缺省根（`publish.root=auto` 时即上述默认；显式根时落在该根 `<id>/`），快速配置不询问路径；高级配置/编辑显示「跟随服务访问（默认）」或自定义路径，并显示是否服务访问子目录、前缀/根与类型（内存盘/磁盘/自定义），见 2.9。
 - 服务访问页：设置缺省路径、存储根（`auto`/内存盘目录/磁盘目录）与额外前缀映射（重新设计见 §2.9，T4-87）；`outputs[].publish.storage.*` 仅兼容读取；内存盘探测/初始化在系统页 5.8.1 与 T4-80。
 
 ### 2.8 扩展新流/协议的步骤
@@ -1034,10 +1034,11 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 | `publish.port`（可选） | 跟随管理端口（18100） | 独立流端口（如 18101）仍按原端口边界提供流、拒绝 `/admin*`；根集合相同 |
 
 - **URL 规则**：HLS 单码率 `<前缀>/<id>/playlist.m3u8`；HLS ABR `<前缀>/<id>/master.m3u8`；DASH `<前缀>/<id>/manifest.mpd`；一律使用 `channel_id`（不得用频道名）。每个前缀生成同样形态的 URL。示例（id=`abc`）：缺省 `/` → `/abc/playlist.m3u8`；再加 `/live` 前缀 → `/live/abc/playlist.m3u8`。
-- **频道输出目录与高级覆盖**：频道 HLS/DASH 输出默认目录 = 缺省路径根下 `<channel_id>/`（`auto` 时按输出存储默认根：内存盘优先；显式根时用该根下频道目录）。**频道高级配置可指定其他输出目录**（`outputs[].target` / `outputs[].storage.root`）：若该目录**不在任何服务访问根下**，则不生成访问 URL、不通过服务访问入口暴露，频道详情/输出列表标「自定义输出目录，未通过服务访问提供」；若恰落在某个映射根下，则按该根对应的前缀暴露（按路径归属判定，站点映射按频道目录生成）。
+- **频道输出目录与高级覆盖（2026-12-18 补充）**：**新频道（快速配置/默认高级配置）的 HLS/DASH 输出目录默认跟随服务访问的缺省路径存储根**，即 `<缺省根>/<channel_id>/`；`publish.root=auto` 时按 B 批存储默认根（内存盘优先 `<mount>/<serviceRoot>/`，否则磁盘 `<paths.media>/hls`）；**`publish.root` 显式为内存文件系统目录或其他目录时，默认输出也跟随该根**（类型由根决定：tmpfs=内存盘，其他目录=磁盘/自定义目录；快速配置不询问路径，在高级配置/详情显示“跟随服务访问”和解析后的目录类型）。默认输出不是写死的 `media/hls`；服务访问缺省根调整时，跟随默认的频道随之解析（受影响列表列出），自定义目录保持不变。
+- **高级配置/编辑的目录归属与类型提示**：频道高级配置可选择「跟随服务访问（默认）」或指定其他输出目录（`outputs[].target`/`outputs[].storage.root`）。服务端对每个输出解析并返回：`followsServiceAccess`（是否跟随默认）、是否落在某个服务访问根下、匹配的前缀/根（缺省路径或额外前缀）、根类型（`memory` 内存盘 / `disk` 磁盘 / `custom` 其他自定义目录）、是否暴露及访问 URL。UI 在路径下方显示状态标签：**「服务访问子目录 · 缺省路径 /（内存盘）」/「服务访问子目录 · 额外前缀 /live（磁盘）」**，或**「自定义目录（用户管理）：不在服务访问根下，不通过服务访问提供」**；修改路径时实时校验（非法/保留/符号链接逃逸 422）。不在任何映射根下的自定义目录由用户自行管理（不生成 URL、不暴露；不随服务访问默认根调整而移动）。落在映射根下的自定义目录按对应前缀暴露；若服务访问根调整导致其落入/离开映射范围，保存前受影响列表会列出。
 - **修改影响**：修改缺省路径、存储根或额外前缀会改变受影响频道的 URL 与映射；保存前二次确认并列出受影响频道/输出与新旧 URL；应用走 validate → apply → 探针，失败回滚。未发布入口仍返回 404（属未发布预期，0.6.1 语义不变）。
 - **兼容（0.6.2 及更早）**：旧 `publish.mode`：`root-compat` ≡ 缺省路径 `/`；`dedicated-port` ≡ 同一映射 + 独立流端口；`none` ≡ 不设映射；旧 `live-path` 的 `/live/<id>.m3u8` 与 `/live/<id>/` 保留兼容别名，新配置统一 `<前缀>/<id>/playlist.m3u8`（`/live/<id>/playlist.m3u8` 按新规则）；旧 `outputs[].publish.storage.*` 仅兼容读取；旧配置升级不改写，默认按 `/` 映射读。
-- **API（规划）**：`GET /api/v1/publish/settings`（返回 `defaultPath`、`root`、`storage`、`aliases[]`，可带 `?channelId=abc` 返回各前缀示例 URL）、`PUT /api/v1/publish/settings`（校验/规范化；返回受影响频道与新旧 URL 供二次确认；带 `if_digest`）；发布/应用/探针接口沿用并覆盖多前缀。
+- **API（规划）**：`GET /api/v1/publish/settings`（返回 `defaultPath`、`root`、`storage`、`aliases[]`，可带 `?channelId=abc` 返回各前缀示例 URL）、`PUT /api/v1/publish/settings`（校验/规范化；返回受影响频道与新旧 URL 供二次确认；带 `if_digest`）；发布/应用/探针接口沿用并覆盖多前缀。频道详情/输出接口（`GET /api/v1/channels/{name}` 或 `.../outputs`）返回每个输出的目录归属解析（`service_access: {followsDefault, inServiceRoot, prefix, root, rootType: memory|disk|custom, exposed, url?}`），供高级配置/详情显示“是否服务访问子目录及类型”；`PUT publish/settings` 受影响列表区分“跟随默认（随根变化）”与“自定义目录（仅重新判定是否落在映射根下）”。
 
 **发布模式（仅 HLS/DASH 文件型输出；0.6.2 现状）**
 
