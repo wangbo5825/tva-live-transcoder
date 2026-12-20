@@ -185,11 +185,13 @@ is superseded by 0.7.0.
   `ControlServer` used `preg_split('/\R/')`, which in non-UTF-8 mode treats byte 0x85 inside Chinese
   text as a line break; a Chinese description could split into a bogus input line and break the plan.
   Splitting now uses explicit `\r\n|\n|\r`.
-- Release verification for 0.7.0: current main (`b47f17d` code, docs `f4096c1`) has WSL core **1197
-  passed / 0 failed** (default user) and **1201 passed / 0 failed** (root, including 4 real tmpfs
-  cases); `node --check public/assets/app.js` passes. Per-commit history: A batch 987/991; B batch
-  1024/1028; C batch 1076/1080 at `a67586a`; T4-77 1144/1148; T4-78 1168/1172; W104 fixes
-  1181/1185 (`bd4481e`) → 1197 (`b47f17d`, T4-79 D1 credential-display fix; root 1201). The 0.6.3
+- Release verification for 0.7.0: final main (`58fd17a`, R1 fix) has WSL core **1201
+  passed / 0 failed** (default user) and **1212 passed / 0 failed** (root, including 4 real tmpfs
+  cases and the root-only R1 real-script cases); `node --check public/assets/app.js` passes.
+  Per-commit history: A batch 987/991; B batch 1024/1028; C batch 1076/1080 at `a67586a`; T4-77
+  1144/1148; T4-78 1168/1172; W104 fixes 1181/1185 (`bd4481e`); T4-79 D1 1197/1201
+  (`b47f17d`/`f4096c1`); 0.7.0 release preparation 1197/1201 (`11e4a02`) → **1201/1212
+  (`58fd17a`, R1 fix, 0.7.0 final)**. The 0.6.3
   package does not contain these changes and is superseded by 0.7.0.
   **C batch (T4-87/88/98) real-site acceptance passed in W105 (2026-12-20, clean worktree
   `bd4481e`, independent real FrankenPHP site 18791 and stream port 18792); T4-88 and T4-98 are
@@ -209,17 +211,53 @@ is superseded by 0.7.0.
 
 ### Package
 
-- `live-transcoder-0.7.0-linux-x86_64.tar.gz` — 〔待 Chief 回填〕 bytes, 〔待 Chief 回填〕 entries,
-  sha256 `〔待 Chief 回填〕`, tag `v0.7.0`. `MANIFEST` reports `edition: standard`,
-  `files: 〔待 Chief 回填〕`.
-- The package includes `LICENSE` (Apache License 2.0) and `NOTICE`, and the installer deploys both
+- `live-transcoder-0.7.0-linux-x86_64.tar.gz` — 393,697 bytes, 141 entries,
+  sha256 `3ec0c5086fa25c15809e597434c368a5b1b65143af290cfd91d6273a2ff3f18f`, tag `v0.7.0`.
+  `MANIFEST` reports `edition: standard`, `files: 119` (120 actual files: `INSTALL.md` is generated
+  after the MANIFEST, an existing behavior); the package `VERSION` is 0.7.0.
+- The package includes `LICENSE` (Apache License 2.0; sha256
+  `a254def42cf676c65ff954665ad7eb8cba3002a1f77558ac6cac088b708bfe79`) and `NOTICE` (sha256
+  `8e4c923ffb3d06b6abc40c62b829b71f0cc3a186aa7545fd8dfdbebe7131bbbc`), and the installer deploys both
   into the installation prefix. It contains no `plugins/`, no `maintain/`, and no
-  `*.pem` / `*.key` / `*.tpkg` files.
-- Release verification: 〔待 Chief 回填〕 (fresh install without systemd → `start.sh` → `/health` 200;
-  0.6.3 → 0.7.0 upgrade; rollback).
-- Tests: core **1197 passed / 0 failed** (WSL default user) and **1201 passed / 0 failed** (root,
-  including 4 real tmpfs cases); `node --check public/assets/app.js` passes. These are the
-  measurement on `b47f17d`/`f4096c1`; if the release commit rerun differs, Chief will correct it.
+  `*.pem` / `*.key` / `*.tpkg` files; the eight files in `bin/` are mode 755; the packaged
+  `app.js` matches the repository and passes `node --check`.
+- Release verification (WSL, independent prefix/site ports 18795–18798; shared 8080/18100 and the
+  community server untouched): fresh 0.7.0 install (root, `--supervisor none`) rc=0, install smoke
+  `PASS=7 WARN=1 FAIL=0` (the WARN is the expected health 503 before `start.sh`); after
+  `bin/start.sh` health 200, `verify.sh --strict-health` `PASS=8 WARN=0 FAIL=0`, page 200 with no PHP
+  Warning/`X-Powered-By`, no systemd unit, no `.upgrade-*` residue, `LICENSE`/`NOTICE` match the
+  package. Fresh install with `--run-as` (non-root `tvata`) + `--supervisor none`: rc=0 and verify
+  8/0/0; `bin/start.sh` run as root drops privileges, and daemon/pid/log/socket are owned by the run
+  user; non-root `status.sh` rc=0, `stop.sh` stops it, health 200 (W114 recheck). 0.6.3 → 0.7.0
+  upgrade (after `--check`): `--check` `PASS=11 WARN=2 FAIL=0`; upgrade rc=0 `PASS=18 WARN=3 FAIL=0`,
+  backup created (e.g. `upgrade-20261220-193558`), old PID exits, VERSION 0.7.0, health 200, verify
+  8/0/0, `LICENSE`/`NOTICE` updated for 0.7.0, no `.upgrade-*` residue; on a `--run-as` prefix the
+  process/pid/log/socket remain owned by the run user and non-root `status.sh` rc=0 (W114 recheck).
+  Rollback: `--rollback <backup>` rc=0 `PASS=10 WARN=0 FAIL=0`, VERSION 0.6.3, health 200, verify
+  8/0/0, `LICENSE`/`NOTICE` restored to 0.6.3, process/pid owner is the run user (using the 0.7.0
+  package's `upgrade.sh`), no `.upgrade-*` residue; upgrading again passes (`PASS=18 WARN=3 FAIL=0`).
+  systemd mode: W112 on the 11e4a02 package ran `install-service.sh --supervisor systemd` rc=0, unit
+  active, health 200, verify 8/0/0 (not repeated in W114; the R1 fix did not change the systemd
+  branch). EPERM: root process + non-root `status.sh` → rc=0 and marks "run by another user root";
+  non-root `stop.sh` → rc=4, does not delete the pid, process stays alive; root stop works.
+- R1 (W112 on the 11e4a02 package found P1 R1: with `--run-as` non-root and script start/stop, root
+  running `upgrade`/`rollback`/`start.sh` still started the daemon as root, non-root status falsely
+  reported stopped rc=3, and stop deleted the pid while the process kept running) was fixed in
+  **`58fd17a`**: `start.sh` auto-drops privileges, `upgrade.sh` `svc_start`/`svc_stop` drop privileges
+  by prefix owner, `status`/`stop` distinguish EPERM/ESRCH, and stop without permission returns
+  rc=4 without deleting the pid. W114 rechecked R1-a/b/c and the root regression with the new
+  package (`3ec0c508…`); all passed. Known boundary: after rolling back to 0.6.3 the prefix restores
+  the old 0.6.3 `start.sh`/`status.sh`/`stop.sh`; running the old `bin/start.sh` as root after that
+  rollback starts a root process per the old behavior, while using the 0.7.0 `upgrade.sh` to
+  start/stop/rollback follows the run user. This is recorded in the acceptance report; the old
+  package is not modified.
+- Tests: core **1201 passed / 0 failed** (WSL default user) and **1212 passed / 0 failed** (root,
+  including 4 real tmpfs cases and the root-only R1 real-script cases) at **`58fd17a`**; `node
+  --check public/assets/app.js` passes. Earlier release-preparation measurement (`11e4a02`/`b47f17d`)
+  was 1197/1201. Per-commit history: A batch 987/991; B batch 1024/1028; C batch 1076/1080 at
+  `a67586a`; T4-77 1144/1148; T4-78 1168/1172; W104 fixes 1181/1185 (`bd4481e`); 1197/1201
+  (`b47f17d`/`f4096c1`, T4-79 D1; `11e4a02`, 0.7.0 release preparation) → **1201/1212
+  (`58fd17a`, R1 fix, 0.7.0 final)**.
 - 0.6.3 (2026-12-17) is superseded by 0.7.0.
 
 ## [0.6.3] — 2026-12-17
