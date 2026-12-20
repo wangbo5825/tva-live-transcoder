@@ -4113,6 +4113,122 @@ TV;
         't478 app.js settings, max confirm and chunk viewer wiring'
     );
 
+    // T4-79 D1：带凭据的输入源 URL 在所有只读展示位置统一脱敏，保留 URL/参数结构；无凭据 URL 原样显示。
+    $d1CredSource = 'rtsp://alice:s3cret@127.0.0.1:9554/live?token=abc123&password=pw9';
+    $d1MaskedSource = 'rtsp://***:***@127.0.0.1:9554/live?token=***&password=***';
+    $d1MaskedHtml = 'rtsp://***:***@127.0.0.1:9554/live?token=***&amp;password=***';
+    check(
+        \Streaming\Kernel\RunOutput::sanitizeText($d1CredSource) === $d1MaskedSource
+            && \Streaming\Kernel\RunOutput::sanitizeText('rtsp://127.0.0.1:554/live/plain') === 'rtsp://127.0.0.1:554/live/plain',
+        'd1 sanitize helper reuses shared rules and keeps URL structure'
+    );
+    $d1ListHtml = \Streaming\Http\View::channels(['channels' => [[
+        'name' => 'credch', 'channel_id' => 'cred', 'type' => 'transcode', 'desired' => 'on', 'observed' => 'STOPPED',
+        'enabled' => true, 'digest' => 'd', 'source' => $d1CredSource, 'outputs' => [], 'quality' => null,
+    ]]], $viewCtx);
+    check(
+        !str_contains($d1ListHtml, 's3cret') && !str_contains($d1ListHtml, 'abc123') && !str_contains($d1ListHtml, 'pw9')
+            && str_contains($d1ListHtml, '<span class="source-url" title="' . $d1MaskedHtml . '">' . $d1MaskedHtml . '</span>')
+            && str_contains($d1ListHtml, 'data-search="credch ' . $d1MaskedHtml . '"')
+            && str_contains($d1ListHtml, '127.0.0.1:9554/live'),
+        'd1 channel list masks source in text/title/data-search'
+    );
+    $d1PlainHtml = \Streaming\Http\View::channels(['channels' => [[
+        'name' => 'plainch', 'channel_id' => 'plain', 'type' => 'transcode', 'desired' => 'on', 'observed' => 'STOPPED',
+        'enabled' => false, 'digest' => 'd', 'source' => 'rtsp://127.0.0.1:554/live/plain', 'outputs' => [], 'quality' => null,
+    ]]], $viewCtx);
+    check(
+        str_contains($d1PlainHtml, 'title="rtsp://127.0.0.1:554/live/plain"')
+            && str_contains($d1PlainHtml, 'data-search="plainch rtsp://127.0.0.1:554/live/plain"'),
+        'd1 channel list keeps plain source url unchanged'
+    );
+    $d1DashHtml = \Streaming\Http\View::dashboard([
+        'stats' => ['total' => 1, 'running' => 0, 'degraded' => 0, 'failed' => 0, 'stopped' => 1, 'tasks_running' => 0, 'tasks_total' => 0],
+        'channels' => [['name' => 'credch', 'type' => 'transcode', 'observed' => 'STOPPED', 'desired' => 'off', 'source' => $d1CredSource, 'outputs' => []]],
+        'events' => [], 'alerts' => [],
+    ], $viewCtx);
+    check(
+        !str_contains($d1DashHtml, 's3cret') && !str_contains($d1DashHtml, 'abc123')
+            && str_contains($d1DashHtml, $d1MaskedHtml),
+        'd1 dashboard channel row masks source'
+    );
+    $d1DetailData = [
+        'name' => 'credch', 'tab' => 'overview',
+        'channel' => ['channel_id' => 'cred', 'type' => 'transcode', 'desired_state' => 'on', 'observed_state' => 'STOPPED'],
+        'config' => [
+            'exists' => true, 'digest' => 'd', 'raw' => "#type transcode\n#inputs.0.url {$d1CredSource}\n",
+            'inputs' => [['url' => $d1CredSource, 'protocol' => 'rtsp']], 'outputs' => [],
+        ],
+        'description' => '', 'tasks' => [], 'events' => [], 'runs' => [], 'sources' => [], 'outputs' => [],
+        'logs' => [], 'previews' => [], 'playlist' => ['available' => false], 'plan' => null, 'plan_error' => '',
+    ];
+    $d1DetailHtml = \Streaming\Http\View::channelDetail($d1DetailData, $viewCtx);
+    check(
+        !str_contains($d1DetailHtml, 's3cret') && !str_contains($d1DetailHtml, 'abc123') && !str_contains($d1DetailHtml, 'pw9')
+            && str_contains($d1DetailHtml, '输入 <b class="mono">' . $d1MaskedHtml . '</b>'),
+        'd1 channel detail header masks source'
+    );
+    $d1SourcesData = $d1DetailData;
+    $d1SourcesData['tab'] = 'sources';
+    $d1SourcesData['sources'] = [[
+        'id' => 's1', 'url' => $d1CredSource, 'state' => 'UNKNOWN', 'role' => '主源', 'priority' => 10,
+        'proto' => 'rtsp', 'probe' => '—', 'probe_ms' => null, 'failures' => 0,
+    ]];
+    $d1SourcesHtml = \Streaming\Http\View::channelDetail($d1SourcesData, $viewCtx);
+    check(
+        !str_contains($d1SourcesHtml, 's3cret') && !str_contains($d1SourcesHtml, 'abc123')
+            && str_contains($d1SourcesHtml, '<div class="source-url" title="' . $d1MaskedHtml . '">' . $d1MaskedHtml . '</div>'),
+        'd1 sources tab masks source text and title'
+    );
+    $d1TransData = $d1DetailData;
+    $d1TransData['tab'] = 'transcode';
+    $d1TransData['plan'] = [
+        'kind' => 'service', 'processes' => [[
+            'role' => 'main', 'argv' => ['/usr/bin/ffmpeg', '-i', $d1CredSource, '-f', 'hls'], 'labels' => [],
+        ]], 'warnings' => [], 'meta' => [],
+    ];
+    $d1TransHtml = \Streaming\Http\View::channelDetail($d1TransData, $viewCtx);
+    check(
+        !str_contains($d1TransHtml, 's3cret') && !str_contains($d1TransHtml, 'abc123')
+            && str_contains($d1TransHtml, '-i ' . $d1MaskedHtml . ' -f hls'),
+        'd1 transcode current plan argv masks credentials'
+    );
+    $d1EventData = $d1DetailData;
+    $d1EventData['tab'] = 'events';
+    $d1EventData['events'] = [[
+        'kind' => 'source.switch', 'at' => time(), 'channel' => 'credch',
+        'detail' => 'switched to ' . $d1CredSource,
+    ]];
+    $d1EventsHtml = \Streaming\Http\View::channelDetail($d1EventData, $viewCtx);
+    check(
+        !str_contains($d1EventsHtml, 's3cret') && !str_contains($d1EventsHtml, 'abc123')
+            && str_contains($d1EventsHtml, 'switched to ' . $d1MaskedHtml),
+        'd1 events detail masks credentials'
+    );
+    $d1ServicesHtml = \Streaming\Http\View::services([
+        'services' => [[
+            'id' => 'svc-cred', 'channel' => 'credch', 'output' => 'hls', 'kind' => 'HLS', 'mode' => 'frampp-subpath',
+            'path' => '/live/cred', 'url' => 'https://bob:topsecret@media.example/live/cred/playlist.m3u8?token=tok9',
+            'access' => 'public', 'status' => 'active',
+        ]],
+        'total' => 1, 'active' => 1, 'ports' => 0, 'errors' => 0, 'source' => 'publish.json',
+        'channels' => [['name' => 'credch', 'source' => $d1CredSource, 'outputs' => []]],
+    ], $viewCtx);
+    check(
+        !str_contains($d1ServicesHtml, 'topsecret') && !str_contains($d1ServicesHtml, 'tok9')
+            && !str_contains($d1ServicesHtml, 's3cret') && !str_contains($d1ServicesHtml, 'abc123')
+            && str_contains($d1ServicesHtml, 'https://***:***@media.example/live/cred/playlist.m3u8?token=***'),
+        'd1 services page rows and init data mask credentials'
+    );
+    $d1LegacyHtml = \Streaming\Http\LegacyView::list([[
+        'name' => 'credch', 'type' => 'transcode', 'observed' => 'STOPPED', 'source' => $d1CredSource, 'outputs' => [],
+    ]], '', $viewCtx);
+    check(
+        !str_contains($d1LegacyHtml, 's3cret') && !str_contains($d1LegacyHtml, 'abc123')
+            && str_contains($d1LegacyHtml, $d1MaskedHtml),
+        'd1 legacy channel list masks source'
+    );
+
     // P1-5：旧 outputs[].publish.* 兼容读取；旧 root-compat/live-path 条目兼容映射与 /live/<id>.m3u8 别名。
     $legacyPublishRaw = "#type transcode\n#inputs.0.kind test\n#inputs.0.test.pattern color\n#inputs.0.test.timecode false\n"
         . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n#outputs.0.path {$tmp}/legacy-pub-out\n"
@@ -6349,6 +6465,39 @@ TV;
                 && str_contains($t478BadRunPage['body'], '运行输出'),
             't478 http invalid run_id falls back to latest',
             'status=' . $t478BadRunPage['status']
+        );
+
+        // T4-79 D1 HTTP：带凭据源在频道列表/详情/运行输出/源池/服务访问页面均不出现明文口令/令牌，仅显示 *** 掩码。
+        $d1HttpSource = 'rtsp://alice:s3cret@127.0.0.1:9554/live?token=abc123';
+        $d1HttpMasked = 'rtsp://***:***@127.0.0.1:9554/live?token=***';
+        file_put_contents(
+            $httpRoot . '/config/tvlist/credch.tvlist',
+            "#type transcode\n#inputs.0.url {$d1HttpSource}\n"
+            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+            . '#outputs.0.path ' . $httpRoot . "/var/media/hls-cred\n#outputs.0.segment 2\n"
+        );
+        $t477HttpStore->upsertChannel('credch', 'transcode', 'cred-digest', true);
+        $d1Pages = [
+            'list' => httpRequest('GET', $httpBase . '/admin/channels', [], null, $jar),
+            'detail' => httpRequest('GET', $httpBase . '/admin/channels/credch', [], null, $jar),
+            'outputruns' => httpRequest('GET', $httpBase . '/admin/channels/credch?tab=outputruns', [], null, $jar),
+            'sources' => httpRequest('GET', $httpBase . '/admin/channels/credch?tab=sources', [], null, $jar),
+            'services' => httpRequest('GET', $httpBase . '/admin/services', [], null, $jar),
+        ];
+        foreach ($d1Pages as $d1PageName => $d1PageResp) {
+            check(
+                $d1PageResp['status'] === 200 && !httpBodyLeaksInternal($d1PageResp['body'])
+                    && !str_contains($d1PageResp['body'], 's3cret') && !str_contains($d1PageResp['body'], 'abc123')
+                    && ($d1PageName === 'services' || str_contains($d1PageResp['body'], $d1HttpMasked)),
+                'd1 http ' . $d1PageName . ' page masks source credentials',
+                'status=' . $d1PageResp['status'] . ' body=' . substr($d1PageResp['body'], 0, 200)
+            );
+        }
+        check(
+            str_contains($d1Pages['list']['body'], 'data-search="credch ' . $d1HttpMasked . '"')
+                && str_contains($d1Pages['list']['body'], 'title="' . $d1HttpMasked . '"'),
+            'd1 http channel list data-search and title masked',
+            'body=' . substr($d1Pages['list']['body'], 0, 200)
         );
 
         // T4-50：错误页与响应头不回显技术栈/版本。

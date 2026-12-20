@@ -120,7 +120,7 @@ final class LegacyView
                 . '<td><strong>' . $nameAttr . '</strong></td>'
                 . '<td>' . self::e((string)($channel['type'] ?? '')) . '</td>'
                 . '<td>' . self::e($status) . '</td>'
-                . '<td>' . self::e((string)($channel['source'] ?? '')) . '</td>'
+                . '<td>' . self::e(\Streaming\Kernel\RunOutput::sanitizeText((string)($channel['source'] ?? ''))) . '</td>'
                 . '<td>' . self::e(implode(' / ', $outputText)) . '</td>'
                 . '<td nowrap>'
                 . '<form method="post" action="/legacy/start/' . rawurlencode($name) . '" style="display:inline" data-csrf="1"><input type="hidden" name="_csrf" value="' . self::e($ctx['csrf'] ?? '') . '"><button type="submit">Start</button></form> '

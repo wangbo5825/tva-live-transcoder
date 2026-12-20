@@ -14,6 +14,15 @@ namespace Streaming\Kernel;
 final class RunOutput
 {
     /**
+     * 通用文本脱敏（页面展示等只读场景）：与 argv / 日志 / 快照共用同一套规则
+     * （IncidentRecorder::sanitize），避免出现第二套脱敏口径。
+     */
+    public static function sanitizeText(string $text): string
+    {
+        return IncidentRecorder::sanitize($text);
+    }
+
+    /**
      * @param list<string> $argv
      * @return list<string>
      */

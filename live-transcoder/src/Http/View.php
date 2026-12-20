@@ -15,6 +15,15 @@ final class View
     }
 
     /**
+     * T4-79 D1：只读展示源地址/URL 前统一掩码凭据（复用 RunOutput → IncidentRecorder::sanitize），
+     * 原始值只用于实际运行与可编辑表单的回填/提交。
+     */
+    private static function maskSource(mixed $value): string
+    {
+        return \Streaming\Kernel\RunOutput::sanitizeText((string)$value);
+    }
+
+    /**
      * @param array<string,mixed> $ctx
      */
     /**
@@ -397,8 +406,9 @@ final class View
             $lastEventText = $lastEvent === null
                 ? '—'
                 : self::eventKindLabel((string)($lastEvent['kind'] ?? '')) . ' · ' . self::formatAge((int)($lastEvent['at'] ?? 0));
-            $sourceHtml = '<span class="source-url" title="' . self::e($channel['source']) . '">' . self::e($channel['source'] ?: '—') . '</span>';
-            $rows .= '<tr data-status="' . self::e($key) . '" data-quality="' . self::e((string)($quality['state'] ?? 'none')) . '" data-search="' . self::e(strtolower($name . ' ' . ($channel['source'] ?? ''))) . '">'
+            $maskedSource = self::maskSource($channel['source'] ?? '');
+            $sourceHtml = '<span class="source-url" title="' . self::e($maskedSource) . '">' . self::e($maskedSource ?: '—') . '</span>';
+            $rows .= '<tr data-status="' . self::e($key) . '" data-quality="' . self::e((string)($quality['state'] ?? 'none')) . '" data-search="' . self::e(strtolower($name . ' ' . $maskedSource)) . '">'
                 . '<td><a class="name" href="/channels/' . rawurlencode($name) . '">' . self::e($name) . '</a>'
                 . '<div class="sub">' . ($channelId !== '' ? '#' . self::e($channelId) : '') . '<span class="adv-only">' . ($channelId !== '' ? ' · ' : '') . self::e($type) . '</span>'
                 . (!empty($channel['publish_custom']) ? ' · 自定义输出目录，未通过服务访问提供' : '') . '</div></td>'
@@ -1023,7 +1033,7 @@ final class View
         $sourceSummary = '';
         foreach ((array)($data['config']['inputs'] ?? []) as $cfgInput) {
             if (is_array($cfgInput) && (string)($cfgInput['url'] ?? '') !== '') {
-                $sourceSummary = (string)$cfgInput['url'];
+                $sourceSummary = self::maskSource((string)$cfgInput['url']);
                 break;
             }
         }
@@ -1059,7 +1069,7 @@ final class View
       ' . ($profileSummary !== '' ? '<span>编码配置 <b>' . self::e($profileSummary) . '</b></span>' : '') . '
       ' . ($description !== '' ? '<span>描述 <b>' . self::e($description) . '</b></span>' : '') . '
       ' . (!empty($data['publishExposure']['custom']) ? '<span>自定义输出目录，未通过服务访问提供</span>' : '') . '
-      ' . (!empty($data['publishExposure']['urls'][0]) ? '<span>服务访问 <b>' . self::e((string)$data['publishExposure']['urls'][0]) . '</b>'
+      ' . (!empty($data['publishExposure']['urls'][0]) ? '<span>服务访问 <b>' . self::e(self::maskSource((string)$data['publishExposure']['urls'][0])) . '</b>'
           . (empty($data['publishSettings']['published']) ? '（未发布时 404 属预期，应用并发布后生效）' : '') . '</span>' : '') . '
     </div>
   </div>
@@ -1111,7 +1121,7 @@ final class View
                 . '<td><span class="pill ' . ($level === 'critical' ? 'bad' : 'warn') . '"><span class="dot"></span>' . ($level === 'critical' ? '严重' : '警告') . '</span></td>'
                 . '<td class="mono">' . self::e((string)($alert['rule'] ?? '')) . '</td>'
                 . '<td>' . self::e((string)($alert['target'] ?? '')) . '</td>'
-                . '<td>' . self::e((string)($alert['message'] ?? '')) . '</td>'
+                . '<td>' . self::e(self::maskSource((string)($alert['message'] ?? ''))) . '</td>'
                 . '<td class="num">' . self::e($since > 0 ? date('m-d H:i:s', $since) : '—') . '</td>'
                 . '</tr>';
         }
@@ -1791,7 +1801,7 @@ final class View
                 . '<td><span class="name">' . self::e($service['channel'] ?? '') . '</span><div class="sub">' . self::e($service['output'] ?? '') . '</div></td>'
                 . '<td><span class="pill ' . (($service['kind'] ?? '') === 'DASH' ? 'info' : 'idle') . '">' . self::e($service['kind'] ?? '') . '</span></td>'
                 . '<td>' . self::e($modeLabel((string)($service['mode'] ?? ''))) . '<div class="sub">' . self::e((string)($service['path'] ?? ($service['port'] ?? ''))) . '</div></td>'
-                . '<td><span class="source-url" title="' . self::e($service['url'] ?? '') . '">' . self::e($service['url'] ?? '') . '</span></td>'
+                . '<td><span class="source-url" title="' . self::e(self::maskSource($service['url'] ?? '')) . '">' . self::e(self::maskSource($service['url'] ?? '')) . '</span></td>'
                 . '<td><span class="pill idle">' . self::e((string)($service['access'] ?? '')) . '</span>'
                 . ((string)($service['access'] ?? '') === 'custom'
                     ? '<div class="sub">allow ' . self::e($listText($service['allow'] ?? '')) . ' / deny ' . self::e($listText($service['deny'] ?? '')) . '</div>'
@@ -1812,8 +1822,29 @@ final class View
             $rows = '<tr><td colspan="7"><div class="empty">还没有 HLS/DASH 输出可发布</div></td></tr>';
         }
 
+        // T4-79 D1：嵌在页面里的初始化数据也只放脱敏后的 URL/源地址（前端只用到名称等字段）。
+        $initServices = [];
+        foreach ($services as $initService) {
+            if (!is_array($initService)) {
+                continue;
+            }
+            if (isset($initService['url'])) {
+                $initService['url'] = self::maskSource($initService['url']);
+            }
+            $initServices[] = $initService;
+        }
+        $initChannels = [];
+        foreach ((array)($data['channels'] ?? []) as $initChannel) {
+            if (!is_array($initChannel)) {
+                continue;
+            }
+            if (isset($initChannel['source'])) {
+                $initChannel['source'] = self::maskSource($initChannel['source']);
+            }
+            $initChannels[] = $initChannel;
+        }
         $init = json_encode(
-            ['services' => $services, 'channels' => $data['channels'] ?? []],
+            ['services' => $initServices, 'channels' => $initChannels],
             JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP
         ) ?: '{"services":[],"channels":[]}';
         $source = (string)($data['source'] ?? 'derived');
@@ -1849,7 +1880,7 @@ final class View
                     . '<td class="mono">' . self::e((string)($o['target'] ?? '')) . '</td>'
                     . '<td>' . ($urls === []
                         ? '<span class="pill idle">未暴露</span><div class="sub">自定义输出目录，未通过服务访问提供</div>'
-                        : implode('<br>', array_map(static fn (string $u): string => '<span class="source-url">' . self::e($u) . '</span>', $urls)))
+                        : implode('<br>', array_map(static fn (string $u): string => '<span class="source-url">' . self::e(self::maskSource($u)) . '</span>', $urls)))
                     . '</td></tr>';
             }
         }
@@ -1980,7 +2011,7 @@ final class View
                 . '<div class="k">类型</div><div class="v">' . self::e(self::typeLabel((string)($plan['kind'] ?? ''))) . '</div>'
                 . '<div class="k">进程</div><div class="v">' . count($plan['processes'] ?? []) . '</div>'
                 . '</div>'
-            : '<div class="inline-note warn">' . self::e((string)($data['plan_error'] ?? '无法生成计划')) . '</div>';
+            : '<div class="inline-note warn">' . self::e(self::maskSource((string)($data['plan_error'] ?? '无法生成计划'))) . '</div>';
 
         return '
 <div class="stat-row">
@@ -2174,7 +2205,7 @@ final class View
 
         $warnings = '';
         foreach (($plan['warnings'] ?? []) as $warning) {
-            $warnings .= '<div class="inline-note warn">' . self::e(($warning['code'] ?? 'warning') . ': ' . ($warning['message'] ?? json_encode($warning, JSON_UNESCAPED_UNICODE))) . '</div>';
+            $warnings .= '<div class="inline-note warn">' . self::e(self::maskSource(($warning['code'] ?? 'warning') . ': ' . ($warning['message'] ?? json_encode($warning, JSON_UNESCAPED_UNICODE)))) . '</div>';
         }
 
         $processSummary = '';
@@ -2184,12 +2215,12 @@ final class View
             $command = is_array($process[ApiKeys::ARGV] ?? null) ? $process[ApiKeys::ARGV] : [];
             $processSummary .= '<span class="chip">' . self::e($role !== '' ? $role : '进程 ' . ($index + 1)) . '</span>';
             $processDiag .= '<div class="source-item"><div class="source-main">'
-                . '<div class="source-url">[' . self::e($role) . '] ' . self::e(implode(' ', array_map('strval', $command))) . '</div>'
+                . '<div class="source-url">[' . self::e($role) . '] ' . self::e(implode(' ', array_map(static fn ($arg): string => self::maskSource($arg), $command))) . '</div>'
                 . '<div class="source-meta">labels: ' . self::e(json_encode($process['labels'] ?? [], JSON_UNESCAPED_UNICODE)) . '</div>'
                 . '</div></div>';
         }
         if ($processSummary === '') {
-            $processSummary = '<div class="empty">' . self::e((string)($data['plan_error'] ?? '无法生成计划')) . '</div>';
+            $processSummary = '<div class="empty">' . self::e(self::maskSource((string)($data['plan_error'] ?? '无法生成计划'))) . '</div>';
         }
         $diagBlock = $processDiag !== ''
             ? '<details class="diag"><summary>诊断信息（进程 argv / labels）</summary><div class="diag-body">' . $processDiag . '</div></details>'
@@ -2239,7 +2270,7 @@ final class View
             $rows .= '<div class="source-item">'
                 . '<span class="pill ' . ($source['state'] === 'HEALTHY' ? 'ok' : 'idle') . '"><span class="dot"></span>' . self::e($source['state']) . '</span>'
                 . '<div class="source-main">'
-                . '<div class="source-url" title="' . self::e($source['url']) . '">' . self::e($source['url']) . '</div>'
+                . '<div class="source-url" title="' . self::e(self::maskSource($source['url'])) . '">' . self::e(self::maskSource($source['url'])) . '</div>'
                 . '<div class="source-meta">' . self::e($source['id'] . ' · ' . $source['role'] . ' · 优先级 ' . $source['priority'] . ' · ' . $source['proto']) . '</div>'
                 . '<div class="source-meta">探测 ' . self::e($source['probe']) . ' · 耗时 ' . self::e($source['probe_ms'] === null ? '—' : $source['probe_ms'] . 'ms') . ' · 失败 ' . (int)$source['failures'] . ' 次</div>'
                 . '</div></div>';
@@ -2273,12 +2304,12 @@ final class View
                 . '<div class="source-meta">转码进程</div>'
                 . '</div></div>';
             $diag .= '<div class="source-item"><div class="source-main">'
-                . '<div class="source-url">[' . self::e($role) . '] ' . self::e(implode(' ', array_map('strval', $command))) . '</div>'
+                . '<div class="source-url">[' . self::e($role) . '] ' . self::e(implode(' ', array_map(static fn ($arg): string => self::maskSource($arg), $command))) . '</div>'
                 . '<div class="source-meta">labels: ' . self::e(json_encode($process['labels'] ?? [], JSON_UNESCAPED_UNICODE)) . '</div>'
                 . '</div></div>';
         }
         if ($rows === '') {
-            $rows = '<div class="empty">' . self::e((string)($data['plan_error'] ?? '无法生成计划')) . '</div>';
+            $rows = '<div class="empty">' . self::e(self::maskSource((string)($data['plan_error'] ?? '无法生成计划'))) . '</div>';
         }
         $diagBlock = $diag !== ''
             ? '<span id="plan-diag"></span><details class="diag"><summary>诊断信息 · 当前计划指令（下一步启动使用，不是已运行的指令）</summary>'
@@ -2903,7 +2934,7 @@ final class View
         return '<tr>'
             . '<td><a class="name" href="/channels/' . rawurlencode($name) . '">' . self::e($name) . '</a><div class="sub">' . self::e($channel['type']) . '</div></td>'
             . '<td>' . self::statePill((string)$channel['observed']) . '</td>'
-            . '<td><span class="source-url" title="' . self::e($channel['source']) . '">' . self::e($channel['source'] ?: '—') . '</span></td>'
+            . '<td><span class="source-url" title="' . self::e(self::maskSource($channel['source'])) . '">' . self::e(self::maskSource($channel['source']) ?: '—') . '</span></td>'
             . '<td>' . self::e($outputs ?: '—') . '</td>'
             . '<td class="right"><a class="btn btn-sm" href="/channels/' . rawurlencode($name) . '">详情</a></td>'
             . '</tr>';
@@ -2949,7 +2980,7 @@ final class View
                 ? 'bad'
                 : (str_contains($kind, 'degraded') || str_contains($kind, 'stall') || str_contains($kind, 'high') ? 'warn' : 'idle');
             $levelText = $level === 'bad' ? '严重' : ($level === 'warn' ? '警告' : '信息');
-            $detail = (string)($event['detail'] ?? ($event['reason'] ?? ''));
+            $detail = self::maskSource((string)($event['detail'] ?? ($event['reason'] ?? '')));
             // 技术性明细（digest= / archive= / used= / restart with new digest 等）不进页面，只留可读原因。
             if (preg_match('/^[a-z_]+=/i', $detail) === 1 || stripos($detail, 'digest') !== false) {
                 $detail = '';
