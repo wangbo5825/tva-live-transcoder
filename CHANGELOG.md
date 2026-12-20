@@ -10,7 +10,8 @@ Fast channel setup, simple/advanced console mode, channel detail basic view and 
 (T4-85/86/89/90/91, `a245f77`); memory-first output storage, tmpfs detection/prepare, stricter
 cleanup and HLS options (T4-80~T4-84, `2fef0f9`); service-access mapping and default-output follow
 (T4-87/88/98, `b373412`/`6726dbf`/`d6814de`/`a67586a`); run output backend and UI (T4-77/T4-78,
-`e1b1411`/`b4aa621`); release-retest fixes (`bd4481e`) and executable-bit fix (`b81eb2e`).
+`e1b1411`/`b4aa621`) with real-site acceptance (T4-79, W109, `b47f17d`); release-retest fixes (`bd4481e`)
+and executable-bit fix (`b81eb2e`).
 **Not included in the 0.6.3 package; VERSION is still 0.6.3 and 0.7.0 has not been built or
 released.**
 
@@ -133,8 +134,8 @@ released.**
   instances" (command), "Logs" (full output) and event rows open the same data; the transcode
   diagnostic fold labels the current planned command as "used by the next start". `app.js` handles
   boolean settings and chunked output viewing. Tests at this commit: WSL 1168 passed / 0 failed,
-  root 1172 / 0; `node --check` passes. Real page walk-through has no browser-click pass yet
-  (T4-79 pending).
+  root 1172 / 0; `node --check` passes. Real-site acceptance and browser-click walk-through
+  (T4-79) passed in W109 on `b47f17d` (see Fixed below).
 ### Fixed
 
 - **C batch real-site fixes (W92, `a67586a`).** The dedicated stream-port fragment now validates
@@ -143,6 +144,25 @@ released.**
   `respond 404` so unmatched paths do not return an empty 200; prefix overlap validation now also
   rejects an extra prefix that is a parent of the default path (e.g. default `/a/b` plus `/a`).
   These fixes were included in the W105 real-site acceptance (`bd4481e`) and T4-88/T4-98 passed.
+- **Credential display in read-only views (T4-79 D1, `b47f17d`).** Input source URLs with
+  credentials now render masked in every read-only view: channel list text/title/`data-search`,
+  overview compact rows, detail header, input sources tab, services page and embedded
+  `publish-init` JSON, events/plan errors/alerts, transcode and config diagnostic argv, source
+  pool URLs, and legacy-mode list. `RunOutput::sanitizeText` reuses `IncidentRecorder::sanitize`;
+  the masked URL keeps its structure (e.g. `rtsp://***:***@host/path?token=***`). Editable forms
+  (create/edit page, configuration tab quick edit and raw config textarea, legacy edit form) and
+  backend API semantics are unchanged and still echo/return raw values by design; raw instance
+  logs on disk keep the original text for local analysis. Tests on `b47f17d`: WSL core
+  **1197 passed / 0 failed** (default user) and **1201 passed / 0 failed** (root, including 4 real
+  tmpfs cases); `node --check public/assets/app.js` passes.
+- **Run output acceptance and browser walk-through (T4-79, W109, `b47f17d`).** Verified on
+  2026-12-20 in a clean worktree `b47f17d` with an independent real FrankenPHP site
+  (18791/18792), real daemon/ffmpeg output and Windows headless Edge 159 real clicks: advanced
+  "Run output" tab, run switching, full command and copy, chunked full output and download,
+  output-record settings and inherit restore, max-recording (full + `trace`), abnormal-exit reason
+  panel and quick entries, simple-mode "Advanced information" access, legacy/real-site scans, and
+  the D1 credential-display fix; no new defects. Evidence: W109 report
+  `t4-79-d1-retest.md` (T4-79 now verified on real site, `b47f17d`).
 - **C batch retest fixes (W103/W104, `bd4481e`).** Preserving and re-applying settings mappings
   after saving/deleting/apply of single publish entries (R1); finalize now renders rules with the same
   entries as the deferred sync so `cleanupRules` no longer deletes rules still referenced by the
@@ -153,7 +173,7 @@ released.**
   `spec_hash` changes (P1-4b); legacy `outputs[].publish.*` is readable and `/live/<id>.m3u8`
   aliases plus old `root-compat`/`live-path` entries are mapped while `dedicated-port` keeps its old
   semantics (P1-5). Tests: WSL 1181 passed / 0 failed, root 1185 / 0; real WSL FrankenPHP verified
-  R1/R2/R3 and the legacy alias; browser-click walk-through remains T4-79.
+  R1/R2/R3 and the legacy alias; browser-click walk-through (T4-79) was completed later in W109.
 - **Executable bits for `bin/` in git (`b81eb2e`).** `transcoderd`, `tva-plugin`,
   `tva-publish-finalize`, `tva-sprite` and `tvatask` are tracked as `100755`, fixing a clean
   checkout/package install smoke failure where `bin/tvatask` lacked execute permission; the W105
@@ -162,16 +182,17 @@ released.**
   `ControlServer` used `preg_split('/\R/')`, which in non-UTF-8 mode treats byte 0x85 inside Chinese
   text as a line break; a Chinese description could split into a bogus input line and break the plan.
   Splitting now uses explicit `\r\n|\n|\r`.
-- Release verification for this unreleased batch: current main (`bd4481e`) has WSL core **1181
-  passed / 0 failed** (default user) and **1185 passed / 0 failed** (root, including 4 real tmpfs
-  cases); `node --check public/assets/app.js` passes (Chief ran these). Per-commit history: A batch
-  987/991; B batch 1024/1028; C batch 1076/1080 at `a67586a`; T4-77 1144/1148; T4-78 1168/1172;
-  W104 fixes 1181/1185. The 0.6.3 package does not contain these changes; VERSION remains 0.6.3 and
-  0.7.0 is not built or released. **C batch (T4-87/88/98) real-site acceptance passed in W105
-  (2026-12-20, clean worktree `bd4481e`, independent real FrankenPHP site 18791 and stream port
-  18792); T4-88 and T4-98 are verified (real site, W105).** T4-77 and T4-78 are implemented
-  (unreleased); T4-79 full acceptance/browser click-through is still pending (real-page smoke passed
-  in W105).
+- Release verification for this unreleased batch: current main (`b47f17d`) has WSL core **1197
+  passed / 0 failed** (default user) and **1201 passed / 0 failed** (root, including 4 real tmpfs
+  cases); `node --check public/assets/app.js` passes. Per-commit history: A batch 987/991; B batch
+  1024/1028; C batch 1076/1080 at `a67586a`; T4-77 1144/1148; T4-78 1168/1172; W104 fixes
+  1181/1185 (`bd4481e`) → 1197 (b47f17d, T4-79 D1 credential-display fix; root 1201). The 0.6.3
+  package does not contain these changes; VERSION remains 0.6.3 and 0.7.0 is not built or released.
+  **C batch (T4-87/88/98) real-site acceptance passed in W105 (2026-12-20, clean worktree
+  `bd4481e`, independent real FrankenPHP site 18791 and stream port 18792); T4-88 and T4-98 are
+  verified (real site, W105).** T4-77 and T4-78 are implemented (unreleased); T4-79 is verified
+  (real site, W109, 2026-12-20, clean worktree `b47f17d`, independent real site 18791/18792,
+  real daemon/ffmpeg and headless Edge 159 browser clicks), including the D1 credential-display fix.
   Known limits: `storage.tmpfs.serviceRoot`, `preferMount`, `memorySweepSeconds` and
   `memoryHotInterval` are config/environment settings only (not editable on the runtime settings
   page yet); old channel-level `storage.type=tmpfs` keeps its 0.6.2 directory/validation behavior;
