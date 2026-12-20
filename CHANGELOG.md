@@ -6,14 +6,15 @@ release notes — not in the README.
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-20
+
 Fast channel setup, simple/advanced console mode, channel detail basic view and update history
 (T4-85/86/89/90/91, `a245f77`); memory-first output storage, tmpfs detection/prepare, stricter
 cleanup and HLS options (T4-80~T4-84, `2fef0f9`); service-access mapping and default-output follow
 (T4-87/88/98, `b373412`/`6726dbf`/`d6814de`/`a67586a`); run output backend and UI (T4-77/T4-78,
 `e1b1411`/`b4aa621`) with real-site acceptance (T4-79, W109, `b47f17d`); release-retest fixes (`bd4481e`)
-and executable-bit fix (`b81eb2e`).
-**Not included in the 0.6.3 package; VERSION is still 0.6.3 and 0.7.0 has not been built or
-released.**
+and executable-bit fix (`b81eb2e`). A+B+C+D are all included in the 0.7.0 package; 0.6.3 (2026-12-17)
+is superseded by 0.7.0.
 
 ### Added
 
@@ -21,8 +22,10 @@ released.**
   payload (`name`, optional `channel_id`, one input URL, optional `profile`, optional `description`
   up to 200 characters) and fills a standard tvlist: `transcode` plugin, one HLS output, segment 2s,
   list 6, `hls.initTime` 1s, `enabled=false`, no automatic publish, preview/quality/restart/hooks/source
-  pool off or empty. Output storage still uses the 0.6.2 disk default (`deleteThreshold` 3) until
-  T4-81 lands. The same validation, dry-run and preflight chain is used; a fatal preflight does not
+  pool off or empty. Output storage uses the final T4-81 behavior: memory-first when a recommended
+  tmpfs is available (quota `min(1GiB, free×50%)`, floor `min(16MiB, free×80%)`, `storage.maxAge`
+  10m, `deleteThreshold` 1); without tmpfs or with `storageMode: "disk"` it uses disk
+  `<media>/hls/<id>` (`deleteThreshold` 3). The same validation, dry-run and preflight chain is used; a fatal preflight does not
   create the channel. `PATCH /api/v1/channels/{name}/basic` (with `if_digest`) changes only input
   URL, encoding profile and description; other tvlist lines are preserved, and a description-only
   change leaves the digest unchanged and does not restart the channel. Channel list/detail return
@@ -182,15 +185,15 @@ released.**
   `ControlServer` used `preg_split('/\R/')`, which in non-UTF-8 mode treats byte 0x85 inside Chinese
   text as a line break; a Chinese description could split into a bogus input line and break the plan.
   Splitting now uses explicit `\r\n|\n|\r`.
-- Release verification for this unreleased batch: current main (`b47f17d`) has WSL core **1197
+- Release verification for 0.7.0: current main (`b47f17d` code, docs `f4096c1`) has WSL core **1197
   passed / 0 failed** (default user) and **1201 passed / 0 failed** (root, including 4 real tmpfs
   cases); `node --check public/assets/app.js` passes. Per-commit history: A batch 987/991; B batch
   1024/1028; C batch 1076/1080 at `a67586a`; T4-77 1144/1148; T4-78 1168/1172; W104 fixes
-  1181/1185 (`bd4481e`) → 1197 (b47f17d, T4-79 D1 credential-display fix; root 1201). The 0.6.3
-  package does not contain these changes; VERSION remains 0.6.3 and 0.7.0 is not built or released.
+  1181/1185 (`bd4481e`) → 1197 (`b47f17d`, T4-79 D1 credential-display fix; root 1201). The 0.6.3
+  package does not contain these changes and is superseded by 0.7.0.
   **C batch (T4-87/88/98) real-site acceptance passed in W105 (2026-12-20, clean worktree
   `bd4481e`, independent real FrankenPHP site 18791 and stream port 18792); T4-88 and T4-98 are
-  verified (real site, W105).** T4-77 and T4-78 are implemented (unreleased); T4-79 is verified
+  verified (real site, W105).** T4-77 and T4-78 are released in 0.7.0; T4-79 is verified
   (real site, W109, 2026-12-20, clean worktree `b47f17d`, independent real site 18791/18792,
   real daemon/ffmpeg and headless Edge 159 browser clicks), including the D1 credential-display fix.
   Known limits: `storage.tmpfs.serviceRoot`, `preferMount`, `memorySweepSeconds` and
@@ -201,8 +204,23 @@ released.**
   (old entries remain); new mapping entries default to `intranet` (matching old entries keep their
   access); old channels without `pathMode` are not migrated; `storageMode:"disk"` fallback uses a
   custom directory; `service_access` covers HLS/DASH outputs only; the dedicated-stream fragment
-  path must be imported by the Caddyfile (real-site check pending); old per-entry publishes do not
+  path is imported by the Caddyfile (verified in W105); old per-entry publishes do not
   update `mapping_state`.
+
+### Package
+
+- `live-transcoder-0.7.0-linux-x86_64.tar.gz` — 〔待 Chief 回填〕 bytes, 〔待 Chief 回填〕 entries,
+  sha256 `〔待 Chief 回填〕`, tag `v0.7.0`. `MANIFEST` reports `edition: standard`,
+  `files: 〔待 Chief 回填〕`.
+- The package includes `LICENSE` (Apache License 2.0) and `NOTICE`, and the installer deploys both
+  into the installation prefix. It contains no `plugins/`, no `maintain/`, and no
+  `*.pem` / `*.key` / `*.tpkg` files.
+- Release verification: 〔待 Chief 回填〕 (fresh install without systemd → `start.sh` → `/health` 200;
+  0.6.3 → 0.7.0 upgrade; rollback).
+- Tests: core **1197 passed / 0 failed** (WSL default user) and **1201 passed / 0 failed** (root,
+  including 4 real tmpfs cases); `node --check public/assets/app.js` passes. These are the
+  measurement on `b47f17d`/`f4096c1`; if the release commit rerun differs, Chief will correct it.
+- 0.6.3 (2026-12-17) is superseded by 0.7.0.
 
 ## [0.6.3] — 2026-12-17
 

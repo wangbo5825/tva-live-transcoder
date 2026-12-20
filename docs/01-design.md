@@ -161,7 +161,7 @@
 | 发布 | `publish.apply_failed` | 回滚旧规则，保留错误 |
 
 - 所有错误必须落事件或日志，禁止只返回空响应。
-- 对外响应不含堆栈、绝对路径、SQL/表名、组件版本；管理端错误页只给原因与错误码，详细信息只进日志。**唯一例外**：高级模式「运行输出」诊断接口/视图可返回并显示本次运行的服务器日志文件位置（T4-77/T4-78 已实现，未发版 `e1b1411`/`b4aa621`）。
+- 对外响应不含堆栈、绝对路径、SQL/表名、组件版本；管理端错误页只给原因与错误码，详细信息只进日志。**唯一例外**：高级模式「运行输出」诊断接口/视图可返回并显示本次运行的服务器日志文件位置（T4-77/T4-78 已发布（0.7.0，`e1b1411`/`b4aa621`）。
 - 可重试错误带 `retryable=true` 与建议等待时间；不可重试错误带修复建议。
 - HTTP 状态码只表达协议语义，具体原因在 `code` 与事件中。
 
@@ -475,7 +475,7 @@ legacy 别名 `hls/timeshift/streampush` 映射到 `transcode` 的不同默认�
 - 极简模式生成的仍是标准 tvlist（`#type hls`，映射到 transcode）；切到“高级模式”可继续用完整向导编辑，不丢配置。
 - 极简模式不是新插件，只是同一插件的字段裁剪；计划、预检、运行时行为与完整模式一致。
 
-#### 2.6.3 简单服务模式与频道详情基本视图（重新设计，已实现（未发版），`a245f77`；T4-89~T4-91）
+#### 2.6.3 简单服务模式与频道详情基本视图（重新设计，已发布（0.7.0），`a245f77`；T4-89~T4-91）
 
 **1. 界面模式**：提供 **简单模式（默认）** 与 **高级模式**，只影响界面呈现，不改变后端、配置、校验与运行行为；可随时切换、不丢配置；切换偏好由浏览器记住（可设默认）。
 
@@ -492,18 +492,18 @@ legacy 别名 `hls/timeshift/streampush` 映射到 `transcode` 的不同默认�
 | 更新情况 | 最近一次更新时刻、距今毫秒、预计间隔（实际切片时长）、状态 `normal/slow/bad/stalled/unknown`（倍数口径与质量分级一致：≥1× 偏慢、≥2× 异常、≥3× 严重）；停止/暂停/断流合成明确状态 | 最近更新时刻（切片/列表 mtime 或观测）、实际切片时长、运行状态 |
 | 更新历史记录 | 最近 N 条：时间、类型（切片更新/播放列表更新/异常/重启/清理/暂停与恢复/源切换）、最新切片序号、更新间隔或耗时、缓存大小、状态、备注；异常行可关联事件/退出原因 | 新增轻量历史表 `stream_update_history`（见下） |
 
-**3. 更新历史采集与保留（已实现（未发版），`a245f77`；T4-90）**：
+**3. 更新历史采集与保留（已发布（0.7.0），`a245f77`；T4-90）**：
 - 表 `stream_update_history`（新增，轻量）：`id, channel, at, kind(sample|segment|playlist|anomaly|restart|cleanup|pause|resume|source.switch), latest_seq, playlist_entries, actual_segment_duration, update_age_ms, cache_bytes, status(normal|slow|bad|stalled|unknown), note`。
 - 采集：检测到切片/播放列表更新（序号或 mtime 变化）写一条并按同一次更新合并去重；停更/异常按 **10 秒**采样写一条（带状态）；重启、清理、暂停/恢复、切源各写一条带备注。
 - 保留：每频道 **最近 24 小时且最多 500 条**（先到先删），随 `cleanup.segments`/`cleanup.cold` 周期清理；跨频道互不影响。
 - 性能：写入走守护进程批量/小事务；详情读取按频道索引 `channel+at`；不阻塞主循环；历史接口分页。
 
-**4. 接口（已实现（未发版），`a245f77`）**：
+**4. 接口（已发布（0.7.0），`a245f77`）**：
 - `GET /api/v1/channels/{name}/service-summary`：返回 `{status, slices, cache, update}`（供详情基本视图与列表刷新一次取齐；`slices`、`cache`、`update` 字段见上表；无数据为 `null`/`unknown`）。
 - `GET /api/v1/channels/{name}/update-history?limit=&since=&kind=`：分页/按类型筛选，返回 `{items, retainedSince}`。
 - 原有 `/health`、`/quality`、`/events`、`/logs`、`/runs`、`/plan` 与诊断接口保持不变，简单模式折叠展示、高级模式完整展示。
 
-#### 2.6.4 快速配置与高级配置（重新设计，已实现（未发版），`a245f77`；T4-85~T4-86）
+#### 2.6.4 快速配置与高级配置（重新设计，已发布（0.7.0），`a245f77`；T4-85~T4-86）
 
 - 新建频道默认走**快速配置**：仅 5 项——**频道名**、**频道 ID**（自动生成/手填/重新生成，创建后不可变）、**输入地址**（一个主源 URL，自动识别协议）、**编码配置**（默认单码率 CPU HLS 或已有编码参数）、**描述**（可选，≤200 字）。其余字段由服务端补默认值生成完整配置，仍落标准 tvlist。
 - **快速配置补全的默认值**：插件 `transcode`；1 个 HLS 主输出（编码参数=所选/默认；**输出存储按 T4-81 内存盘优先，B 批已实现（`2fef0f9`）：有推荐 tmpfs 时 memory，配额 `min(1GiB, 可用×50%)`（下限 `min(16MiB, 可用×80%)`）、`storage.maxAge 10m`、`deleteThreshold 1`；无 tmpfs 或 `storageMode:"disk"` 时磁盘 `<media>/hls/<channelId>`、`deleteThreshold 3`；**C 批 T4-87 起默认输出目录跟随服务访问缺省根（`publish.root=auto` 时即上述内存优先/磁盘默认；`publish.root` 显式内存盘或其他目录时输出落在该根下 `<channelId>/`），以服务访问设置优先**；切片 2s、列表 6、`hls.initTime` 1s）；`enabled=false`（默认停用）；不自动发布（未发布，发布后生效）；预览图/质量检查/定期重启/钩子/源池/多输入/访问策略均默认关/空。
@@ -511,7 +511,7 @@ legacy 别名 `hls/timeshift/streampush` 映射到 `transcode` 的不同默认�
 - **高级配置**：原完整步骤式表单保留为高级配置；从快速配置「展开高级配置」带入已填 5 项。编辑时详情顶部快速修改只作用于基础字段（输入地址/编码配置/描述；频道名与 ID 不可改），**不重置高级配置**；改地址/编码配置触发滚动重启，改描述不触发。
 - **描述字段**：新增 `#description`（可选，≤200 字，仅展示与备注），不参与计划与配置摘要判定（变更不触发重启）；随频道详情/列表返回，不进入其它正式页面文案。
 - **兼容**：原「插件类型 `hls` 的极简模式」仅作高级配置内的兼容入口；已有频道/旧 tvlist 不改动；新建默认入口改为快速配置。
-- **API（已实现（未发版），`a245f77`）**：`POST /api/v1/channels` 支持快速载荷（`name` 必填；`channel_id?`、`inputs[0].url`、`profile?`、`description?`，其余省略取默认）；`PATCH /api/v1/channels/{name}/basic`（`inputUrl`/`profile`/`description` + `if_digest`，只更新基础字段、其余原样保留，返回新 `digest`）；`GET /api/v1/channels/{name}`、`/api/v1/channels` 返回 `description`。
+- **API（已发布（0.7.0），`a245f77`）**：`POST /api/v1/channels` 支持快速载荷（`name` 必填；`channel_id?`、`inputs[0].url`、`profile?`、`description?`，其余省略取默认）；`PATCH /api/v1/channels/{name}/basic`（`inputUrl`/`profile`/`description` + `if_digest`，只更新基础字段、其余原样保留，返回新 `digest`）；`GET /api/v1/channels/{name}`、`/api/v1/channels` 返回 `description`。
 
 ### 2.7 ffmpeg 能力模型与多输出
 
@@ -597,7 +597,7 @@ legacy 别名 `hls/timeshift/streampush` 映射到 `transcode` 的不同默认�
 | `kind` | hls/dash/flv/rtmp/srt/udp-ts/file/image2 |
 | `master` / `rendition` | HLS ABR：`master=true` 的输出生成 master playlist；子档输出用 `rendition=<ladder名>` 挂到主输出 |
 | `target` | 按 kind 决定：HLS/DASH 目录（默认取服务访问路径）、推流 URL、文件路径、image2 目录/模板 |
-| `storage` | **已实现（未发版），`2fef0f9`（T4-81，见 2.7.12）**：HLS/DASH 输出存储选择 `mode=memory|disk`（内存盘推荐/默认）、`mount`、`root`；旧配置缺省 `disk` 兼容 |
+| `storage` | **已发布（0.7.0），`2fef0f9`（T4-81，见 2.7.12）**：HLS/DASH 输出存储选择 `mode=memory|disk`（内存盘推荐/默认）、`mount`、`root`；旧配置缺省 `disk` 兼容 |
 | `container` | ffmpeg `-f` 复用器；可填任意可用值（hls/dash/flv/mpegts/mp4/matroska/image2…） |
 | `profile` | 引用命名编码参数；为空则使用频道默认参数 |
 | `rendition` | ABR 档位选择：`all` 或某个 `abr.ladder[].name`；非 ABR 输出留空 |
@@ -939,11 +939,11 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 - 优先分析本地产物，默认不二次拉源，避免与主转码争抢带宽；日志检查使用当前实例日志/完整输出（依赖 T4-77 记录设置），未开启完整输出时只按现有级别判断并提示不完整。
 - 结果写入 `quality_samples`（含新检查项、漂移指标与阈值），并可触发告警；**质量触发重启是可选项**：`quality.action` 默认仅告警（`alert`），显式设为 `restart` 时才按策略触发滚动重启（见 3.15），不得静默修改配置。
 
-#### 2.7.12 输出存储配置与内存盘优先（重新设计，已实现（未发版），`2fef0f9`；T4-80~T4-84）
+#### 2.7.12 输出存储配置与内存盘优先（重新设计，已发布（0.7.0），`2fef0f9`；T4-80~T4-84）
 
-0.6.2 已实现频道级 `storage.type=disk|tmpfs` 与 `storage.root/maxBytes/maxAge`（T4-46）；本设计把**内存盘**提升为 HLS/DASH 输出的**推荐默认**，补齐系统 tmpfs 探测、服务子目录初始化与更严格的清理。**B 批已实现（未发版，`2fef0f9`；WSL 1024 / root 1028，Chief 实跑）**；0.6.3 包内仍是 0.6.2 行为；以下保留设计口径并标注实现细节与限制。
+0.6.2 已实现频道级 `storage.type=disk|tmpfs` 与 `storage.root/maxBytes/maxAge`（T4-46）；本设计把**内存盘**提升为 HLS/DASH 输出的**推荐默认**，补齐系统 tmpfs 探测、服务子目录初始化与更严格的清理。**B 批已发布（0.7.0，`2fef0f9`；WSL 1024 / root 1028，Chief 实跑）**；0.6.3 包内仍是 0.6.2 行为；以下保留设计口径并标注实现细节与限制。
 
-**实现（未发版）补充**：输出级 `storage.mode/mount/root`、tmpfs 探测与 `serviceRoot` 目录（保存时 `storage.tmpfs.prepared`，启动复检/重建，挂载丢失 FAILED `storage.tmpfs.unavailable`，停止清空/重启保留/删除移除）、配额 ≤80% 与 422 错误码、`preview.path`（默认 `<paths.media>/preview/<channelId>`，tmpfs 预览 retention ≤30m 或 off，越限 422 `preview.retention.too_long_for_tmpfs`）、内存 `deleteThreshold` 1、`storage.memorySweepSeconds=15`、`storage.memoryHotInterval=1`、`hls.flags`（默认 `temp_file`+`independent_segments`，可选 `program_date_time`，逗号/空格分隔字符串，拒绝项 422 `hls.flag.unsupported`）、新增 `tasks.preview_dir` 列与 `POST /api/v1/system/tmpfs/cleanup`。**快速创建默认**：有推荐 tmpfs 时写 memory、配额 `min(1GiB, 可用×50%)`（下限 `min(16MiB, 可用×80%)`）、`storage.maxAge 10m`、`deleteThreshold 1`；无 tmpfs 或 `storageMode:"disk"` 时磁盘 `<media>/hls/<id>`、`deleteThreshold 3`；**C 批 T4-87 起：默认输出目录跟随服务访问缺省根**（`publish.root=auto` 时即上述默认，显式根时输出落在该根 `<channelId>/`；高级配置/编辑可覆盖并显示归属与类型）。**限制**：`storage.tmpfs.serviceRoot/preferMount/memorySweepSeconds/memoryHotInterval` 本轮仅 config/env 可改（运行设置页可编辑未实现）；旧频道级 `storage.type=tmpfs` 兼容映射 memory 并沿用 0.6.2 目录与校验，不强制探测/80%；WSL 额外列出 `/run/shm`、`/mnt/wsl`、`/mnt/wslg` 等其他可写 tmpfs。
+**实现（0.7.0 已发布）补充**：输出级 `storage.mode/mount/root`、tmpfs 探测与 `serviceRoot` 目录（保存时 `storage.tmpfs.prepared`，启动复检/重建，挂载丢失 FAILED `storage.tmpfs.unavailable`，停止清空/重启保留/删除移除）、配额 ≤80% 与 422 错误码、`preview.path`（默认 `<paths.media>/preview/<channelId>`，tmpfs 预览 retention ≤30m 或 off，越限 422 `preview.retention.too_long_for_tmpfs`）、内存 `deleteThreshold` 1、`storage.memorySweepSeconds=15`、`storage.memoryHotInterval=1`、`hls.flags`（默认 `temp_file`+`independent_segments`，可选 `program_date_time`，逗号/空格分隔字符串，拒绝项 422 `hls.flag.unsupported`）、新增 `tasks.preview_dir` 列与 `POST /api/v1/system/tmpfs/cleanup`。**快速创建默认**：有推荐 tmpfs 时写 memory、配额 `min(1GiB, 可用×50%)`（下限 `min(16MiB, 可用×80%)`）、`storage.maxAge 10m`、`deleteThreshold 1`；无 tmpfs 或 `storageMode:"disk"` 时磁盘 `<media>/hls/<id>`、`deleteThreshold 3`；**C 批 T4-87 起：默认输出目录跟随服务访问缺省根**（`publish.root=auto` 时即上述默认，显式根时输出落在该根 `<channelId>/`；高级配置/编辑可覆盖并显示归属与类型）。**限制**：`storage.tmpfs.serviceRoot/preferMount/memorySweepSeconds/memoryHotInterval` 本轮仅 config/env 可改（运行设置页可编辑未实现）；旧频道级 `storage.type=tmpfs` 兼容映射 memory 并沿用 0.6.2 目录与校验，不强制探测/80%；WSL 额外列出 `/run/shm`、`/mnt/wsl`、`/mnt/wslg` 等其他可写 tmpfs。
 
 **1. 配置模型（输出级，兼容 0.6.2）**
 
@@ -1066,7 +1066,7 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 ```
 
 - 发布入口必须完整配置：模式 + 根路径（`/` 或可配置前缀，如 `/live`）+ 可选端口；路径唯一、规范化，禁止 `..` 与 symlink 逃逸。
-- 发布根目录可位于磁盘或 tmpfs；支持 `/dev/shm/live` 或 `/dev/shm` 下其他子目录（允许用符号链接指向内存盘）。**已实现（未发版，`2fef0f9`；T4-80~T4-84，见 2.7.12）**：存储选择归输出级/服务根映射（内存盘为 HLS/DASH 推荐默认，自动探测系统 tmpfs + 初始化服务子目录）；本处 `publish.storage.*` 示例仅兼容读取，不再作为新配置入口；内存输出的清理间隔更严（默认 sweep 15s、热检查 1s、`deleteThreshold` 默认 1）。
+- 发布根目录可位于磁盘或 tmpfs；支持 `/dev/shm/live` 或 `/dev/shm` 下其他子目录（允许用符号链接指向内存盘）。**已发布（0.7.0，`2fef0f9`；T4-80~T4-84，见 2.7.12）**：存储选择归输出级/服务根映射（内存盘为 HLS/DASH 推荐默认，自动探测系统 tmpfs + 初始化服务子目录）；本处 `publish.storage.*` 示例仅兼容读取，不再作为新配置入口；内存输出的清理间隔更严（默认 sweep 15s、热检查 1s、`deleteThreshold` 默认 1）。
 - **内存盘容量与频道数**：按 `storage.hotInterval`（默认 5s；**规划：内存输出 1s**）检查使用率（**不检查 inode**）；80% 预警、90% 热清理、95% 拒绝新发布并暂停低优先级频道。按 `quota / 单频道预留` 估算可用频道数上限，在创建/启动时做准入，不允许写满内存盘。
 - 输出目标默认引用发布根；自定义其他目录需提示“可能无法通过发布入口访问”。**已验证（真实站点，W105，2026-12-20，`bd4481e`；T4-87/T4-98）**：默认输出目录 = 缺省路径存储根下 `<channel_id>/`（follow 可随根解析）；高级配置自定义到任何映射根之外时不生成 URL、不对外暴露（见上文）。
 - 映射由 reconcile 创建/清理；禁止目录列表；修改根/前缀/端口必须提示 URL 变化。
@@ -1218,7 +1218,7 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 
 - 路径：`var/log/instances/<channel>/<role>.<instanceId>.log`。
 - 捕获：ffmpeg 的 stdout/stderr 全部重定向到实例日志（`ProcessBackend` 已实现），不遗漏错误输出。
-- **ffmpeg 日志级别与完整输出记录**：0.6.3 默认 `-loglevel warning`、运行设置 `log_ffmpeg_level` 五档（`error/warning/info/verbose/debug`）只全局可改（T4-76，`3dc8296`，已验证）；`info` 及以上保留 `Input #0` 输入流分析与每秒统计；预览图进程固定 `error`。**实现（T4-77 后端已实现（未发版），`e1b1411`；T4-78 UI `b4aa621`；T4-79 已验证（真实站点，W109，2026-12-20，`b47f17d`）；D1 只读展示凭据脱敏修复 `b47f17d`）**：①级别扩展为 `error/warning/info/verbose/debug/trace`（`trace` 为最高程度），默认由 `warning` 调为 `info`；②新增全局 `log_ffmpeg_full`（默认 `true`）与频道级覆盖 `#log.ffmpegLevel`（`inherit` 或具体级别）、`#log.fullOutput`（`inherit`/`true`/`false`）；③`fullOutput=true` 时每个运行把 stdout/stderr **原始全量**写入独立日志文件，**不截断、不抽样**，不传 `-hide_banner`/`-nostats` 等抑制输出的参数（进度统计保留），`-loglevel` 按所选级别；④每次运行记录最终执行的完整命令（`task_runs.argv`）与日志文件路径（`task_runs.log_path`），日志同目录写脱敏后的 `<日志文件>.cmd` 命令文本（0600）；⑤系统设置/高级模式可修改这些设置，按频道改动触发现有滚动重启、重启后生效。
+- **ffmpeg 日志级别与完整输出记录**：0.6.3 默认 `-loglevel warning`、运行设置 `log_ffmpeg_level` 五档（`error/warning/info/verbose/debug`）只全局可改（T4-76，`3dc8296`，已验证）；`info` 及以上保留 `Input #0` 输入流分析与每秒统计；预览图进程固定 `error`。**实现（T4-77 后端已发布（0.7.0），`e1b1411`；T4-78 UI `b4aa621`；T4-79 已验证（真实站点，W109，2026-12-20，`b47f17d`）；D1 只读展示凭据脱敏修复 `b47f17d`）**：①级别扩展为 `error/warning/info/verbose/debug/trace`（`trace` 为最高程度），默认由 `warning` 调为 `info`；②新增全局 `log_ffmpeg_full`（默认 `true`）与频道级覆盖 `#log.ffmpegLevel`（`inherit` 或具体级别）、`#log.fullOutput`（`inherit`/`true`/`false`）；③`fullOutput=true` 时每个运行把 stdout/stderr **原始全量**写入独立日志文件，**不截断、不抽样**，不传 `-hide_banner`/`-nostats` 等抑制输出的参数（进度统计保留），`-loglevel` 按所选级别；④每次运行记录最终执行的完整命令（`task_runs.argv`）与日志文件路径（`task_runs.log_path`），日志同目录写脱敏后的 `<日志文件>.cmd` 命令文本（0600）；⑤系统设置/高级模式可修改这些设置，按频道改动触发现有滚动重启、重启后生效。
 - 轮转：大小 + 保留数 + 压缩；写入与轮转命名一致；默认保留 7 天、单频道 ≤500MB。
 - 日志元数据（实例、起止、退出码）写入 `task_runs`，UI 可按频道/实例检索。
 - **运行诊断数据与完整输出（T4-77/T4-78/T4-79 已实现并经真实站点验收（T4-79 W109，`b47f17d`）；2026-12-18 需求调整）**：高级模式的常用功能，用于分析流异常，用户需能获得**实际执行的完整命令**与**完整输出日志**，并能在服务器上找到对应文件；W105 真实页面冒烟通过；W109 真实站点与无头 Edge 真实点击通过（含 D1 凭据脱敏修复）：
@@ -1387,7 +1387,7 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
   - 准入：`capacity = floor(挂载总量×90% / 本频道 maxBytes)`；创建请求 → 422，启动 → `PAUSED` + `storage.admission_denied`。
   - 限制：**不检查 inode**；依赖 Linux `/proc/mounts`；95% 暂停按 `maxBytes` 估算；保护只识别任务行（`tasks.storage_max_age` / `priority`，`channels.storage_paused` / `storage_paused_at`）。
   - 系统页提供内存盘卡片；新建向导提供 storage 字段。
-- **内存输出更严格清理（已实现（未发版），`2fef0f9`；T4-82，见 2.7.12）**：含 `memory` 输出的频道 `cleanup.segments` 按 `storage.memorySweepSeconds` 默认 **15s**（纯磁盘仍 300s），启动前先跑一次；`storage.hot` 按 `storage.memoryHotInterval` 默认 **1s**（纯磁盘 5s）；`outputs[].deleteThreshold` 内存默认 1（磁盘 3）；兜底窗口下限内存 15s（磁盘 60s）；预览/雪碧图默认落磁盘，显式落内存时 `preview.retention ≤ 30 分钟`；停止/禁用/删除频道清空内存输出目录。
+- **内存输出更严格清理（已发布（0.7.0），`2fef0f9`；T4-82，见 2.7.12）**：含 `memory` 输出的频道 `cleanup.segments` 按 `storage.memorySweepSeconds` 默认 **15s**（纯磁盘仍 300s），启动前先跑一次；`storage.hot` 按 `storage.memoryHotInterval` 默认 **1s**（纯磁盘 5s）；`outputs[].deleteThreshold` 内存默认 1（磁盘 3）；兜底窗口下限内存 15s（磁盘 60s）；预览/雪碧图默认落磁盘，显式落内存时 `preview.retention ≤ 30 分钟`；停止/禁用/删除频道清空内存输出目录。
 - 日志保留：默认 7 天 + 500MB/频道上限；按大小轮转、按年龄清理；UI 提供最近实例日志尾部。
 - 清理与预览/质量任务失败写事件，不阻塞主循环。
 
@@ -1420,7 +1420,7 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 
 - 首行：`#type <key>`。
 - 可选 `#id <id>`：频道 ID（小写字母+数字，4–12 位，默认 8）。仅创建时允许显式指定；缺省由系统按频道名生成。**`#id` 只是人工备注、解析器不回读，权威 ID 在状态库**（创建即落库、不可变，见 4.5）。
-- 可选 `#description <文本>`（**已实现（未发版），`a245f77`，T4-85**）：频道描述，最多 200 字；仅展示/备注，不参与计划与配置摘要，变更不触发重启。
+- 可选 `#description <文本>`（**已发布（0.7.0），`a245f77`，T4-85**）：频道描述，最多 200 字；仅展示/备注，不参与计划与配置摘要，变更不触发重启。
 - `#key value`：单值；重复 key 按 list 保存。
 - 裸行：一个源 URL（保持旧语义），映射为 `inputs[]` 中的一个输入。
 - 旧 `#input.*` 映射为 `inputs[0].*`；旧 `#video.*` / `#audio.*` / `#hls.*` 映射为默认输出参数。
@@ -1545,7 +1545,7 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 | `hls.segmentDuration` / `initDuration` | 10 / 1 | 秒 |
 | `hls.playlistSize` | 5 | 0–100 |
 | `hls.segmentType` | `mpegts` | mpegts/fmp4 |
-| `hls.flags`（逗号/空格分隔字符串） | 默认含 `temp_file`、`independent_segments`（原 `delete_segments` 仍加） | append_list/omit_endlist 由 HLS 连续性强制；**0.6.2 已发布：`hls.initTime` 生效时去掉 `append_list`**；**B 批已实现（未发版，`2fef0f9`，T4-83）**：普通/ABR/tee 三处统一默认 `temp_file+independent_segments`；允许可选 `program_date_time`（默认关）；拒绝 `single_file`、`split_by_time`、`iframes_only`、`round_durations`、`periodic_rekey`、`second_level_segment_*`、`segment_size`、`enc*`（422 `hls.flag.unsupported` 列出可用项）；`temp_file` 遗留 `.tmp` 纳入兜底清理 |
+| `hls.flags`（逗号/空格分隔字符串） | 默认含 `temp_file`、`independent_segments`（原 `delete_segments` 仍加） | append_list/omit_endlist 由 HLS 连续性强制；**0.6.2 已发布：`hls.initTime` 生效时去掉 `append_list`**；**B 批已发布（0.7.0，`2fef0f9`，T4-83）**：普通/ABR/tee 三处统一默认 `temp_file+independent_segments`；允许可选 `program_date_time`（默认关）；拒绝 `single_file`、`split_by_time`、`iframes_only`、`round_durations`、`periodic_rekey`、`second_level_segment_*`、`segment_size`、`enc*`（422 `hls.flag.unsupported` 列出可用项）；`temp_file` 遗留 `.tmp` 纳入兜底清理 |
 | `hls.segmentFilename` | `%06d.ts` | 避免同秒撞名 |
 | `hls.startNumberSource` | `epoch` | 重启/切源接续 |
 | `hls.lowLatency` | `off` | LL-HLS **未实现**（ffmpeg 8.0.1 无低延迟参数，只有明确报不支持）；开关保留设计位，不具备能力时不得显示为可用 |
@@ -1565,19 +1565,19 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 | `quality.checks[]` | `streams,timestamps,continuity,decode`（0.6.3）→ 新增可选 `segment_size`、`log`（T4-96 规划） | 检查项；`segment_size`=切片大小变化（相对基线 warn 20%/bad 40% 可配）；`log`=日志丢包/损坏（建议开启完整输出，否则提示检测可能不完整） |
 | `quality.action` / `quality.restartCooldown` | `alert` / `30m`（T4-96 规划） | `alert`=仅告警（默认）；`restart`=连续 2 次 warn 或 bad 且距上次质量重启≥冷却 → 滚动重启（事件 `restart.quality`，不计失败、不改配置）；仅显式选择时生效 |
 | `preview.enabled` / `interval` | `false` / `60s` | 预览图生成 |
-| `preview.retention` / `size` / `format` | `6h` / `320x180` / `jpg` | 保留与格式；**0.6.2 已发布：`preview.retention` 真正清理过期图片**（off/0 关闭，雪碧图每扩展名保留最新一份）；**B 批已实现（未发版，`2fef0f9`）**：`preview.path` 默认 `<paths.media>/preview/<channelId>`（磁盘，不随内存输出落 tmpfs）；显式落 tmpfs 时 retention 必须 ≤30m 或 off，越限 422 `preview.retention.too_long_for_tmpfs`；tmpfs 预览随 15s sweep、磁盘 300s；`tasks.preview_dir` 定位 |
-| `storage.type` / `maxBytes` / `maxAge` | `disk` / `0` / `0` | **0.6.2 已发布**：tmpfs 必须设置配额（`maxBytes>0`，否则 422）；`maxAge` off/0 关闭。**B 批已实现（未发版，`2fef0f9`）**：新配置用输出级 `outputs[].storage`（默认 `memory` 推荐）；频道级 `storage.type=tmpfs` 兼容映射 memory，沿用 0.6.2 目录与校验、不强制探测/80%；`storage.maxBytes` 内存输出必填且 ≤ 可用×80% |
-| `storage.root` | 派生 `<media>/<channelId>` | **0.6.2 已发布** 新增，可显式指定；**B 批已实现（未发版，`2fef0f9`）**：`memory` 默认 `<mount>/<serviceRoot>/<channelId>`；新磁盘输出默认 `<media>/hls/<channelId>`（旧空 path 保持 `<media>/<channelId>` 不迁移） |
+| `preview.retention` / `size` / `format` | `6h` / `320x180` / `jpg` | 保留与格式；**0.6.2 已发布：`preview.retention` 真正清理过期图片**（off/0 关闭，雪碧图每扩展名保留最新一份）；**B 批已发布（0.7.0，`2fef0f9`）**：`preview.path` 默认 `<paths.media>/preview/<channelId>`（磁盘，不随内存输出落 tmpfs）；显式落 tmpfs 时 retention 必须 ≤30m 或 off，越限 422 `preview.retention.too_long_for_tmpfs`；tmpfs 预览随 15s sweep、磁盘 300s；`tasks.preview_dir` 定位 |
+| `storage.type` / `maxBytes` / `maxAge` | `disk` / `0` / `0` | **0.6.2 已发布**：tmpfs 必须设置配额（`maxBytes>0`，否则 422）；`maxAge` off/0 关闭。**B 批已发布（0.7.0，`2fef0f9`）**：新配置用输出级 `outputs[].storage`（默认 `memory` 推荐）；频道级 `storage.type=tmpfs` 兼容映射 memory，沿用 0.6.2 目录与校验、不强制探测/80%；`storage.maxBytes` 内存输出必填且 ≤ 可用×80% |
+| `storage.root` | 派生 `<media>/<channelId>` | **0.6.2 已发布** 新增，可显式指定；**B 批已发布（0.7.0，`2fef0f9`）**：`memory` 默认 `<mount>/<serviceRoot>/<channelId>`；新磁盘输出默认 `<media>/hls/<channelId>`（旧空 path 保持 `<media>/<channelId>` 不迁移） |
 | `storage.hotInterval` | `5s` | tmpfs/配额热检查（80/90/95 与准入见 3.x 存储保护；**不检查 inode**） |
-| `storage.tmpfs.serviceRoot` / `preferMount` | `streaming2026/live-transcoder` / 空 | **B 批已实现（未发版，`2fef0f9`）**：服务专属子目录名与首选挂载点；自动探测 `/proc/mounts` 的 tmpfs（`/dev/shm` 优先），`statfs` 魔数复核；**本轮仅 config/env（`TVA_TMPFS_SERVICE_ROOT`/`TVA_TMPFS_PREFER_MOUNT`）可改，运行设置页编辑未实现** |
-| `storage.memorySweepSeconds` / `storage.memoryHotInterval` | `15s` / `1s` | **B 批已实现（未发版，`2fef0f9`）**：含 `memory` 输出的频道清理间隔（5–60，不可关）与热检查间隔（1–5）；磁盘频道仍 300s/5s；**本轮仅 config/env 可改，运行设置页编辑未实现** |
+| `storage.tmpfs.serviceRoot` / `preferMount` | `streaming2026/live-transcoder` / 空 | **B 批已发布（0.7.0，`2fef0f9`）**：服务专属子目录名与首选挂载点；自动探测 `/proc/mounts` 的 tmpfs（`/dev/shm` 优先），`statfs` 魔数复核；**本轮仅 config/env（`TVA_TMPFS_SERVICE_ROOT`/`TVA_TMPFS_PREFER_MOUNT`）可改，运行设置页编辑未实现** |
+| `storage.memorySweepSeconds` / `storage.memoryHotInterval` | `15s` / `1s` | **B 批已发布（0.7.0，`2fef0f9`）**：含 `memory` 输出的频道清理间隔（5–60，不可关）与热检查间隔（1–5）；磁盘频道仍 300s/5s；**本轮仅 config/env 可改，运行设置页编辑未实现** |
 
 **执行 / 资源 / 产物**
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `outputs[].alias` | 空 | HLS 软链别名 |
-| `outputs[].storage.mode` / `mount` / `root` | 新配置 `memory`（有推荐 tmpfs 时）/ 自动 / 派生；旧配置 `disk` | **B 批已实现（未发版，`2fef0f9`，见 2.7.12）**：HLS/DASH 输出存储；内存盘推荐默认；旧配置缺省 `disk` 不静默迁移；memory 要求 `maxBytes>0` 且 ≤ 可用×80%；422 `storage.tmpfs.insufficient/.unavailable/.invalid` |
+| `outputs[].storage.mode` / `mount` / `root` | 新配置 `memory`（有推荐 tmpfs 时）/ 自动 / 派生；旧配置 `disk` | **B 批已发布（0.7.0，`2fef0f9`，见 2.7.12）**：HLS/DASH 输出存储；内存盘推荐默认；旧配置缺省 `disk` 不静默迁移；memory 要求 `maxBytes>0` 且 ≤ 可用×80%；422 `storage.tmpfs.insufficient/.unavailable/.invalid` |
 | `outputs[].deleteThreshold` | `3`（**B 批已实现：memory 输出默认 1**） | **0.6.2 已发布**（`fe53b04`）：`-hls_delete_threshold` 的条数，范围 1–100；**0 会被拒**；保留窗口 ≈ `list + threshold`；**B 批（`2fef0f9`）** 内存默认 1、磁盘 3 |
 | `outputs[].container` | `inherit` | mpegts/fmp4/flv/mp4/mkv |
 | `hwaccel.decode` / `tonemap` | false / off | 硬解、HDR→SDR |
@@ -1590,8 +1590,8 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 | `health.quality.recoverBelow` | 2.25 / 1.5 / 0.8 | 逐级恢复下界（critical→bad / bad→warn / warn→ok） |
 | `health.quality.upgradeAfter` / `recoverAfter` | 3 / 2 | 连续 N 次升级/恢复 |
 | `health.aggregate.windows` / `retention` | `1m,1h` / `7d,90d` | 长期历史桶与保留 |
-| `log.ffmpegLevel` | 0.6.3 `warning`；**T4-77 已实现（未发版，`e1b1411`）默认 `info`** | 全局：`error/warning/info/verbose/debug/trace`（`trace` 最高程度）；频道级 `#log.ffmpegLevel`：`inherit` 或具体级别 |
-| `log.fullOutput` | 0.6.3 无此开关；**T4-77 已实现（未发版，`e1b1411`）默认 `true`** | 全局 `log_ffmpeg_full` / 频道级 `#log.fullOutput`（`inherit`/`true`/`false`）；`true`=原始 stdout/stderr 全量保存、不截断不抽样、不传 `-hide_banner`/`-nostats`；`false`=普通实例日志（允许裁剪，不保证完整） |
+| `log.ffmpegLevel` | 0.6.3 `warning`；**T4-77 已发布（0.7.0，`e1b1411`）默认 `info`** | 全局：`error/warning/info/verbose/debug/trace`（`trace` 最高程度）；频道级 `#log.ffmpegLevel`：`inherit` 或具体级别 |
+| `log.fullOutput` | 0.6.3 无此开关；**T4-77 已发布（0.7.0，`e1b1411`）默认 `true`** | 全局 `log_ffmpeg_full` / 频道级 `#log.fullOutput`（`inherit`/`true`/`false`）；`true`=原始 stdout/stderr 全量保存、不截断不抽样、不传 `-hide_banner`/`-nostats`；`false`=普通实例日志（允许裁剪，不保证完整） |
 | `log.incidentHeadLines` / `incidentTailLines` | 50 / 200 | 故障快照首尾行数；单条 ≤64KB |
 | `log.incidentKeep` | 50 条 / 30d | 每频道快照保留 |
 | `failover.failbackSuppress` / `probeTimeout` / `rwTimeout` | 600s / 1s / 5s | |
@@ -1726,7 +1726,7 @@ CREATE TABLE task_runs (
     exit_code       INTEGER,
     exit_signal     INTEGER,
     argv_digest     TEXT,
-    argv            TEXT,             -- T4-77 已实现（未发版，e1b1411）：本次运行渲染后的最终 argv，JSON 数组；返回前脱敏；同目录写 <日志文件>.cmd
+    argv            TEXT,             -- T4-77 已发布（0.7.0，e1b1411）：本次运行渲染后的最终 argv，JSON 数组；返回前脱敏；同目录写 <日志文件>.cmd
     exit_reason     TEXT,             -- T4-77 已实现：本次退出原因码（如 task.exited/spawn.failed/preflight.failed/task.stopped），缺失时关联 task_events
     log_path        TEXT,             -- 本次实例日志文件（服务器位置；高级模式「运行输出」诊断视图/接口返回）
     log_level       TEXT,             -- T4-77 已实现：本次运行实际使用的日志级别（error..trace）
@@ -1927,8 +1927,8 @@ transcoderd run [--interval=1000]
 | GET | `/api/v1/overview` | 总览聚合：状态分布、进程数、异常频道、最近事件、GPU 摘要 |
 | GET | `/api/v1/schema/{driver}` | Schema 元数据（分组/类型/枚举/默认/advanced） |
 | GET | `/api/v1/drivers` | 可用驱动列表 |
-| GET | `/api/v1/channels` | 频道与任务状态（**已实现（未发版），`a245f77`**：含 `description`，T4-85） |
-| GET | `/api/v1/channels/{name}` | 详情、源池、最近事件、runs（**已实现（未发版），`a245f77`**：含 `description`，T4-85） |
+| GET | `/api/v1/channels` | 频道与任务状态（**已发布（0.7.0），`a245f77`**：含 `description`，T4-85） |
+| GET | `/api/v1/channels/{name}` | 详情、源池、最近事件、runs（**已发布（0.7.0），`a245f77`**：含 `description`，T4-85） |
 | GET | `/api/v1/channels/{name}/config` | tvlist 规范化值 + digest + mtime |
 | GET | `/api/v1/channels/{name}/plan` | 任务计划（argv/产物/策略） |
 | GET | `/api/v1/channels/{name}/playlist` | master 地址与摘要 |
@@ -1936,12 +1936,12 @@ transcoderd run [--interval=1000]
 | GET | `/api/v1/channels/{name}/quality` | 深度质量检查结果与最近样本 |
 | GET | `/api/v1/channels/{name}/previews` | 预览图列表（时间、尺寸、URL） |
 | POST | `/api/v1/channels/{name}/actions/quality-check` | 手动触发一次质量检查 |
-| GET | `/api/v1/channels/{name}/runs` | 实例列表（**已实现（未发版），`e1b1411`，T4-77**：安全摘要 + `has_argv`/`exit_reason`/`log_available`/`log_bytes`/`log_level`/`log_full`/`retention`） |
-| GET | `/api/v1/channels/{name}/runs/{run_id}` | 单次运行详情（**已实现（未发版），`e1b1411`，T4-77**）：脱敏后完整 argv、退出原因、日志元数据（总字节/行数/可用性/运行中、级别、是否完整输出、服务器日志文件路径与 `.cmd` 位置） |
-| GET | `/api/v1/channels/{name}/runs/{run_id}/log?offset=&limit=` | 完整输出分块读取（**已实现（未发版），`e1b1411`，T4-77**）；`download=1` 下载，均走脱敏 |
-| GET | `/api/v1/channels/{name}/exit-summary` | 最近一次异常退出摘要（**已实现（未发版），`e1b1411`，T4-77**）；正常停止返回空 |
-| POST | `/api/v1/channels` | 新建（默认停用）；**已实现（未发版），`a245f77`（T4-85）**：支持快速载荷（`name` 必填；`channel_id?`、`inputs[0].url`、`profile?`、`description?`，其余取默认） |
-| PATCH | `/api/v1/channels/{name}/basic` | **已实现（未发版），`a245f77`（T4-85）**：快速编辑基础字段（`inputUrl`/`profile`/`description`，带 `if_digest`）；只改基础字段、其余配置原样保留，返回新 `digest` |
+| GET | `/api/v1/channels/{name}/runs` | 实例列表（**已发布（0.7.0），`e1b1411`，T4-77**：安全摘要 + `has_argv`/`exit_reason`/`log_available`/`log_bytes`/`log_level`/`log_full`/`retention`） |
+| GET | `/api/v1/channels/{name}/runs/{run_id}` | 单次运行详情（**已发布（0.7.0），`e1b1411`，T4-77**）：脱敏后完整 argv、退出原因、日志元数据（总字节/行数/可用性/运行中、级别、是否完整输出、服务器日志文件路径与 `.cmd` 位置） |
+| GET | `/api/v1/channels/{name}/runs/{run_id}/log?offset=&limit=` | 完整输出分块读取（**已发布（0.7.0），`e1b1411`，T4-77**）；`download=1` 下载，均走脱敏 |
+| GET | `/api/v1/channels/{name}/exit-summary` | 最近一次异常退出摘要（**已发布（0.7.0），`e1b1411`，T4-77**）；正常停止返回空 |
+| POST | `/api/v1/channels` | 新建（默认停用）；**已发布（0.7.0），`a245f77`（T4-85）**：支持快速载荷（`name` 必填；`channel_id?`、`inputs[0].url`、`profile?`、`description?`，其余取默认） |
+| PATCH | `/api/v1/channels/{name}/basic` | **已发布（0.7.0），`a245f77`（T4-85）**：快速编辑基础字段（`inputUrl`/`profile`/`description`，带 `if_digest`）；只改基础字段、其余配置原样保留，返回新 `digest` |
 | PUT | `/api/v1/channels/{name}` | 编辑；必须带 `if_digest`，冲突返回 409 |
 | DELETE | `/api/v1/channels/{name}` | REMOVED → 等待停止 → 归档 → 清源池 |
 | POST | `/api/v1/channels/{name}/actions/enable\|disable\|restart\|duplicate` | 控制动作 |
@@ -1956,12 +1956,12 @@ transcoderd run [--interval=1000]
 | POST | `/api/v1/publish/apply` | **已验证（真实站点，W105，2026-12-20，`bd4481e`）**：应用并发布当前映射（专用端口片段同步/移除；validate→restart→selftest→rollback）；含 W104 修复（R1/R2/R3/P1-4a/P1-4b/P1-5/P2-6） |
 | POST | `/api/v1/publish/path-check` | **已验证（真实站点，W105，2026-12-20，`bd4481e`；提交 `6726dbf`/`d6814de`）**：输出目录实时校验：follow 返回推导目录；custom 校验绝对路径/`..`/保留名/符号链接链，422 `publish.invalid`，返回归属/类型/URL 与派生配额 |
 | GET | `/api/v1/system/capabilities` | 编码器/GPU 三态与探测时间 |
-| GET | `/api/v1/system/tmpfs` | **已实现（未发版），`2fef0f9`（T4-80）**：系统 tmpfs 探测列表（挂载点/总容量/可用/可写/推荐）、`default`/`serviceRoot`/`sweep`/`hot`、serviceRoot 初始化状态与频道目录占用 |
-| POST | `/api/v1/system/tmpfs/prepare` | **已实现（未发版），`2fef0f9`（T4-80）**：初始化/重建 serviceRoot（body `mount` 可选；幂等；仅管理员）；返回各挂载点服务目录状态 |
-| POST | `/api/v1/system/tmpfs/cleanup` | **已实现（未发版），`2fef0f9`**：清理未引用的服务目录（系统页「清理未引用目录」按钮；仅管理员）；返回清理结果 |
+| GET | `/api/v1/system/tmpfs` | **已发布（0.7.0），`2fef0f9`（T4-80）**：系统 tmpfs 探测列表（挂载点/总容量/可用/可写/推荐）、`default`/`serviceRoot`/`sweep`/`hot`、serviceRoot 初始化状态与频道目录占用 |
+| POST | `/api/v1/system/tmpfs/prepare` | **已发布（0.7.0），`2fef0f9`（T4-80）**：初始化/重建 serviceRoot（body `mount` 可选；幂等；仅管理员）；返回各挂载点服务目录状态 |
+| POST | `/api/v1/system/tmpfs/cleanup` | **已发布（0.7.0），`2fef0f9`**：清理未引用的服务目录（系统页「清理未引用目录」按钮；仅管理员）；返回清理结果 |
 | GET | `/api/v1/system/processes?status=missing\|unexpected\|all` | **规划（未实现，T4-92）**：全部频道外部进程总览（应运行/运行/应有未运行/意外残留/按需短进程计数 + 列表，缺失/残留筛选）；快照过期或守护进程离线时标 `stale`/无法核验；见 §3.17 |
-| GET | `/api/v1/channels/{name}/service-summary` | **已实现（未发版），`a245f77`（T4-90）**：详情基本视图汇总（状态、切片情况、缓存大小、更新情况） |
-| GET | `/api/v1/channels/{name}/update-history?limit=&since=&kind=` | **已实现（未发版），`a245f77`（T4-90）**：更新历史记录分页/筛选（保留 24h/500 条） |
+| GET | `/api/v1/channels/{name}/service-summary` | **已发布（0.7.0），`a245f77`（T4-90）**：详情基本视图汇总（状态、切片情况、缓存大小、更新情况） |
+| GET | `/api/v1/channels/{name}/update-history?limit=&since=&kind=` | **已发布（0.7.0），`a245f77`（T4-90）**：更新历史记录分页/筛选（保留 24h/500 条） |
 
 **API 实现状态（以 `src/Http/HttpKernel.php::handleApi()` 为准，2026-12-07 复核）**：
 
@@ -2277,7 +2277,7 @@ live-transcoder/
 
 ### 9.4 版本号规则
 
-- 版本文件：`live-transcoder/VERSION`，当前 `0.6.3`（已发布）；采用 **SemVer `MAJOR.MINOR.PATCH`**。
+- 版本文件：`live-transcoder/VERSION`，当前 `0.7.0`（已发布，2026-12-20）；采用 **SemVer `MAJOR.MINOR.PATCH`**。
 - 阶段：`0.x` 为开发期（允许接口调整）；`1.0.0` 为第一个稳定版；`1.x` 内保持向后兼容。
 - 递增：修 bug / 兼容补丁 → PATCH；新增功能且兼容 → MINOR；破坏性变更或需人工迁移 → MAJOR，并在升级说明中写迁移步骤。
 - **版本历史**：
@@ -2294,10 +2294,10 @@ live-transcoder/
   - `0.6.1`（2026-12-13）：multi-pass 收敛根因修复（仍默认关闭、仅文件型单输出）、雪碧图 `sprite.refresh` 周期刷新、按需转码空闲唤醒 404→2–4 秒可取新列表、`LICENSE`/`NOTICE` 随包分发并由安装器部署到前缀（`e7455e4`）；另含**隔离任务人工恢复**（`task.retry`）与**发布入口「未发布」语义**（默认不自动发布，未发布时 `/live` 404 属预期）。已发布，tag `v0.6.1`——标准版 `live-transcoder-0.6.1-linux-x86_64.tar.gz`（**285,403 字节 / 133 条目**，sha256 `f32262631668309cc7d4df0d8de5f0438aade015696c93c983b7a0af1f9bf251`，`MANIFEST edition: standard`、`files 111`）；测试 core **832**（含 2 条许可部署断言）；发版验收 24/24：新装 PASS=8、0.6.0→0.6.1 升级 PASS=21 WARN=3、回滚 PASS=10、`--no-site` PASS=17 WARN=4；CLI 含 `retry`。0.6.0 包/tag 冻结。
   - `0.6.2`（2026-12-17）：**已发布**，tag `v0.6.2`——标准版 `live-transcoder-0.6.2-linux-x86_64.tar.gz`（**307,581 字节 / 134 条目**，sha256 `5e7ce6e1017e0d57c70549826c12931d971ed1eee88859901ac67c3d87285b18`，`MANIFEST edition: standard`、`files 112`，含 `LICENSE`/`NOTICE`，无 `plugins/`/`maintain/`/`*.pem`/`*.key`/`*.tpkg`）；提交 `0dcda6e` 安装默认不装 systemd、`fe53b04` HLS 过期切片删除与默认输出路径、`a2cbeef` 过期切片周期兜底、`b08145b` 预览/雪碧图保留期清理、`5879e57` 启动快速起播 `hls.initTime`、`9396244` tmpfs 存储配额与保护 T4-46）：core **944**（root 下含真实 tmpfs 用例 **947**）；0.6.2 已发布，发版状态以 `CHANGELOG.md` 为准；已被 0.6.3 取代。
   - `0.6.3`（2026-12-17）：**已发布**，tag `v0.6.3` → `682bbce`——标准版 `live-transcoder-0.6.3-linux-x86_64.tar.gz`（**307,669 字节 / 134 条目**，sha256 `4adc7bcce66f0c96bef7bd93ef64918bcfc1f7adf199d30c00ebb22bf5efbe5f`，`MANIFEST edition: standard`、`files 112`，含 `LICENSE`/`NOTICE`，无 `plugins/`/`maintain/`/`*.pem`/`*.key`/`*.tpkg`）；修复 0.6.2 管理台按钮全部失效：`app.js` 的 click 监听在非 `async` 函数里使用 `await`，整份脚本语法错误（`7593bf0` 改为 `async` 并加窄断言）；发版验收：默认不装 systemd 新装 → `start.sh` → `/health` 200、0.6.2→0.6.3 升级 `PASS=18 WARN=3 FAIL=0`、回滚 `PASS=10 FAIL=0`、`node --check` 0.6.3 包通过/0.6.2 包失败；测试 core **947**（WSL 默认用户，root 未单独跑）。0.6.2 及更早包/tag 冻结。
-  - `Unreleased`（2026-12-18）：**A 批已实现（未发版，`a245f77`）**：T4-85/86 快速配置与 `#description`、T4-89/91 简单/高级模式、T4-90 详情基本视图与 `stream_update_history`（24h/500 条）、`service-summary`/`update-history` 接口，并修 tvlist 非 UTF-8 拆行；**B 批已实现（未发版，`2fef0f9`）**：T4-80~84 内存优先输出、tmpfs 探测与目录、15s/1s 清理与 `preview.path`、HLS flags、系统页探测卡与 tmpfs API/doctor；测试 WSL core **1024**、root **1028**（含 4 条真实 tmpfs 用例；Chief 实跑）；未包含在 0.6.3 包内，版本号待定。
+  - `0.7.0`（2026-12-20）：**已发布**，tag `v0.7.0`——标准版 `live-transcoder-0.7.0-linux-x86_64.tar.gz`（〔待 Chief 回填〕字节 / 〔待 Chief 回填〕条目，sha256 〔待 Chief 回填〕，`MANIFEST edition: standard`、`files 〔待 Chief 回填〕`，含 `LICENSE`/`NOTICE`，无 `plugins/`/`maintain/`/`*.pem`/`*.key`/`*.tpkg`）；发版验收〔待 Chief 回填〕；测试 core **1197**（WSL 默认用户）/ root **1201**（含 4 条真实 tmpfs 用例）。内容：**A 批**（T4-85/86/89/90/91，`a245f77`）快速配置与 `#description`、简单/高级模式、详情基本视图与 `stream_update_history`（24h/500 条）、`service-summary`/`update-history` 接口，并修 tvlist 非 UTF-8 拆行；**B 批**（T4-80~T4-84，`2fef0f9`）内存优先输出、tmpfs 探测与目录、15s/1s 清理与 `preview.path`、HLS flags、系统页探测卡与 tmpfs API/doctor；**C 批**（T4-87/T4-88/T4-98，`b373412`/`6726dbf`/`d6814de`/`a67586a` + W92 修复 + W103/W104 修复 `bd4481e`）服务访问缺省路径/额外前缀/存储根映射、`publish.port` 专用流端口、默认输出跟随与服务访问归属/类型提示、发布状态三态，T4-88/T4-98 已验证（真实站点，W105，2026-12-20）；**D 批**（T4-77 `e1b1411` / T4-78 `b4aa621` / T4-79 已验证（真实站点，W109，2026-12-20，`b47f17d`））运行输出完整命令/完整输出/输出记录设置/退出原因、D1 只读展示凭据脱敏修复、真实浏览器点击走查；`b81eb2e` bin 可执行位。0.6.3 已被 0.7.0 取代（其包事实保留为历史）。
 - 升级与回滚以 `VERSION` + manifest 为准：正常升级只允许版本递增；回滚恢复备份时的版本号与代码/状态库，不“就地降级”。与人沟通回滚目标时用完整版本号（如 `0.5.3`）。
 - 发布流程：改代码 → 递增 `VERSION` → 更新 manifest/迁移说明 → `upgrade.sh --check` → 冒烟 → 发布。
-- **版本形态（标准版/商用插件）**：许可、功能矩阵、分发与额度口径见 [11-editions.md](11-editions.md)（唯一准据）；**社区版（标准版）采用 Apache License 2.0，可商用**，商用版为闭源插件、按单独商业协议；`0.6.3` 已发布（tag `v0.6.3`，2026-12-17）：**公开仓只发标准版**；商用能力与授权由私有仓的商用插件另行分发（版本、校验值与安装细节不在公开文档）；标准版装完即用、无授权门禁。同源升级/回滚会同步刷新 `install/` 脚本。剩余 T6-08 公开仓库推送、T6-14/15 后续。
+- **版本形态（标准版/商用插件）**：许可、功能矩阵、分发与额度口径见 [11-editions.md](11-editions.md)（唯一准据）；**`0.7.0` 已发布（tag `v0.7.0`，2026-12-20；0.6.3 已被取代）**；**社区版（标准版）采用 Apache License 2.0，可商用**，商用版为闭源插件、按单独商业协议；**公开仓只发标准版**；商用能力与授权由私有仓的商用插件另行分发（版本、校验值与安装细节不在公开文档）；标准版装完即用、无授权门禁。同源升级/回滚会同步刷新 `install/` 脚本。剩余 T6-08 公开仓库推送、T6-14/15 后续。
 
 新增安装步骤（`shared/install/`）：`install-runtime.sh` 安装 PHP/扩展/ffmpeg 等运行时；`uninstall.sh` 卸载服务与目录；`upgrade.sh` 见 9.3。
 
