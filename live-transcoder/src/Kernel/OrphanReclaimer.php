@@ -22,9 +22,10 @@ final class OrphanReclaimer
     /**
      * @param list<int> $trackedPids
      * @param callable(string,list<int>,int):list<array{pid:int,cmd:string}>|null $scan 测试注入
+     * @param list<string> $allowedPrograms 额外允许的转码可执行路径（如配置的 ffmpeg）
      * @return list<array{pid:int,cmd:string,channel:string,killed:bool}>
      */
-    public static function reclaim(string $root, array $trackedPids, int $selfPid, ?callable $scan = null): array
+    public static function reclaim(string $root, array $trackedPids, int $selfPid, ?callable $scan = null, array $allowedPrograms = []): array
     {
         if (DIRECTORY_SEPARATOR !== '/') {
             return [];
@@ -47,6 +48,10 @@ final class OrphanReclaimer
                 continue;
             }
             $cmd = (string)($orphan['cmd'] ?? '');
+            // R3：只回收真正的转码子进程；控制面辅助进程（tva-publish-finalize 等）即使带 media 路径也跳过。
+            if (OrphanScanner::isControlHelperCommand($cmd) || !OrphanScanner::isTranscodeOrphan($orphan, $allowedPrograms)) {
+                continue;
+            }
             $ticks = ProcessIdentity::startTicks($pid);
             $boot = ProcessIdentity::bootId();
             $killed = self::terminate($pid, $ticks, $boot);

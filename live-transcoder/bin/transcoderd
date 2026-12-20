@@ -280,7 +280,9 @@ $scheduler->every('cleanup.orphans', 60, static function () use ($store, $config
     $reclaimed = \Streaming\Kernel\OrphanReclaimer::reclaim(
         (string)($config['paths']['root'] ?? ''),
         $tracked,
-        getmypid()
+        getmypid(),
+        null,
+        [(string)($config['ffmpeg'] ?? 'ffmpeg')]
     );
     foreach ($reclaimed as $orphan) {
         if (empty($orphan['killed'])) {

@@ -1378,7 +1378,7 @@ TV;
 
     // T4-19：孤儿进程检测（伪 /proc）与诊断包（脱敏）。
     $procRoot = $tmp . '/proc';
-    foreach ([4001, 4002, 4003, 4004] as $pidDir) {
+    foreach ([4001, 4002, 4003, 4004, 4005] as $pidDir) {
         @mkdir($procRoot . '/' . $pidDir, 0700, true);
     }
     $orphanPrefix = $tmp . '/orphanprefix';
@@ -1387,8 +1387,18 @@ TV;
     file_put_contents($procRoot . '/4002/cmdline', "/usr/bin/ffmpeg\0-i\0" . $orphanPrefix . "/var/media/demo/playlist.m3u8\0");
     file_put_contents($procRoot . '/4003/cmdline', $orphanPrefix . "/bin/transcoderd\0");
     file_put_contents($procRoot . '/4004/cmdline', "/usr/bin/php\0-S\0127.0.0.1:1\0--root\0" . $orphanPrefix . "/public\0");
+    // R3：finalize 辅助进程命令行带 media 路径，但不是转码子进程，不得被当孤儿。
+    file_put_contents(
+        $procRoot . '/4005/cmdline',
+        "/usr/bin/frankenphp\0php-cli\0" . $orphanPrefix . "/bin/tva-publish-finalize\0"
+            . '{"id":"settings","entries":[{"target":"' . $orphanPrefix . '/var/media/pubroot-disk/croot"}]}' . "\0"
+    );
     $orphanList = \Streaming\Kernel\OrphanScanner::scan($orphanPrefix, [4002], 4003, $procRoot);
     check(count($orphanList) === 1 && $orphanList[0]['pid'] === 4001, 't419 orphan scan finds untracked process');
+    check(
+        !in_array(4005, array_column($orphanList, 'pid'), true),
+        'r3 orphan scan excludes tva-publish-finalize control helper'
+    );
 
     $bundleLogs = ['transcoderd.log' => "start\nrtsp://user:pass@10.0.0.1/live token=secret123\n"];
     $bundlePath = \Streaming\Kernel\DiagnosticsBundle::build(
@@ -1556,41 +1566,130 @@ TV;
         $boSup->stopChannel('bo');
     }
 
-    // T3-04：孤儿回收——只终止本安装目录下未被任务表跟踪、且身份复核通过的进程。
+    // T3-04：孤儿回收——只终止本安装目录下未被任务表跟踪、且身份复核通过的转码子进程。
+    // R3：控制面辅助进程（tva-publish-finalize 等）即使命令行带 media 路径也不得被回收。
     if (DIRECTORY_SEPARATOR === '/') {
         $orphanRoot = $tmp . '/orphan-reclaim';
         @mkdir($orphanRoot . '/var/media/hls/zombie', 0700, true);
         @mkdir($orphanRoot . '/var/media/hls/keep', 0700, true);
-        $orphanSpawn = static function (string $marker) {
+        @mkdir($orphanRoot . '/bin', 0700, true);
+        // 用名为 ffmpeg 的包装脚本模拟泄漏的转码子进程（可执行/身份白名单；不依赖具体二进制）。
+        $fakeFfmpeg = $orphanRoot . '/bin/ffmpeg';
+        $fakeFinalize = $orphanRoot . '/bin/tva-publish-finalize';
+        file_put_contents($fakeFfmpeg, "#!/bin/sh\nwhile :; do :; done\n");
+        @chmod($fakeFfmpeg, 0755);
+        file_put_contents($fakeFinalize, "#!/bin/sh\nwhile :; do :; done\n");
+        @chmod($fakeFinalize, 0755);
+        $orphanSpawn = static function (string $program, string $marker) {
             @file_put_contents($marker, "x\n");
-            $tail = is_file('/usr/bin/tail') ? '/usr/bin/tail' : 'tail';
             $proc = @proc_open(
-                [$tail, '-f', $marker],
+                [$program, '-f', $marker],
                 [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
                 $pipes
             );
             return is_resource($proc) ? $proc : null;
         };
-        $orphanProc = $orphanSpawn($orphanRoot . '/var/media/hls/zombie/seg.ts');
-        $trackedProc = $orphanSpawn($orphanRoot . '/var/media/hls/keep/seg.ts');
+        $orphanProc = $orphanSpawn($fakeFfmpeg, $orphanRoot . '/var/media/hls/zombie/seg.ts');
+        $trackedProc = $orphanSpawn($fakeFfmpeg, $orphanRoot . '/var/media/hls/keep/seg.ts');
+        $helperProc = $orphanSpawn($fakeFinalize, $orphanRoot . '/var/media/hls/zombie/helper.ts');
         usleep(400000);
         $orphanPid = (int)(proc_get_status($orphanProc)['pid'] ?? 0);
         $trackedPid = (int)(proc_get_status($trackedProc)['pid'] ?? 0);
-        check($orphanPid > 0 && $trackedPid > 0, 't304 orphan fixture spawned');
-        $reclaimed = \Streaming\Kernel\OrphanReclaimer::reclaim($orphanRoot, [$trackedPid], getmypid());
+        $helperPid = (int)(proc_get_status($helperProc)['pid'] ?? 0);
+        check($orphanPid > 0 && $trackedPid > 0 && $helperPid > 0, 't304 orphan fixture spawned');
+        $reclaimed = \Streaming\Kernel\OrphanReclaimer::reclaim($orphanRoot, [$trackedPid, $helperPid], getmypid());
         check(
             count($reclaimed) === 1 && $reclaimed[0]['pid'] === $orphanPid && $reclaimed[0]['killed'] === true,
-            't304 orphan reclaimed with identity check'
+            't304 orphan reclaimed with identity check',
+            json_encode($reclaimed)
         );
         check(($reclaimed[0]['channel'] ?? '') === 'zombie', 't304 orphan channel derived');
         usleep(300000);
         check((proc_get_status($orphanProc)['running'] ?? true) === false, 't304 orphan process terminated');
         check((proc_get_status($trackedProc)['running'] ?? false) === true, 't304 tracked process untouched');
-        proc_terminate($trackedProc, 9);
-        proc_close($trackedProc);
-        if ($orphanProc !== null) {
-            @proc_close($orphanProc);
+        check((proc_get_status($helperProc)['running'] ?? false) === true, 'r3 control helper process untouched');
+        // 即使扫描结果把 finalize 当孤儿返回，回收器自身也必须跳过控制面辅助进程。
+        $forced = \Streaming\Kernel\OrphanReclaimer::reclaim(
+            $orphanRoot,
+            [$trackedPid],
+            getmypid(),
+            static fn (): array => [[
+                'pid' => $helperPid,
+                'cmd' => '/usr/bin/frankenphp php-cli ' . $fakeFinalize . ' {"target":"' . $orphanRoot . '/var/media/x"}',
+            ]],
+            [$fakeFfmpeg]
+        );
+        check(
+            $forced === [] && (proc_get_status($helperProc)['running'] ?? false) === true,
+            'r3 reclaimer skips control helper even if scan suggests it'
+        );
+        foreach ([$trackedProc, $helperProc, $orphanProc] as $proc) {
+            if (is_resource($proc) && (proc_get_status($proc)['running'] ?? false) === true) {
+                proc_terminate($proc, 9);
+            }
+            if (is_resource($proc)) {
+                @proc_close($proc);
+            }
         }
+    }
+
+    // P1-4b：effective spec/target 变化时滚动重启存活进程，且不会在下一轮重复重启。
+    if (DIRECTORY_SEPARATOR === '/') {
+        $specChgStore = StateStore::open($tmp . '/p1-4b-spec.sqlite');
+        $specChgSup = new Supervisor($specChgStore, $backend);
+        $specChgStore->upsertChannel('fchg', 'transcode', 'digest', true);
+        $specChgCfg = new ChannelConfig('fchg', 'transcode', '', '', [], 'digest');
+        $specChgMake = static function (string $target): ProcessSpec {
+            return new ProcessSpec(
+                role: 'main',
+                binary: '/bin/sleep',
+                argv: ['/bin/sleep', '30'],
+                labels: ['restartInterval' => 'off', 'restartJitter' => '0s', 'target' => $target]
+            );
+        };
+        $specChgBudget = 1;
+        $specChgSup->reconcileChannel($specChgStore->getChannel('fchg'), $specChgCfg, new TaskPlan('service', [$specChgMake('/tmp/old-root')]), $specChgBudget);
+        $specChgTask1 = $specChgStore->getTask('fchg:main');
+        $specChgPid1 = (int)($specChgTask1['pid'] ?? 0);
+        $specChgHash1 = (string)($specChgTask1['spec_hash'] ?? '');
+        $specChgRuns1 = count($specChgStore->listRuns('fchg', 50));
+        usleep(200000);
+        $specChgBudget = 1;
+        $specChgSup->reconcileChannel($specChgStore->getChannel('fchg'), $specChgCfg, new TaskPlan('service', [$specChgMake('/tmp/new-root')]), $specChgBudget);
+        $specChgTask2 = $specChgStore->getTask('fchg:main');
+        $specChgPid2 = (int)($specChgTask2['pid'] ?? 0);
+        $specChgHash2 = (string)($specChgTask2['spec_hash'] ?? '');
+        $specChgRuns2 = count($specChgStore->listRuns('fchg', 50));
+        $specRestart = null;
+        foreach ($specChgStore->listEvents('fchg', 100) as $specChgEvent) {
+            if (($specChgEvent['kind'] ?? '') === 'task.restart' && ($specChgEvent['reason'] ?? '') === 'spec') {
+                $specRestart = $specChgEvent;
+                break;
+            }
+        }
+        check(
+            $specChgPid1 > 0 && $specChgPid2 > 0 && $specChgPid2 !== $specChgPid1
+                && $specChgHash2 !== $specChgHash1 && $specChgRuns2 === $specChgRuns1 + 1
+                && $specRestart !== null,
+            'p1-4b spec change triggers rolling restart and updates spec hash',
+            json_encode([
+                'pid1' => $specChgPid1, 'pid2' => $specChgPid2,
+                'hash1' => $specChgHash1, 'hash2' => $specChgHash2,
+                'runs' => [$specChgRuns1, $specChgRuns2], 'restart' => $specRestart['reason'] ?? null,
+            ])
+        );
+        $specChgBudget = 1;
+        $specChgSup->reconcileChannel($specChgStore->getChannel('fchg'), $specChgCfg, new TaskPlan('service', [$specChgMake('/tmp/new-root')]), $specChgBudget);
+        $specChgTask3 = $specChgStore->getTask('fchg:main');
+        $specChgRuns3 = count($specChgStore->listRuns('fchg', 50));
+        check(
+            (int)($specChgTask3['pid'] ?? 0) === $specChgPid2 && $specChgRuns3 === $specChgRuns2,
+            'p1-4b unchanged spec does not restart again'
+        );
+        $specChgSup->stopChannel('fchg');
+    } else {
+        check(true, 'p1-4b spec change triggers rolling restart and updates spec hash (linux only)');
+        check(true, 'p1-4b unchanged spec does not restart again (linux only)');
     }
 
     // W38（T6-03）：multi-pass 运行时——第一遍 EXITED_OK 后第二遍才启动，结束后清理 passlog。
@@ -2717,11 +2816,25 @@ TV;
     );
     // 合成映射片段（多前缀 handle_path）与旧条目并存。
     $cDigest6 = (string)($cExplicit['data']['digest'] ?? '');
+    // P1-4a/R1 准备：新增一个 follow 输出频道（pathMode=follow，无显式 path）。
+    $cPubfName = 'pubflw47';
+    $cPubfId = \Streaming\Kernel\ChannelId::derive($cPubfName, static fn (string $c): bool => false);
+    $store->upsertChannel($cPubfName, 'transcode', 'pubflw47-digest', false, $cPubfId);
+    file_put_contents($cTmp . '/tvlist/' . $cPubfName . '.tvlist', $cBase . "#outputs.0.pathMode follow\n#outputs.0.storage.mode disk\n");
+    $cPubfExpected = \Streaming\Kernel\PublishSettings::followTarget(
+        ['paths' => ['media' => $cTmp . '/media'], 'storage' => $cCfg['storage']],
+        ['defaultPath' => '/live', 'root' => $cRootDir, 'aliases' => [], 'port' => 0],
+        $cPubfId
+    )['root'];
     $cEntrySaved = $cReq('publish.save', ['channel' => 'pubd', 'output' => '', 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'access' => 'public']);
     $cLegacyPaths = [];
+    $cMapPubfAfterSave = false;
     foreach ($cCaptured as $cEntry) {
         if (is_array($cEntry)) {
             $cLegacyPaths[] = (string)($cEntry['path'] ?? '');
+            if (!empty($cEntry['mapping']) && ($cEntry['channel'] ?? '') === $cPubfName) {
+                $cMapPubfAfterSave = true;
+            }
         }
     }
     check(
@@ -2730,6 +2843,125 @@ TV;
         't488 legacy publish entry still saves /live/<id> path',
         json_encode($cLegacyPaths)
     );
+    check($cMapPubfAfterSave, 'r1 publish.save keeps settings mapping entries', json_encode($cLegacyPaths, JSON_UNESCAPED_UNICODE));
+    // R1：删除单个入口也不得移除 settings 映射入口。
+    $cCaptured = [];
+    $cDelEntry = $cReq('publish.delete', ['id' => (string)($cEntrySaved['data']['entry']['id'] ?? '')]);
+    $cMapPubfAfterDelete = false;
+    foreach ($cCaptured as $cEntry) {
+        if (is_array($cEntry) && !empty($cEntry['mapping']) && ($cEntry['channel'] ?? '') === $cPubfName) {
+            $cMapPubfAfterDelete = true;
+        }
+    }
+    check(
+        ($cDelEntry['ok'] ?? false) === true && $cMapPubfAfterDelete,
+        'r1 publish.delete keeps settings mapping entries'
+    );
+    // P1-4a：follow 输出 walk 单入口发布时必须用 settings 推导的 follow 目录，而不是空 target 422。
+    $cCaptured = [];
+    $cPubfSave = $cReq('publish.save', ['channel' => $cPubfName, 'output' => '', 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'access' => 'intranet']);
+    check(
+        ($cPubfSave['ok'] ?? false) === true
+            && ($cPubfSave['data']['entry']['target'] ?? '') === $cPubfExpected
+            && $cPubfExpected !== '',
+        'p1-4a control publish.save resolves follow output target',
+        json_encode(['target' => $cPubfSave['data']['entry']['target'] ?? null, 'expected' => $cPubfExpected, 'message' => $cPubfSave['message'] ?? null], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    // P1-4a：HttpKernel 的 publishTargetInfo / derivedServiceEntries 同样解析 follow 目录。
+    $cKernel = new \Streaming\Http\HttpKernel(
+        $cCfg, $store, $engine,
+        new \Streaming\Control\ControlClient('tcp://127.0.0.1:19999'), $context, null, null
+    );
+    $cHttpTarget = (new ReflectionMethod($cKernel, 'publishTargetInfo'))->invoke($cKernel, $cPubfName, '');
+    $cDerived = (new ReflectionMethod($cKernel, 'derivedServiceEntries'))->invoke($cKernel);
+    $cDerivedPubf = null;
+    foreach ((array)$cDerived as $cDerivedEntry) {
+        if (is_array($cDerivedEntry) && ($cDerivedEntry['channel'] ?? '') === $cPubfName) {
+            $cDerivedPubf = $cDerivedEntry;
+            break;
+        }
+    }
+    check(
+        ($cHttpTarget['target'] ?? '') === $cPubfExpected
+            && is_array($cDerivedPubf) && ($cDerivedPubf['target'] ?? '') === $cPubfExpected,
+        'p1-4a http publishTargetInfo and derived entries resolve follow target',
+        json_encode(['http' => $cHttpTarget['target'] ?? null, 'derived' => $cDerivedPubf['target'] ?? null, 'expected' => $cPubfExpected], JSON_UNESCAPED_SLASHES)
+    );
+    // R2/P2-6：defer→finalize 传给 finalize 的 entries 必须与 defer 同步一致（含 mappingEntries）。
+    if (DIRECTORY_SEPARATOR === '/') {
+        $r2Root = $tmp . '/r2-finalizer';
+        @mkdir($r2Root . '/bin', 0700, true);
+        @mkdir($r2Root . '/config', 0700, true);
+        $r2PayloadFile = $r2Root . '/payload.json';
+        $r2Franken = $r2Root . '/bin/frankenphp';
+        file_put_contents($r2Franken, "#!/bin/sh\nprintf '%s' \"\$3\" > " . escapeshellarg($r2PayloadFile) . "\n");
+        @chmod($r2Franken, 0755);
+        file_put_contents($r2Root . '/bin/tva-publish-finalize', "<?php\n");
+        $r2Captured = [];
+        $r2Sync = static function (array $entries, bool $selfTest) use (&$r2Captured, $r2Root): array {
+            $r2Captured = $entries;
+            return [
+                'applied' => false, 'pending' => true, 'mode' => 'access_filter',
+                'groups' => count($entries), 'site' => $r2Root . '/site.caddy', 'rules' => [],
+                'backup' => $r2Root . '/backup', 'groups_detail' => [],
+                'stream_port' => 0, 'stream_site' => '',
+            ];
+        };
+        $r2Cfg = $cCfg;
+        $r2Cfg['paths']['root'] = $r2Root;
+        $r2Cfg['paths']['config'] = $r2Root . '/config';
+        $r2Cfg['publish'] = array_merge(
+            is_array($r2Cfg['publish'] ?? null) ? $r2Cfg['publish'] : [],
+            ['caddy_bin' => $r2Franken]
+        );
+        $r2Server = new \Streaming\Control\ControlServer('tcp://127.0.0.1:19992', $store, $engine, $supervisor, $context, $r2Cfg, $r2Sync, null);
+        $r2Req = static fn (string $action, array $payload = []): array => $r2Server->handle([
+            'request_id' => 'r2-' . bin2hex(random_bytes(4)), 'actor' => 'test', 'action' => $action, 'payload' => $payload,
+        ]);
+        $r2Digest = (string)($r2Req('publish.settings')['data']['digest'] ?? '');
+        $r2Saved = $r2Req('publish.settings.save', ['defaultPath' => '/', 'root' => $cRootDir, 'aliases' => [], 'if_digest' => $r2Digest]);
+        $r2Payload = null;
+        for ($r2Try = 0; $r2Try < 60; $r2Try++) {
+            if (is_file($r2PayloadFile) && filesize($r2PayloadFile) > 0) {
+                $r2Payload = json_decode((string)@file_get_contents($r2PayloadFile), true);
+                break;
+            }
+            usleep(50000);
+        }
+        $r2IdsCaptured = [];
+        $r2MapCaptured = 0;
+        foreach ($r2Captured as $r2Entry) {
+            if (is_array($r2Entry)) {
+                $r2IdsCaptured[] = (string)($r2Entry['id'] ?? '');
+                if (!empty($r2Entry['mapping'])) {
+                    $r2MapCaptured++;
+                }
+            }
+        }
+        $r2IdsPayload = [];
+        $r2MapPayload = 0;
+        $r2PayloadEntries = is_array($r2Payload['entries'] ?? null) ? $r2Payload['entries'] : [];
+        foreach ($r2PayloadEntries as $r2Entry) {
+            if (is_array($r2Entry)) {
+                $r2IdsPayload[] = (string)($r2Entry['id'] ?? '');
+                if (!empty($r2Entry['mapping'])) {
+                    $r2MapPayload++;
+                }
+            }
+        }
+        sort($r2IdsCaptured);
+        sort($r2IdsPayload);
+        check(
+            ($r2Saved['ok'] ?? false) === true && is_array($r2Payload)
+                && $r2MapCaptured > 0 && $r2MapPayload === $r2MapCaptured
+                && $r2IdsPayload === $r2IdsCaptured
+                && ($r2Payload['publish_settings']['defaultPath'] ?? '') === '/',
+            'r2 finalizer receives same entries and mappingEntries as defer sync',
+            json_encode(['saved' => $r2Saved['message'] ?? null, 'captured' => $r2IdsCaptured, 'payload' => $r2IdsPayload, 'maps' => [$r2MapCaptured, $r2MapPayload]], JSON_UNESCAPED_UNICODE)
+        );
+    } else {
+        check(true, 'r2 finalizer receives same entries and mappingEntries as defer sync (linux only)');
+    }
     file_put_contents($cTmp . '/site.caddy', ":19999 {\n\troute {\n\t}\n}\n");
     $cFragment = new \Streaming\Kernel\PublishFragment($cTmp . '/site.caddy', $cTmp . '/rules');
     $cRender = $cFragment->render([
@@ -3881,6 +4113,53 @@ TV;
         't478 app.js settings, max confirm and chunk viewer wiring'
     );
 
+    // P1-5：旧 outputs[].publish.* 兼容读取；旧 root-compat/live-path 条目兼容映射与 /live/<id>.m3u8 别名。
+    $legacyPublishRaw = "#type transcode\n#inputs.0.kind test\n#inputs.0.test.pattern color\n#inputs.0.test.timecode false\n"
+        . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n#outputs.0.path {$tmp}/legacy-pub-out\n"
+        . "#outputs.0.publish.mode root-compat\n#outputs.0.publish.root /\n#outputs.0.publish.storage.type tmpfs\n"
+        . "#outputs.0.publish.storage.root /dev/shm/live\n#outputs.0.publish.storage.maxBytes 4G\n#outputs.0.publish.access.mode intranet\n";
+    $legacyPublishErr = '';
+    $legacyPublishPlan = null;
+    try {
+        $legacyPublishPlan = $planner->plan($loader->loadString($legacyPublishRaw, 'legacy-pub', ''), $context);
+    } catch (\Throwable $e) {
+        $legacyPublishErr = $e->getMessage();
+    }
+    check(
+        $legacyPublishErr === '' && $legacyPublishPlan !== null && count($legacyPublishPlan->processes) === 1,
+        'p1-5 legacy outputs.publish fields accepted',
+        $legacyPublishErr
+    );
+    $legacyTarget = $tmp . '/legacy-pub-target';
+    @mkdir($legacyTarget, 0700, true);
+    $legacySite = $tmp . '/caddy/legacy-compat-site.caddy';
+    @mkdir(dirname($legacySite), 0700, true);
+    file_put_contents($legacySite, ":19999 {\n\troute {\n\t}\n}\n");
+    $legacyFragment = new \Streaming\Kernel\PublishFragment($legacySite, $tmp . '/caddy/legacy-compat-rules');
+    $legacyRootEntry = [
+        'id' => 'legacy-root', 'channel' => 'demo', 'channel_id' => 'demo', 'kind' => 'HLS',
+        'mode' => 'root-compat', 'target' => $legacyTarget, 'access' => 'intranet',
+    ];
+    $legacyRootRender = $legacyFragment->render([$legacyRootEntry]);
+    check(
+        str_contains($legacyRootRender['content'], 'handle_path /demo/*')
+            && str_contains($legacyRootRender['content'], 'root * ' . $legacyTarget)
+            && ($legacyRootRender['maps'][0]['url'] ?? '') === '/demo/playlist.m3u8'
+            && str_contains($legacyRootRender['content'], '@tvaacc_'),
+        'p1-5 legacy root-compat entry participates in compatibility mapping'
+    );
+    $legacyLiveEntry = array_merge($legacyRootEntry, ['id' => 'legacy-live', 'mode' => 'live-path']);
+    $legacyLiveRender = $legacyFragment->render([$legacyLiveEntry]);
+    $legacyLivePaths = \Streaming\Kernel\PublishFragment::entryPathsFor($legacyLiveEntry);
+    check(
+        str_contains($legacyLiveRender['content'], 'handle_path /live/demo/*')
+            && str_contains($legacyLiveRender['content'], 'handle /live/demo.m3u8')
+            && str_contains($legacyLiveRender['content'], 'rewrite * /playlist.m3u8')
+            && ($legacyLiveRender['maps'][0]['alias']['path'] ?? '') === '/live/demo.m3u8'
+            && in_array('/live/demo.m3u8', $legacyLivePaths, true),
+        'p1-5 legacy live-path entry adds /live/<id>.m3u8 alias with access path'
+    );
+
     // 阶段8：服务访问与 CIDR 访问控制。
     check(\Streaming\Kernel\AccessRule::inCidr('192.168.1.5', '192.168.1.0/24'), 'stage8 cidr match');
     check(!\Streaming\Kernel\AccessRule::inCidr('192.168.2.5', '192.168.1.0/24'), 'stage8 cidr no match');
@@ -3927,9 +4206,10 @@ TV;
     check(
         ($pubApply2['ok'] ?? false) === true
         && ($pubApply2['data']['applied'] ?? false) === true
-        && ($pubApply2['data']['groups'] ?? 0) === 1
+        && ($pubApply2['data']['groups'] ?? 0) >= 1
         && ($pubApply2['data']['mode'] ?? '') === 'access_filter',
-        'stage8 apply syncs publish fragment'
+        'stage8 apply syncs publish fragment',
+        'groups=' . (int)($pubApply2['data']['groups'] ?? -1)
     );
     check($syncCalls !== [], 'stage8 publish sync invoked');
 

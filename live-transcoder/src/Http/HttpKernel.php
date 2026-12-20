@@ -2662,13 +2662,19 @@ final class HttpKernel
             }
         }
         // T4-45：探针地址必须与真实映射一致，一律用 /live/<channel_id>/<file>，不用可读名裸拼。
-        if ((string)($entry['mode'] ?? '') === 'frampp-subpath') {
+        // P1-5：旧 root-compat（/<id>/…）与 live-path（/live/<id>.m3u8）按兼容映射探针。
+        $entryMode = (string)($entry['mode'] ?? '');
+        if (in_array($entryMode, ['frampp-subpath', 'root-compat', 'live-path'], true)) {
             $channelId = $this->publishChannelId($channel, (string)($entry['channel_id'] ?? ''));
             if ($channelId !== '') {
                 $entry['channel_id'] = $channelId;
-                $suffix = strtoupper((string)($entry['kind'] ?? 'HLS')) === 'DASH' ? 'manifest.mpd' : 'playlist.m3u8';
-                $entry['path'] = '/live/' . $channelId;
-                $entry['url'] = $entry['path'] . '/' . $suffix;
+                $dash = strtoupper((string)($entry['kind'] ?? 'HLS')) === 'DASH';
+                $suffix = $dash ? 'manifest.mpd' : 'playlist.m3u8';
+                $base = $entryMode === 'root-compat' ? '/' . $channelId : '/live/' . $channelId;
+                $entry['path'] = $base;
+                $entry['url'] = $entryMode === 'live-path'
+                    ? '/live/' . $channelId . ($dash ? '.mpd' : '.m3u8')
+                    : $base . '/' . $suffix;
             }
         }
         $result = $probe->probe($entry);
@@ -2740,21 +2746,31 @@ final class HttpKernel
      */
     private function publishTargetInfo(string $channel, string $outputName): array
     {
-        $info = $this->configInfo($channel);
-        foreach ($info['outputs'] as $output) {
-            if (!is_array($output)) {
-                continue;
-            }
-            if ($outputName !== '' && (string)($output['name'] ?? '') !== $outputName) {
-                continue;
-            }
-            return [
-                'target' => (string)($output['path'] ?? ($output['url'] ?? '')),
-                'segment' => (string)($output['segment'] ?? ''),
-                'type' => strtolower((string)($output['type'] ?? '')),
-            ];
+        $path = $this->tvlistPath($channel);
+        if (!is_file($path)) {
+            return ['target' => '', 'segment' => '', 'type' => ''];
         }
-        return ['target' => '', 'segment' => '', 'type' => ''];
+        try {
+            $config = (new ConfigLoader())->loadFile($path);
+        } catch (\Throwable $e) {
+            return ['target' => '', 'segment' => '', 'type' => ''];
+        }
+        // P1-4a：follow 输出的目录由 publish settings 推导，不能只读显式 path/url。
+        $appConfig = [
+            'paths' => is_array($this->config['paths'] ?? null) ? $this->config['paths'] : [],
+            'storage' => is_array($this->config['storage'] ?? null) ? $this->config['storage'] : [],
+        ];
+        $registry = new \Streaming\Kernel\PublishRegistry(
+            rtrim((string)($this->config['paths']['config'] ?? ''), '/\\') . '/publish.json'
+        );
+        $settings = \Streaming\Kernel\PublishSettings::resolve($registry->settings());
+        $channelId = $this->publishChannelId($channel, '');
+        $info = \Streaming\Kernel\PublishMapping::targetInfo($appConfig, $settings, $channelId, $config->data, $outputName);
+        return [
+            'target' => (string)$info['target'],
+            'segment' => (string)$info['segment'],
+            'type' => (string)$info['type'],
+        ];
     }
 
     /**
@@ -2947,6 +2963,8 @@ final class HttpKernel
                 $suffix = $type === 'dash' ? 'manifest.mpd' : 'playlist.m3u8';
                 // T4-45：URL 用 channel_id，不用可读名裸拼。
                 $channelId = $this->publishChannelId($name, (string)($row['channel_id'] ?? ''));
+                // P1-4a：follow 输出也解析出实际目录（settings 推导），不因无显式 path 而丢失 target。
+                $targetInfo = $this->publishTargetInfo($name, (string)($output['name'] ?? $type));
                 $services[] = [
                     'id' => 'svc-' . $channelId . '-' . $type,
                     'channel' => $name,
@@ -2960,8 +2978,8 @@ final class HttpKernel
                     'access' => 'intranet',
                     'allow' => '',
                     'deny' => '',
-                    'target' => (string)($output['path'] ?? ($output['url'] ?? '')),
-                    'segment' => (string)($output['segment'] ?? ''),
+                    'target' => (string)($targetInfo['target'] !== '' ? $targetInfo['target'] : (string)($output['path'] ?? ($output['url'] ?? ''))),
+                    'segment' => (string)($targetInfo['segment'] !== '' ? $targetInfo['segment'] : (string)($output['segment'] ?? '')),
                     'checked' => 0,
                 ];
             }

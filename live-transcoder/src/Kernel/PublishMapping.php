@@ -107,6 +107,7 @@ final class PublishMapping
                 'kind' => strtoupper($type),
                 'abr' => $abbr,
                 'target' => rtrim($target, '/\\'),
+                'segment' => (string)($output['segment'] ?? ''),
                 'mode' => $mode,
                 'followsDefault' => $follows,
                 'effectiveMaxBytes' => $effectiveMax,
@@ -114,6 +115,31 @@ final class PublishMapping
             ];
         }
         return $out;
+    }
+
+    /**
+     * 解析频道某个 HLS/DASH 输出的实际目录/切片时长/类型（含 follow 与存储根推导）。
+     *
+     * @param array<string,mixed> $appConfig
+     * @param array<string,mixed> $settings
+     * @param array<string,mixed> $data
+     * @return array{name:string,target:string,segment:string,type:string,mode:string}
+     */
+    public static function targetInfo(array $appConfig, array $settings, string $channelId, array $data, string $outputName = ''): array
+    {
+        foreach (self::outputs($appConfig, $data, $channelId, $settings) as $out) {
+            if ($outputName !== '' && (string)$out['name'] !== $outputName) {
+                continue;
+            }
+            return [
+                'name' => (string)$out['name'],
+                'target' => (string)$out['target'],
+                'segment' => (string)($out['segment'] ?? ''),
+                'type' => (string)$out['type'],
+                'mode' => (string)$out['mode'],
+            ];
+        }
+        return ['name' => '', 'target' => '', 'segment' => '', 'type' => '', 'mode' => ''];
     }
 
     /**
@@ -292,9 +318,21 @@ final class PublishMapping
         $entries = [];
         $covered = [];
         foreach ($legacyEntries as $legacy) {
-            if (is_array($legacy) && (string)($legacy['mode'] ?? '') === 'frampp-subpath') {
-                $covered[rtrim((string)($legacy['path'] ?? ''), '/') . '|' . rtrim((string)($legacy['target'] ?? ''), '/\\')] = $legacy;
+            if (!is_array($legacy)) {
+                continue;
             }
+            $legacyMode = (string)($legacy['mode'] ?? '');
+            $legacyId = (string)($legacy['channel_id'] ?? '');
+            if ($legacyMode === 'frampp-subpath') {
+                $legacyPath = rtrim((string)($legacy['path'] ?? ''), '/');
+            } elseif ($legacyMode === 'root-compat' && \Streaming\Kernel\ChannelId::isValid($legacyId)) {
+                $legacyPath = '/' . $legacyId;
+            } elseif ($legacyMode === 'live-path' && \Streaming\Kernel\ChannelId::isValid($legacyId)) {
+                $legacyPath = '/live/' . $legacyId;
+            } else {
+                continue;
+            }
+            $covered[$legacyPath . '|' . rtrim((string)($legacy['target'] ?? ''), '/\\')] = $legacy;
         }
         foreach ($channels as $channel) {
             $name = (string)$channel['channel'];

@@ -1018,6 +1018,8 @@ final class Plugin implements PluginInterface
             }
             $this->rejectUnknownKeys($item, [
                 'name', 'type', 'profile', 'path', 'url', 'target', 'segment', 'list', 'map', 'abr', 'deleteThreshold', 'storage', 'pathMode',
+                // P1-5：旧版 outputs[].publish.*（mode/root/storage/access/port）仅兼容读取，不再作为新配置入口。
+                'publish',
             ], "outputs.{$index}", $errors);
             // T4-98：输出目录模式 follow（跟随服务访问缺省根）或 custom（用户自定义目录）。
             $pathMode = strtolower(trim((string)($item['pathMode'] ?? '')));

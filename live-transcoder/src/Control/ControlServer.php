@@ -1250,7 +1250,7 @@ final class ControlServer
         $entry['apply_state'] = ($synced['pending'] ?? false) === true ? 'applying' : 'applied';
         $registry->upsert($entry);
         if (($synced['pending'] ?? false) === true) {
-            $pid = $this->spawnFinalizer($this->enrichPublishEntries($registry->all()), true, (string)($synced['backup'] ?? ''), $id);
+            $pid = $this->spawnFinalizer($registry->all(), true, (string)($synced['backup'] ?? ''), $id);
             if ($pid === '') {
                 $entry['apply_state'] = 'pending';
                 $registry->upsert($entry);
@@ -1291,7 +1291,7 @@ final class ControlServer
             throw $e;
         }
         if (($synced['pending'] ?? false) === true) {
-            $synced['finalizer_pid'] = $this->spawnFinalizer($this->enrichPublishEntries($remaining), $remaining !== [], (string)($synced['backup'] ?? ''), $id);
+            $synced['finalizer_pid'] = $this->spawnFinalizer($remaining, $remaining !== [], (string)($synced['backup'] ?? ''), $id);
         }
         $this->store->addEvent(
             null,
@@ -1351,7 +1351,7 @@ final class ControlServer
         $entry['apply_state'] = ($synced['pending'] ?? false) === true ? 'applying' : 'applied';
         $registry->upsert($entry);
         if (($synced['pending'] ?? false) === true) {
-            $pid = $this->spawnFinalizer($this->enrichPublishEntries($registry->all()), true, (string)($synced['backup'] ?? ''), $id);
+            $pid = $this->spawnFinalizer($registry->all(), true, (string)($synced['backup'] ?? ''), $id);
             if ($pid === '') {
                 $entry['apply_state'] = 'pending';
                 $registry->upsert($entry);
@@ -1498,7 +1498,7 @@ final class ControlServer
         }
         $pid = '';
         if (($synced['pending'] ?? false) === true) {
-            $pid = $this->spawnFinalizer($this->enrichPublishEntries($registry->all()), true, (string)($synced['backup'] ?? ''), 'settings', $new);
+            $pid = $this->spawnFinalizer($registry->all(), true, (string)($synced['backup'] ?? ''), 'settings', $new);
             $synced['finalizer_pid'] = $pid;
         }
         $registry->saveMappingState([
@@ -1575,7 +1575,7 @@ final class ControlServer
         $settings = \Streaming\Kernel\PublishSettings::resolve($registry->settings());
         $synced = $this->syncPublish($registry->all(), true, true, true);
         if (($synced['pending'] ?? false) === true) {
-            $synced['finalizer_pid'] = $this->spawnFinalizer($this->enrichPublishEntries($registry->all()), true, (string)($synced['backup'] ?? ''), 'mapping', $settings);
+            $synced['finalizer_pid'] = $this->spawnFinalizer($registry->all(), true, (string)($synced['backup'] ?? ''), 'mapping', $settings);
         }
         $registry->saveMappingState([
             'applied' => ($synced['pending'] ?? false) !== true,
@@ -1595,14 +1595,13 @@ final class ControlServer
      * @param list<array<string,mixed>> $entries
      * @return array<string,mixed>
      */
-    private function syncPublish(array $entries, bool $selfTest, bool $defer = false, bool $includeMapping = false): array
+    private function syncPublish(array $entries, bool $selfTest, bool $defer = false, bool $includeMapping = true): array
     {
         $publishSettings = \Streaming\Kernel\PublishSettings::resolve($this->publishRegistry()->settings());
-        if ($includeMapping) {
-            $mappingEntries = \Streaming\Kernel\PublishMapping::mappingEntries($this->config, $publishSettings, $this->publishChannelList(), $entries);
-            $entries = array_merge($entries, $mappingEntries);
-        }
-        $entries = $this->enrichPublishEntries($entries);
+        // R1：重建片段时始终合并 settings 映射入口；只存/删单个入口不得移除映射 URL。
+        $entries = $includeMapping
+            ? $this->publishEntries($entries, $publishSettings)
+            : $this->enrichPublishEntries($entries);
         $this->validatePublishEntries($entries);
         try {
             if ($this->publishSync !== null) {
@@ -1617,6 +1616,29 @@ final class ControlServer
     }
 
     /**
+     * R1/R2：延迟应用与 finalize 必须使用同一套 entries（registry 入口 + settings 生成的 mappingEntries）。
+     * 先补全入口字段再生成 mappingEntries，避免旧入口 target 为空导致重复映射。
+     *
+     * @param list<array<string,mixed>> $entries
+     * @param array<string,mixed>|null $publishSettings
+     * @return list<array<string,mixed>>
+     */
+    private function publishEntries(array $entries, ?array $publishSettings = null): array
+    {
+        $publishSettings = $publishSettings !== null
+            ? $publishSettings
+            : \Streaming\Kernel\PublishSettings::resolve($this->publishRegistry()->settings());
+        $base = $this->enrichPublishEntries($entries);
+        $mappingEntries = \Streaming\Kernel\PublishMapping::mappingEntries(
+            $this->config,
+            $publishSettings,
+            $this->publishChannelList(),
+            $base
+        );
+        return $this->enrichPublishEntries(array_merge($base, $mappingEntries));
+    }
+
+    /**
      * 延迟应用：管理台请求由即将被重启的 frankenphp 进程处理，同步重启会掐断响应，
      * 所以这里只写好片段并校验，重启+自测交给 detach 的 bin/tva-publish-finalize。
      *
@@ -1624,7 +1646,11 @@ final class ControlServer
      */
     private function spawnFinalizer(array $entries, bool $selfTest, string $backup, string $id, array $settings = []): string
     {
-        $settings = $settings !== [] ? $settings : $this->publishRegistry()->settings();
+        $publishSettings = \Streaming\Kernel\PublishSettings::resolve(
+            $settings !== [] ? $settings : $this->publishRegistry()->settings()
+        );
+        // R2/P2-6：finalize 用与 defer 同步相同的完整 entries 渲染与清理规则，避免删掉仍被片段引用的 rules。
+        $entries = $this->publishEntries($entries, $publishSettings);
         $publish = is_array($this->config['publish'] ?? null) ? $this->config['publish'] : [];
         $frankenphp = (string)($publish['caddy_bin'] ?? '');
         $root = rtrim((string)($this->config['paths']['root'] ?? ''), '/\\');
@@ -1634,7 +1660,7 @@ final class ControlServer
         }
         $payload = (string)json_encode(
             ['id' => $id, 'entries' => $entries, 'self_test' => $selfTest, 'backup' => $backup,
-                'publish_settings' => \Streaming\Kernel\PublishSettings::resolve($settings)],
+                'publish_settings' => $publishSettings],
             JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
         );
         $log = $root . '/var/log/publish-finalize.log';
@@ -1719,27 +1745,20 @@ final class ControlServer
         if (!is_file($path)) {
             return ['target' => '', 'segment' => ''];
         }
-        $outputs = [];
-        foreach (file($path, FILE_IGNORE_NEW_LINES) ?: [] as $line) {
-            if (preg_match('/^#outputs\.(\d+)\.([A-Za-z0-9_.]+)\s+(.+)$/', $line, $m) === 1) {
-                $outputs[(int)$m[1]][$m[2]] = trim($m[3]);
-            }
+        try {
+            $config = (new ConfigLoader())->loadFile($path);
+        } catch (\Throwable $e) {
+            return ['target' => '', 'segment' => ''];
         }
-        foreach ($outputs as $output) {
-            $type = strtolower((string)($output['type'] ?? ''));
-            if (!in_array($type, ['hls', 'dash'], true)) {
-                continue;
-            }
-            $name = (string)($output['name'] ?? $type);
-            if ($outputName !== '' && $name !== $outputName) {
-                continue;
-            }
-            return [
-                'target' => (string)($output['path'] ?? ''),
-                'segment' => (string)($output['segment'] ?? ''),
-            ];
-        }
-        return ['target' => '', 'segment' => ''];
+        // P1-4a：follow 输出的目录由 publish settings 推导，不能只读显式 path/url。
+        $appConfig = [
+            'paths' => is_array($this->config['paths'] ?? null) ? $this->config['paths'] : [],
+            'storage' => is_array($this->config['storage'] ?? null) ? $this->config['storage'] : [],
+        ];
+        $settings = \Streaming\Kernel\PublishSettings::resolve($this->publishRegistry()->settings());
+        $channelId = $this->channelIdFor($channel);
+        $info = \Streaming\Kernel\PublishMapping::targetInfo($appConfig, $settings, $channelId, $config->data, $outputName);
+        return ['target' => (string)$info['target'], 'segment' => (string)$info['segment']];
     }
 
     /**
@@ -1767,11 +1786,24 @@ final class ControlServer
                 if ((string)($entry['segment'] ?? '') === '') {
                     $entry['segment'] = $info['segment'];
                 }
-                if ((string)($entry['mode'] ?? '') === 'frampp-subpath') {
-                    $base = '/live/' . (string)$entry['channel_id'];
-                    $entry['path'] = $base;
-                    $suffix = strtoupper((string)($entry['kind'] ?? 'HLS')) === 'DASH' ? 'manifest.mpd' : 'playlist.m3u8';
-                    $entry['url'] = $base . '/' . $suffix;
+                $mode = (string)($entry['mode'] ?? '');
+                $channelId = (string)($entry['channel_id'] ?? '');
+                if ($channelId !== '' && in_array($mode, ['frampp-subpath', 'root-compat', 'live-path'], true)) {
+                    $dash = strtoupper((string)($entry['kind'] ?? 'HLS')) === 'DASH';
+                    $suffix = $dash ? 'manifest.mpd' : 'playlist.m3u8';
+                    if ($mode === 'frampp-subpath') {
+                        $base = '/live/' . $channelId;
+                        $entry['path'] = $base;
+                        $entry['url'] = $base . '/' . $suffix;
+                    } elseif ($mode === 'root-compat') {
+                        $base = '/' . $channelId;
+                        $entry['path'] = $base;
+                        $entry['url'] = $base . '/' . $suffix;
+                    } else {
+                        // 旧 live-path：/live/<id>.m3u8（DASH .mpd）兼容别名。
+                        $entry['path'] = '/live/' . $channelId;
+                        $entry['url'] = '/live/' . $channelId . ($dash ? '.mpd' : '.m3u8');
+                    }
                 }
             }
             $result[] = $entry;

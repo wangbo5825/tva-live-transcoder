@@ -112,6 +112,11 @@ final class Supervisor
             $roles[$spec->role] = true;
             $taskId = $config->name . ':' . $spec->role;
             $specHash = $this->specHash($config, $spec);
+            $existingTask = $this->store->getTask($taskId);
+            // P1-4b：effective spec/target 变化（如 follow 输出随 publish.root 移动）需要滚动重启存活进程。
+            $specChanged = $existingTask !== null
+                && trim((string)($existingTask['spec_hash'] ?? '')) !== ''
+                && (string)($existingTask['spec_hash'] ?? '') !== $specHash;
             $this->store->upsertTask($taskId, $config->name, $spec->role, $desiredOn ? 'on' : 'off', $specHash);
             // T6-04：批处理任务（thumbnail/sprite/multi-pass 第一遍）状态不参与频道聚合，也不能把频道拖成 DEGRADED。
             $isBatch = (string)($spec->labels['batch'] ?? '') === '1';
@@ -135,51 +140,60 @@ final class Supervisor
 
             if ($this->isTaskAlive($task)) {
                 $current = (string)($task['state'] ?? '');
-                // T3-01：健康失败（DEGRADED）不能被 reconcile 覆盖成 RUNNING；
-                // 持续失败达到阈值才升级为重启（事件 reason=health，进入退避，避免抖动）。
-                if ($current === 'DEGRADED') {
-                    if (!$this->degradedRestartDue($task)) {
-                        $stateOut('DEGRADED');
-                        continue;
-                    }
-                    $this->store->addEvent($taskId, $config->name, 'task.restart', 'DEGRADED', 'STOPPING', 'health');
-                    if ($this->stopTask($config->name, $spec, $taskId)) {
-                        $stopped++;
-                    }
-                    $task = $this->store->getTask($taskId);
-                    if ($task !== null && !$this->isTaskAlive($task)) {
-                        $task['stall_since'] = null;
-                        $this->recordFailure($config->name, $taskId, $task, $spec, 'health');
-                        $after = $this->store->getTask($taskId);
-                        $states[] = (string)($after['state'] ?? 'BACKOFF');
-                    } else {
-                        $stateOut('DEGRADED');
-                    }
-                    continue;
-                }
-                if ($current !== 'RUNNING') {
-                    $this->store->updateTask($taskId, ['state' => 'RUNNING']);
-                    $this->store->addEvent($taskId, $config->name, 'task.recovered', $current, 'RUNNING');
-                }
-                // T3-03：稳定运行超过窗口后清零失败计数（避免历史失败导致后续频繁熔断）。
-                if ((int)($task['attempts'] ?? 0) > 0) {
-                    $run = $this->store->latestRun($taskId);
-                    $startedAt = (int)($run['started_at'] ?? 0);
-                    $stableAfter = max(60, (int)round($spec->restart->windowMs / 1000));
-                    if ($startedAt > 0 && time() - $startedAt >= $stableAfter) {
-                        $this->store->updateTask($taskId, ['attempts' => 0]);
-                        $this->store->addEvent($taskId, $config->name, 'task.stable', 'RUNNING', 'RUNNING', 'stable', 'reset attempts');
-                    }
-                }
-                if ($this->scheduledRestartDue($task)) {
-                    $this->store->addEvent($taskId, $config->name, 'restart.scheduled', 'RUNNING', 'STOPPING', 'interval');
+                if ($specChanged) {
+                    // P1-4b：spec_hash 已更新为新计划；这里只滚动重启一次，下一轮 hash 相同不会循环重启。
+                    $this->store->addEvent($taskId, $config->name, 'task.restart', $current, 'STOPPING', 'spec');
                     if ($this->stopTask($config->name, $spec, $taskId)) {
                         $stopped++;
                     }
                     $task = $this->store->getTask($taskId);
                 } else {
-                    $stateOut('RUNNING');
-                    continue;
+                    // T3-01：健康失败（DEGRADED）不能被 reconcile 覆盖成 RUNNING；
+                    // 持续失败达到阈值才升级为重启（事件 reason=health，进入退避，避免抖动）。
+                    if ($current === 'DEGRADED') {
+                        if (!$this->degradedRestartDue($task)) {
+                            $stateOut('DEGRADED');
+                            continue;
+                        }
+                        $this->store->addEvent($taskId, $config->name, 'task.restart', 'DEGRADED', 'STOPPING', 'health');
+                        if ($this->stopTask($config->name, $spec, $taskId)) {
+                            $stopped++;
+                        }
+                        $task = $this->store->getTask($taskId);
+                        if ($task !== null && !$this->isTaskAlive($task)) {
+                            $task['stall_since'] = null;
+                            $this->recordFailure($config->name, $taskId, $task, $spec, 'health');
+                            $after = $this->store->getTask($taskId);
+                            $states[] = (string)($after['state'] ?? 'BACKOFF');
+                        } else {
+                            $stateOut('DEGRADED');
+                        }
+                        continue;
+                    }
+                    if ($current !== 'RUNNING') {
+                        $this->store->updateTask($taskId, ['state' => 'RUNNING']);
+                        $this->store->addEvent($taskId, $config->name, 'task.recovered', $current, 'RUNNING');
+                    }
+                    // T3-03：稳定运行超过窗口后清零失败计数（避免历史失败导致后续频繁熔断）。
+                    if ((int)($task['attempts'] ?? 0) > 0) {
+                        $run = $this->store->latestRun($taskId);
+                        $startedAt = (int)($run['started_at'] ?? 0);
+                        $stableAfter = max(60, (int)round($spec->restart->windowMs / 1000));
+                        if ($startedAt > 0 && time() - $startedAt >= $stableAfter) {
+                            $this->store->updateTask($taskId, ['attempts' => 0]);
+                            $this->store->addEvent($taskId, $config->name, 'task.stable', 'RUNNING', 'RUNNING', 'stable', 'reset attempts');
+                        }
+                    }
+                    if ($this->scheduledRestartDue($task)) {
+                        $this->store->addEvent($taskId, $config->name, 'restart.scheduled', 'RUNNING', 'STOPPING', 'interval');
+                        if ($this->stopTask($config->name, $spec, $taskId)) {
+                            $stopped++;
+                        }
+                        $task = $this->store->getTask($taskId);
+                    } else {
+                        $stateOut('RUNNING');
+                        continue;
+                    }
                 }
             }
 

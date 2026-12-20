@@ -195,7 +195,9 @@ final class PublishFragment
      */
     public function mapping(array $entry): ?array
     {
-        if ((string)($entry['mode'] ?? '') !== 'frampp-subpath') {
+        $mode = (string)($entry['mode'] ?? '');
+        // P1-5：旧条目兼容——root-compat ≡ 缺省路径 /（<id>/…）；live-path ≡ /live/<id>/… + /live/<id>.m3u8 别名。
+        if (!in_array($mode, ['frampp-subpath', 'root-compat', 'live-path'], true)) {
             return null;
         }
         $id = (string)($entry['channel_id'] ?? '');
@@ -212,14 +214,25 @@ final class PublishFragment
         }
         // T4-87：映射前缀可配置（path=<前缀>/<channel_id>；旧条目仍为 /live/<id>）。
         $base = '/live/' . $id;
-        $rawPath = rtrim(trim((string)($entry['path'] ?? '')), '/');
-        if ($rawPath !== '' && preg_match('#^/[a-z0-9_/-]+$#', $rawPath) === 1
-            && str_ends_with($rawPath, '/' . $id) && !str_contains($rawPath, '..')) {
-            $base = $rawPath;
+        if ($mode === 'root-compat') {
+            $base = '/' . $id;
+        } elseif ($mode === 'frampp-subpath') {
+            $rawPath = rtrim(trim((string)($entry['path'] ?? '')), '/');
+            if ($rawPath !== '' && preg_match('#^/[a-z0-9_/-]+$#', $rawPath) === 1
+                && str_ends_with($rawPath, '/' . $id) && !str_contains($rawPath, '..')) {
+                $base = $rawPath;
+            }
         }
-        $suffix = strtoupper((string)($entry['kind'] ?? 'HLS')) === 'DASH'
-            ? 'manifest.mpd'
-            : (!empty($entry['abr']) ? 'master.m3u8' : 'playlist.m3u8');
+        $dash = strtoupper((string)($entry['kind'] ?? 'HLS')) === 'DASH';
+        $suffix = $dash ? 'manifest.mpd' : (!empty($entry['abr']) ? 'master.m3u8' : 'playlist.m3u8');
+        $alias = null;
+        if (preg_match('#^/live/([a-z0-9]+)$#', $base, $m) === 1) {
+            // 旧 live-path 兼容别名：/live/<id>.m3u8 → playlist/master；DASH → /live/<id>.mpd。
+            $alias = [
+                'path' => '/live/' . $id . ($dash ? '.mpd' : '.m3u8'),
+                'file' => '/' . $suffix,
+            ];
+        }
         return [
             'entry' => (string)($entry['id'] ?? ''),
             'channel' => (string)($entry['channel'] ?? ''),
@@ -228,6 +241,7 @@ final class PublishFragment
             'base' => $base,
             'paths' => [$base, $base . '/*'],
             'url' => $base . '/' . $suffix,
+            'alias' => $alias,
             'key' => substr(sha1($id . '|' . $target . '|' . $base), 0, 10),
         ];
     }
@@ -243,11 +257,21 @@ final class PublishFragment
     {
         // handle_path 只接受字面量路径（不接受命名 matcher），并且会把 /live/<id> 前缀去掉；
         // 不用它的话 file_server 会去找 <root>/live/<id>/playlist.m3u8（实测 404）。
-        return "\t# 发布映射 {$this->comment($entry)} → {$map['base']}\n"
+        $out = "\t# 发布映射 {$this->comment($entry)} → {$map['base']}\n"
             . "\thandle_path {$map['base']}/* {\n"
             . "\t\troot * {$map['target']}\n"
             . "\t\tfile_server\n"
             . "\t}";
+        $alias = is_array($map['alias'] ?? null) ? $map['alias'] : null;
+        if ($alias !== null) {
+            $out .= "\n\t# 旧 live-path 兼容别名 {$alias['path']} → {$alias['file']}\n"
+                . "\thandle {$alias['path']} {\n"
+                . "\t\troot * {$map['target']}\n"
+                . "\t\trewrite * {$alias['file']}\n"
+                . "\t\tfile_server\n"
+                . "\t}";
+        }
+        return $out;
     }
 
     /**
@@ -326,17 +350,30 @@ final class PublishFragment
      */
     public static function entryPathsFor(array $entry): array
     {
-        if ((string)($entry['mode'] ?? '') !== 'frampp-subpath') {
+        $mode = (string)($entry['mode'] ?? '');
+        if ($mode === 'frampp-subpath') {
+            $path = rtrim(trim((string)($entry['path'] ?? '')), '/');
+        } elseif (in_array($mode, ['root-compat', 'live-path'], true)) {
+            $id = (string)($entry['channel_id'] ?? '');
+            if (!ChannelId::isValid($id)) {
+                return [];
+            }
+            $path = $mode === 'root-compat' ? '/' . $id : '/live/' . $id;
+        } else {
             return [];
         }
-        $path = rtrim(trim((string)($entry['path'] ?? '')), '/');
         if ($path === '' || !str_starts_with($path, '/') || str_contains($path, '..')) {
             return [];
         }
         if (preg_match('#^/[A-Za-z0-9._/-]+$#', $path) !== 1) {
             return [];
         }
-        return [$path, $path . '/*'];
+        $paths = [$path, $path . '/*'];
+        if (preg_match('#^/live/([a-z0-9]+)$#', $path, $m) === 1) {
+            $dash = strtoupper((string)($entry['kind'] ?? 'HLS')) === 'DASH';
+            $paths[] = '/live/' . $m[1] . ($dash ? '.mpd' : '.m3u8');
+        }
+        return $paths;
     }
 
     /**
