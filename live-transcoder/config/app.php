@@ -51,9 +51,11 @@ return [
         'max_spawn_per_cycle' => 3,
         'log_keep_days' => 7,
         'log_max_bytes_per_channel' => 524288000,
-        // ffmpeg 转码日志级别（error/warning/info/verbose/debug）：info 保留输入流分析与每秒统计，
-        // 用于判断节目源状态；越细日志增长越快，仍受保留天数/每频道上限约束。
-        'log_ffmpeg_level' => 'warning',
+        // ffmpeg 转码日志级别（error/warning/info/verbose/debug/trace，trace 最高）：默认 info，
+        // 保留输入流分析与每秒统计，用于判断节目源状态；越细日志增长越快，仍受保留天数/每频道上限约束。
+        'log_ffmpeg_level' => 'info',
+        // T4-77：默认保存完整输出（原始 stdout/stderr 全量写入实例日志，不传 -hide_banner/-nostats）。
+        'log_ffmpeg_full' => true,
         // W66：过期切片兜底清理间隔（秒）：定期扫描 HLS/DASH 输出目录，删除未被播放列表引用且超过保留窗口的旧切片；
         // 0 或 off 关闭；默认 300 秒（5 分钟）。
         'segment_sweep_seconds' => 300,

@@ -78,7 +78,8 @@ final class ConfigLoader
         }
 
         // 该字段的合法值是 "off"/"on"/"0" 字符串，不能按布尔值或整数解析。
-        if (in_array($key, ['lifecycle.restartInterval', 'lifecycle.onDemand', 'preview.retention', 'hls.initTime', 'storage.maxAge'], true)) {
+        // T4-77：log.fullOutput 的 inherit/true/false 与 log.ffmpegLevel 的 inherit/具体级别也按字符串保留。
+        if (in_array($key, ['lifecycle.restartInterval', 'lifecycle.onDemand', 'preview.retention', 'hls.initTime', 'storage.maxAge', 'log.ffmpegLevel', 'log.fullOutput'], true)) {
             return $value;
         }
         // T4-85：描述为自由文本（即使内容是数字/布尔字样也原样保留）。

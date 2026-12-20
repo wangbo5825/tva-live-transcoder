@@ -75,6 +75,7 @@ require_once __DIR__ . '/Kernel/ReconcileEngine.php';
 require_once __DIR__ . '/Kernel/HealthEngine.php';
 require_once __DIR__ . '/Kernel/QualityEvaluator.php';
 require_once __DIR__ . '/Kernel/IncidentRecorder.php';
+require_once __DIR__ . '/Kernel/RunOutput.php';
 require_once __DIR__ . '/Kernel/AlertEvaluator.php';
 require_once __DIR__ . '/Kernel/QualityProbe.php';
 require_once __DIR__ . '/Kernel/QualityEngine.php';

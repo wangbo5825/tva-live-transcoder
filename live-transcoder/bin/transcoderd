@@ -95,7 +95,13 @@ $keepDays = (int)($config['runtime']['log_keep_days'] ?? 7);
 $maxLogBytes = (int)($config['runtime']['log_max_bytes_per_channel'] ?? 524288000);
 $scheduler->every('health.stall', 1, static fn () => $health->sample());
 $scheduler->every('quality.check', 30, static fn () => $quality->checkAll());
-$scheduler->every('cleanup.logs', 3600, static fn () => $logCleaner->cleanup($config['paths']['logs'], $keepDays, $maxLogBytes), true);
+$scheduler->every('cleanup.logs', 3600, static function () use ($logCleaner, $config, $keepDays, $maxLogBytes, $store, $log): void {
+    // T4-77：日志清理保护运行中与最近完成/异常运行的日志，容量过小给出提示（不静默截断）。
+    $result = $logCleaner->cleanup($config['paths']['logs'], $keepDays, $maxLogBytes, $store);
+    if (($result['overQuota'] ?? false) === true) {
+        $log('warn', 'cleanup.logs ' . (string)($result['hint'] ?? 'log retention over quota'));
+    }
+}, true);
 $scheduler->every('cleanup.health', 3600, static fn () => $store->pruneHealthSamples(259200), true);
 $scheduler->every('cleanup.quality', 3600, static fn () => $store->pruneQualitySamples(\Streaming\Kernel\Edition::qualityRetentionSeconds()), true);
 $scheduler->every('cleanup.events', 3600, static fn () => $store->pruneEvents(\Streaming\Kernel\Edition::eventRetentionSeconds(), 5000), true);

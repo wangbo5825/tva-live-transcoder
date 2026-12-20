@@ -94,6 +94,9 @@ final class ProcessSpec
         public readonly ?string $singletonKey = null,
         public readonly array $dependsOn = [],
         public readonly array $labels = [],
+        /** T4-77：本次运行最终采用的转码日志级别与是否完整记录（写入 task_runs）。 */
+        public readonly string $logLevel = '',
+        public readonly bool $logFull = true,
     ) {}
 }
 
@@ -155,9 +158,12 @@ final class ChannelConfig
 
 final class RuntimeContext
 {
-    /** ffmpeg 转码日志级别白名单（运行设置 log_ffmpeg_level）。 */
-    public const FFMPEG_LOG_LEVELS = ['error', 'warning', 'info', 'verbose', 'debug'];
-    public const DEFAULT_FFMPEG_LOG_LEVEL = 'warning';
+    /** ffmpeg 转码日志级别白名单（运行设置 log_ffmpeg_level；trace 为最高程度）。 */
+    public const FFMPEG_LOG_LEVELS = ['error', 'warning', 'info', 'verbose', 'debug', 'trace'];
+    /** T4-77：默认级别由 warning 调为 info（保留输入流分析与每秒统计）。 */
+    public const DEFAULT_FFMPEG_LOG_LEVEL = 'info';
+    /** T4-77：默认保存完整输出（log_ffmpeg_full）。 */
+    public const DEFAULT_FFMPEG_LOG_FULL = true;
 
     /**
      * @param array<string,string> $paths
@@ -173,7 +179,27 @@ final class RuntimeContext
         public readonly string $php = '',
         /** T4-80~T4-82：全局 storage 配置（tmpfs.serviceRoot/preferMount、memorySweepSeconds/memoryHotInterval）。 */
         public readonly array $storage = [],
+        /** T4-77：全局是否保存完整输出（log_ffmpeg_full，默认 true）。 */
+        public readonly bool $logFfmpegFull = self::DEFAULT_FFMPEG_LOG_FULL,
     ) {}
+
+    /**
+     * T4-77：按当前全局运行设置复制一份上下文（用于运行设置变更后下次运行生效）。
+     */
+    public function withLogSettings(string $level, bool $full): self
+    {
+        return new self(
+            root: $this->root,
+            paths: $this->paths,
+            ffmpeg: $this->ffmpeg,
+            ffprobe: $this->ffprobe,
+            capabilities: $this->capabilities,
+            logFfmpegLevel: $level,
+            php: $this->php,
+            storage: $this->storage,
+            logFfmpegFull: $full,
+        );
+    }
 }
 
 final class PluginManifest

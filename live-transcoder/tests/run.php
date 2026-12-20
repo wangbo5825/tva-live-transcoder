@@ -354,11 +354,11 @@ try {
     }
     check($hasSegmentPattern, 'plan segment placeholder');
 
-    // W36：ffmpeg 日志级别（运行设置 log_ffmpeg_level）——默认 warning，可切 info，非法回落。
+    // W36/T4-77：ffmpeg 日志级别（运行设置 log_ffmpeg_level）——默认 info，可切 trace，非法回落。
     $logLevelAt = array_search('-loglevel', $argv, true);
     check(
-        $logLevelAt !== false && (string)($argv[$logLevelAt + 1] ?? '') === 'warning',
-        'w36 default loglevel warning'
+        $logLevelAt !== false && (string)($argv[$logLevelAt + 1] ?? '') === 'info',
+        'w36 default loglevel info'
     );
     $infoContext = new \Streaming\Contract\RuntimeContext(
         root: $root,
@@ -374,7 +374,7 @@ try {
         $infoAt !== false && (string)($infoArgv[$infoAt + 1] ?? '') === 'info',
         'w36 info loglevel applied'
     );
-    $badContext = new \Streaming\Contract\RuntimeContext(
+    $traceContext = new \Streaming\Contract\RuntimeContext(
         root: $root,
         paths: ['config' => $root . '/config/encoding-params', 'encoding_params' => $root . '/config/encoding-params', 'tvlist' => $root . '/config/tvlist'],
         ffmpeg: PHP_BINARY,
@@ -382,16 +382,36 @@ try {
         capabilities: null,
         logFfmpegLevel: 'trace',
     );
+    $traceArgv = $planner->plan($channel, $traceContext)->processes[0]->argv;
+    $traceAt = array_search('-loglevel', $traceArgv, true);
+    check(
+        $traceAt !== false && (string)($traceArgv[$traceAt + 1] ?? '') === 'trace',
+        't477 trace loglevel applied'
+    );
+    $badContext = new \Streaming\Contract\RuntimeContext(
+        root: $root,
+        paths: ['config' => $root . '/config/encoding-params', 'encoding_params' => $root . '/config/encoding-params', 'tvlist' => $root . '/config/tvlist'],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: null,
+        logFfmpegLevel: 'loud',
+    );
     $badArgv = $planner->plan($channel, $badContext)->processes[0]->argv;
     $badAt = array_search('-loglevel', $badArgv, true);
     check(
-        $badAt !== false && (string)($badArgv[$badAt + 1] ?? '') === 'warning',
-        'w36 invalid loglevel falls back to warning'
+        $badAt !== false && (string)($badArgv[$badAt + 1] ?? '') === 'info',
+        'w36 invalid loglevel falls back to info'
     );
     check(
-        \Streaming\Contract\RuntimeContext::FFMPEG_LOG_LEVELS === ['error', 'warning', 'info', 'verbose', 'debug']
-            && \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL === 'warning',
+        \Streaming\Contract\RuntimeContext::FFMPEG_LOG_LEVELS === ['error', 'warning', 'info', 'verbose', 'debug', 'trace']
+            && \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL === 'info'
+            && \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_FULL === true,
         'w36 loglevel whitelist and default'
+    );
+    // T4-77：默认完整输出（full=true 时不传 -hide_banner/-nostats，保留进度统计）。
+    check(
+        !in_array('-hide_banner', $argv, true) && !in_array('-nostats', $argv, true),
+        't477 default full output omits hide_banner and nostats'
     );
     // GOP 跟随切片时长：segment=2、fps=25 → -g 50，否则编码器默认关键帧间隔会让切片变成 10 秒。
     $gopIndex = array_search('-g', $argv, true);
@@ -2852,6 +2872,17 @@ TV;
     @mkdir($cTmp . '/config', 0700, true);
     $fRegistry = new \Streaming\Kernel\PublishRegistry($cTmp . '/config/publish.json');
     $fRegistry->saveSettings(['defaultPath' => '/', 'root' => $cTmp . '/media/hls', 'aliases' => [], 'port' => 0]);
+    // 保存/删除入口必须保留 settings 与 mapping_state（真实站点验收 P0）。
+    $fRegistry->saveMappingState(['published' => true, 'pending' => false]);
+    $fRegistry->save([['id' => 'e1', 'channel' => 'c', 'mode' => 'frampp-subpath', 'path' => '/live/c']]);
+    check(
+        ($fRegistry->settings()['root'] ?? '') === $cTmp . '/media/hls'
+            && ($fRegistry->mappingState()['published'] ?? false) === true
+            && count($fRegistry->all()) === 1,
+        'w94 save entries keeps settings and mapping_state'
+    );
+    // 上面的最小入口夹具只用于验证 save() 保留 settings/mapping_state；清掉以免污染后续 publish.save 的入口校验。
+    $fRegistry->save([]);
     $fCtx = new RuntimeContext(
         root: $root,
         paths: ['config' => $cTmp . '/config', 'encoding_params' => $root . '/config/encoding-params', 'tvlist' => $cTmp . '/tvlist', 'media' => $cTmp . '/media'],
@@ -2986,7 +3017,13 @@ TV;
             && ($fPortConflict['status'] ?? 0) === 409
             && ($fPortMgmt['status'] ?? 0) === 422 && ($fPortLow['status'] ?? 0) === 422,
         'w90 legacy dedicated-port entry preserved and publish.port conflicts rejected',
-        json_encode(['conflict' => $fPortConflict['status'] ?? null, 'mgmt' => $fPortMgmt['status'] ?? null, 'low' => $fPortLow['status'] ?? null])
+        json_encode([
+            'oldDed' => ['ok' => $fOldDed['ok'] ?? null, 'code' => $fOldDed['code'] ?? null, 'message' => $fOldDed['message'] ?? null, 'id' => $fOldDed['data']['entry']['id'] ?? null],
+            'legend' => array_intersect_key((array)($fLegendState ?? []), ['id' => 1, 'mode' => 1, 'port' => 1]),
+            'conflict' => ['status' => $fPortConflict['status'] ?? null, 'code' => $fPortConflict['code'] ?? null, 'message' => $fPortConflict['message'] ?? null],
+            'mgmt' => ['status' => $fPortMgmt['status'] ?? null, 'code' => $fPortMgmt['code'] ?? null],
+            'low' => ['status' => $fPortLow['status'] ?? null, 'code' => $fPortLow['code'] ?? null],
+        ], JSON_UNESCAPED_UNICODE)
     );
     $fPortSave = $cReq('publish.settings.save', ['defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'port' => 18101, 'if_digest' => $fDigestNow]);
     $fPortGet = $cReq('publish.settings', []);
@@ -2995,7 +3032,7 @@ TV;
             && ($fPortGet['data']['published'] ?? false) === true
             && (int)($fPortGet['data']['mappingState']['stream_port'] ?? 0) === 18101,
         'w90 publish.port saved, applied and exposed in mapping state',
-        json_encode($fPortGet['data']['mappingState'] ?? null, JSON_UNESCAPED_UNICODE)
+        json_encode(['save' => ['ok' => $fPortSave['ok'] ?? null, 'code' => $fPortSave['code'] ?? null, 'message' => $fPortSave['message'] ?? null], 'settings' => $fPortGet['data']['settings'] ?? null, 'mapping' => $fPortGet['data']['mappingState'] ?? [], 'published' => $fPortGet['data']['published'] ?? null], JSON_UNESCAPED_UNICODE)
     );
     $fReg = new \Streaming\Kernel\PublishRegistry($cTmp . '/config/publish.json');
     $fReg->saveMappingState(['applied' => false, 'pending' => true, 'at' => time(), 'stream_port' => 18101]);
@@ -3101,7 +3138,7 @@ TV;
     ]);
     check(($badRange['code'] ?? '') === 'settings.invalid', 'stage7 settings range');
 
-    // W36：settings.save 接受枚举键 log_ffmpeg_level，拒绝非法值 422，并写入 runtime.json。
+    // W36/T4-77：settings.save 接受枚举键 log_ffmpeg_level（含 trace）与布尔键 log_ffmpeg_full，非法值 422。
     $levelSaved = $setServer->handle([
         'request_id' => 'req-set-level-1', 'actor' => 'test', 'action' => 'settings.save',
         'payload' => ['runtime' => ['log_ffmpeg_level' => 'info']],
@@ -3113,9 +3150,17 @@ TV;
     $levelJson = json_decode((string)file_get_contents($tmp . '/settings-config/runtime.json'), true);
     check(($levelJson['runtime']['log_ffmpeg_level'] ?? '') === 'info', 'w36 runtime.json stores level');
     check((int)($levelJson['runtime']['tick_ms'] ?? 0) === 2000, 'w36 enum save keeps numeric settings');
+    $levelTrace = $setServer->handle([
+        'request_id' => 'req-set-level-1b', 'actor' => 'test', 'action' => 'settings.save',
+        'payload' => ['runtime' => ['log_ffmpeg_level' => 'trace']],
+    ]);
+    check(
+        ($levelTrace['ok'] ?? false) === true && ($levelTrace['data']['runtime']['log_ffmpeg_level'] ?? '') === 'trace',
+        't477 settings save accepts trace'
+    );
     $levelBad = $setServer->handle([
         'request_id' => 'req-set-level-2', 'actor' => 'test', 'action' => 'settings.save',
-        'payload' => ['runtime' => ['log_ffmpeg_level' => 'trace']],
+        'payload' => ['runtime' => ['log_ffmpeg_level' => 'loud']],
     ]);
     check(($levelBad['code'] ?? '') === 'settings.invalid' && ($levelBad['status'] ?? 0) === 422, 'w36 invalid level 422');
     $levelUpper = $setServer->handle([
@@ -3123,18 +3168,63 @@ TV;
         'payload' => ['runtime' => ['log_ffmpeg_level' => 'INFO']],
     ]);
     check(($levelUpper['data']['runtime']['log_ffmpeg_level'] ?? '') === 'info', 'w36 level normalized lowercase');
-    // App::load 读取时非法值回落 warning（用可注入目录的同名合并函数验证）。
+    // T4-77：log_ffmpeg_full 必须是 JSON 布尔；非 bool 422，保存后写入 runtime.json。
+    $fullSaved = $setServer->handle([
+        'request_id' => 'req-set-full-1', 'actor' => 'test', 'action' => 'settings.save',
+        'payload' => ['runtime' => ['log_ffmpeg_full' => false]],
+    ]);
+    check(
+        ($fullSaved['ok'] ?? false) === true && ($fullSaved['data']['runtime']['log_ffmpeg_full'] ?? null) === false,
+        't477 settings save accepts log_ffmpeg_full false',
+        json_encode($fullSaved['data']['runtime'] ?? null)
+    );
+    $fullJson = json_decode((string)file_get_contents($tmp . '/settings-config/runtime.json'), true);
+    check(($fullJson['runtime']['log_ffmpeg_full'] ?? null) === false && ($fullJson['runtime']['log_ffmpeg_level'] ?? '') === 'info', 't477 runtime.json stores log_ffmpeg_full bool');
+    foreach (['"false"', '0', 'null'] as $idx => $badFull) {
+        $fullBad = $setServer->handle([
+            'request_id' => 'req-set-full-bad-' . $idx, 'actor' => 'test', 'action' => 'settings.save',
+            'payload' => ['runtime' => ['log_ffmpeg_full' => $badFull === 'null' ? null : json_decode($badFull, true)]],
+        ]);
+        check(
+            ($fullBad['code'] ?? '') === 'settings.invalid' && ($fullBad['status'] ?? 0) === 422,
+            't477 non-bool log_ffmpeg_full 422 #' . $idx
+        );
+    }
+    // App::load 读取时非法值回落默认 info / true（与 log_ffmpeg_level 既有回落策略一致）。
     $levelDir = $tmp . '/runtime-levels';
     @mkdir($levelDir, 0700, true);
-    file_put_contents($levelDir . '/runtime.json', (string)json_encode(['runtime' => ['log_ffmpeg_level' => 'trace', 'tick_ms' => 1500]]));
+    file_put_contents($levelDir . '/runtime.json', (string)json_encode(['runtime' => ['log_ffmpeg_level' => 'loud', 'tick_ms' => 1500]]));
     $loadedBad = \Streaming\Kernel\App::mergeRuntimeOverrides(['runtime' => ['log_ffmpeg_level' => 'info']], $levelDir);
     check(
-        ($loadedBad['runtime']['log_ffmpeg_level'] ?? '') === 'warning' && (int)($loadedBad['runtime']['tick_ms'] ?? 0) === 1500,
+        ($loadedBad['runtime']['log_ffmpeg_level'] ?? '') === 'info' && (int)($loadedBad['runtime']['tick_ms'] ?? 0) === 1500,
         'w36 invalid level falls back on load'
     );
     file_put_contents($levelDir . '/runtime.json', (string)json_encode(['runtime' => ['log_ffmpeg_level' => 'debug']]));
     $loadedGood = \Streaming\Kernel\App::mergeRuntimeOverrides([], $levelDir);
     check(($loadedGood['runtime']['log_ffmpeg_level'] ?? '') === 'debug', 'w36 valid level merged on load');
+    file_put_contents($levelDir . '/runtime.json', (string)json_encode(['runtime' => ['log_ffmpeg_level' => 'trace', 'log_ffmpeg_full' => false]]));
+    $loadedFull = \Streaming\Kernel\App::mergeRuntimeOverrides([], $levelDir);
+    check(
+        ($loadedFull['runtime']['log_ffmpeg_level'] ?? '') === 'trace' && ($loadedFull['runtime']['log_ffmpeg_full'] ?? null) === false,
+        't477 valid log_ffmpeg_full merged on load'
+    );
+    file_put_contents($levelDir . '/runtime.json', (string)json_encode(['runtime' => ['log_ffmpeg_level' => 'trace', 'log_ffmpeg_full' => 'yes']]));
+    $loadedFullBad = \Streaming\Kernel\App::mergeRuntimeOverrides(['runtime' => ['log_ffmpeg_level' => 'info', 'log_ffmpeg_full' => false]], $levelDir);
+    check(
+        ($loadedFullBad['runtime']['log_ffmpeg_level'] ?? '') === 'trace' && ($loadedFullBad['runtime']['log_ffmpeg_full'] ?? null) === true,
+        't477 invalid log_ffmpeg_full falls back on load'
+    );
+    // T4-77：守护进程下次计划/对账时读取 runtime.json 刷新日志设置。
+    $baseCtx = new \Streaming\Contract\RuntimeContext(root: $root, paths: [], ffmpeg: PHP_BINARY, ffprobe: PHP_BINARY, capabilities: null, logFfmpegLevel: 'info', logFfmpegFull: true);
+    file_put_contents($levelDir . '/runtime.json', (string)json_encode(['runtime' => ['log_ffmpeg_level' => 'trace', 'log_ffmpeg_full' => false]]));
+    $refreshed = \Streaming\Kernel\App::withRuntimeLogSettings($baseCtx, $levelDir);
+    check(
+        $refreshed->logFfmpegLevel === 'trace' && $refreshed->logFfmpegFull === false,
+        't477 runtime log settings refresh from disk'
+    );
+    @unlink($levelDir . '/runtime.json');
+    $stale = \Streaming\Kernel\App::withRuntimeLogSettings($baseCtx, $levelDir);
+    check($stale->logFfmpegLevel === 'info' && $stale->logFfmpegFull === true, 't477 missing runtime.json keeps context');
     $sysHtml = \Streaming\Http\View::system([
         'state' => $store->healthCheck(), 'capabilities' => ['available' => false],
         'listen' => 'tcp://127.0.0.1:18199', 'paths' => ['root' => '/x'],
@@ -3206,6 +3296,310 @@ TV;
         str_contains($wizardEditHtml, 'value="mychid" readonly') && !str_contains($wizardEditHtml, 'suggest-channel-id'),
         't431 wizard id readonly on edit'
     );
+
+    // T4-77：运行输出（输出记录设置 / 完整命令 / 完整输出 / 退出原因 / 保留）。
+    $t477Paths = [
+        'config' => $root . '/config',
+        'encoding_params' => $root . '/config/encoding-params',
+        'tvlist' => $root . '/config/tvlist',
+        'media' => $tmp . '/t477-media',
+    ];
+    $t477InfoCtx = new \Streaming\Contract\RuntimeContext(
+        root: $root, paths: $t477Paths, ffmpeg: PHP_BINARY, ffprobe: PHP_BINARY,
+        capabilities: null, logFfmpegLevel: 'info', logFfmpegFull: true,
+    );
+    $t477TraceCtx = new \Streaming\Contract\RuntimeContext(
+        root: $root, paths: $t477Paths, ffmpeg: PHP_BINARY, ffprobe: PHP_BINARY,
+        capabilities: null, logFfmpegLevel: 'trace', logFfmpegFull: false,
+    );
+    $t477Raw = "#type transcode\n#inputs.0.kind test\n#inputs.0.test.pattern color\n#inputs.0.test.timecode false\n"
+        . "#outputs.0.type hls\n#outputs.0.profile h264-360\n#outputs.0.path {$tmp}/t477-log-out\n";
+    $t477CfgInherit = $loader->loadString($t477Raw, 't477log', '');
+    $t477CfgOverride = $loader->loadString($t477Raw . "#log.ffmpegLevel trace\n#log.fullOutput false\n", 't477log', '');
+    check(
+        $t477CfgInherit->digest !== $t477CfgOverride->digest,
+        't477 channel log settings change config digest'
+    );
+    check(
+        $t477CfgOverride->get('log.ffmpegLevel') === 'trace' && $t477CfgOverride->get('log.fullOutput') === 'false',
+        't477 log settings parsed as strings'
+    );
+    $t477SpecInherit = $planner->plan($t477CfgInherit, $t477InfoCtx)->processes[0];
+    $t477SpecOverride = $planner->plan($t477CfgOverride, $t477InfoCtx)->processes[0];
+    $t477At = array_search('-loglevel', $t477SpecInherit->argv, true);
+    check(
+        $t477At !== false && $t477SpecInherit->argv[$t477At + 1] === 'info'
+            && !in_array('-hide_banner', $t477SpecInherit->argv, true)
+            && $t477SpecInherit->logLevel === 'info' && $t477SpecInherit->logFull === true,
+        't477 inherit uses global info + full output'
+    );
+    $t477At2 = array_search('-loglevel', $t477SpecOverride->argv, true);
+    check(
+        $t477At2 !== false && $t477SpecOverride->argv[$t477At2 + 1] === 'trace'
+            && in_array('-hide_banner', $t477SpecOverride->argv, true)
+            && !in_array('-nostats', $t477SpecOverride->argv, true)
+            && $t477SpecOverride->logLevel === 'trace' && $t477SpecOverride->logFull === false,
+        't477 channel override trace + fullOutput false recorded on spec'
+    );
+    // 频道覆盖 fullOutput=false：保持既有行为（带 -hide_banner），级别继承全局 trace。
+    $t477CfgFullFalse = $loader->loadString($t477Raw . "#log.fullOutput false\n", 't477log', '');
+    $t477SpecFullFalse = $planner->plan($t477CfgFullFalse, $t477TraceCtx)->processes[0];
+    $t477At3 = array_search('-loglevel', $t477SpecFullFalse->argv, true);
+    check(
+        $t477At3 !== false && $t477SpecFullFalse->argv[$t477At3 + 1] === 'trace'
+            && in_array('-hide_banner', $t477SpecFullFalse->argv, true)
+            && $t477SpecFullFalse->logFull === false,
+        't477 fullOutput false keeps hide_banner and inherits global trace'
+    );
+    // 频道级 inherit 恢复继承全局。
+    $t477CfgInherit2 = $loader->loadString($t477Raw . "#log.ffmpegLevel inherit\n#log.fullOutput inherit\n", 't477log', '');
+    $t477SpecInherit2 = $planner->plan($t477CfgInherit2, $t477TraceCtx)->processes[0];
+    $t477At4 = array_search('-loglevel', $t477SpecInherit2->argv, true);
+    check(
+        $t477At4 !== false && $t477SpecInherit2->argv[$t477At4 + 1] === 'trace'
+            && in_array('-hide_banner', $t477SpecInherit2->argv, true)
+            && $t477SpecInherit2->logFull === false,
+        't477 inherit restores global settings'
+    );
+    // 非法频道值：字段级 422（ConfigException）。
+    $t477BadLevel = $loader->loadString($t477Raw . "#log.ffmpegLevel loud\n", 't477log', '');
+    $t477BadLevelField = '';
+    try {
+        $planner->plan($t477BadLevel, $t477InfoCtx);
+    } catch (\Streaming\Kernel\ConfigException $e) {
+        foreach ($e->errors as $error) {
+            if ($error->field === 'log.ffmpegLevel') {
+                $t477BadLevelField = $error->field;
+            }
+        }
+    }
+    check($t477BadLevelField === 'log.ffmpegLevel', 't477 invalid channel log level rejected');
+    $t477BadFull = $loader->loadString($t477Raw . "#log.fullOutput maybe\n", 't477log', '');
+    $t477BadFullField = '';
+    try {
+        $planner->plan($t477BadFull, $t477InfoCtx);
+    } catch (\Streaming\Kernel\ConfigException $e) {
+        foreach ($e->errors as $error) {
+            if ($error->field === 'log.fullOutput') {
+                $t477BadFullField = $error->field;
+            }
+        }
+    }
+    check($t477BadFullField === 'log.fullOutput', 't477 invalid channel fullOutput rejected');
+    // 预览图进程不受影响：固定 error 级、仍带 -hide_banner、logFull=false。
+    $t477PreviewRaw = $t477Raw . "#preview.enabled true\n#log.ffmpegLevel trace\n#log.fullOutput true\n";
+    $t477PreviewPlan = $planner->plan($loader->loadString($t477PreviewRaw, 't477log', ''), $t477InfoCtx);
+    $t477PreviewSpec = null;
+    foreach ($t477PreviewPlan->processes as $t477Proc) {
+        if ($t477Proc->role === 'preview') {
+            $t477PreviewSpec = $t477Proc;
+            break;
+        }
+    }
+    $t477PrevAt = $t477PreviewSpec !== null ? array_search('-loglevel', $t477PreviewSpec->argv, true) : false;
+    check(
+        $t477PreviewSpec !== null && $t477PrevAt !== false
+            && $t477PreviewSpec->argv[$t477PrevAt + 1] === 'error'
+            && in_array('-hide_banner', $t477PreviewSpec->argv, true)
+            && $t477PreviewSpec->logLevel === 'error' && $t477PreviewSpec->logFull === false,
+        't477 preview process unaffected by full output settings'
+    );
+
+    // T4-77：运行记录持久化（argv / exit_reason / log_level / log_full）与历史运行。
+    $t477Store = StateStore::open($tmp . '/t477-runs.sqlite');
+    $t477Store->upsertChannel('lo', 'transcode', 'lo-digest', true);
+    $t477Store->setDesiredState('lo', 'on');
+    $t477Store->upsertTask('lo:main', 'lo', 'main', 'on', 'lo-hash');
+    $t477Argv = ['/usr/bin/ffmpeg', '-loglevel', 'trace', '-i', 'rtsp://user:pass@10.0.0.5/live', '-f', 'hls'];
+    $t477RunId = $t477Store->startRun('lo:main', 1, 7001, 7001, 1, 'boot', 'digest', $tmp . '/t477-run.log', $t477Argv, 'trace', true);
+    $t477Row = $t477Store->getRunForChannel('lo', $t477RunId);
+    $t477StoredArgv = json_decode((string)($t477Row['argv'] ?? ''), true);
+    check(
+        is_array($t477StoredArgv) && $t477StoredArgv === $t477Argv
+            && ($t477Row['log_level'] ?? '') === 'trace' && (int)($t477Row['log_full'] ?? -1) === 1,
+        't477 startRun persists argv, log level and full flag'
+    );
+    $t477Store->finishRun($t477RunId, 'EXITED', 1, null);
+    $t477ReasonCode = $t477Store->getRunForChannel('lo', $t477RunId);
+    check(($t477ReasonCode['exit_reason'] ?? '') === 'exit_code', 't477 exit_reason exit_code');
+    $t477RunSig = $t477Store->startRun('lo:main', 2, 7002, 7002, 1, 'boot', 'digest', $tmp . '/t477-run2.log');
+    $t477Store->finishRun($t477RunSig, 'EXITED', null, 9);
+    check(($t477Store->getRunForChannel('lo', $t477RunSig)['exit_reason'] ?? '') === 'signal', 't477 exit_reason signal');
+    $t477RunOk = $t477Store->startRun('lo:main', 3, 7003, 7003, 1, 'boot', 'digest', $tmp . '/t477-run3.log');
+    $t477Store->finishRun($t477RunOk, 'EXITED', 0, null);
+    check(($t477Store->getRunForChannel('lo', $t477RunOk)['exit_reason'] ?? '') === 'completed', 't477 exit_reason completed');
+    $t477RunStop = $t477Store->startRun('lo:main', 4, 7004, 7004, 1, 'boot', 'digest', $tmp . '/t477-run4.log');
+    $t477Store->finishRun($t477RunStop, 'STOPPED', null, 15);
+    check(($t477Store->getRunForChannel('lo', $t477RunStop)['exit_reason'] ?? '') === 'planned_stop', 't477 exit_reason planned_stop');
+    // 历史运行（升级前无 argv 列值）：argv 为空，不能拿当前计划冒充。
+    $t477Store->pdo()->exec("INSERT INTO task_runs (id, task_id, attempt, state, started_at, log_path) VALUES ('run_old_history', 'lo:main', 9, 'EXITED', 1000, NULL)");
+    $t477OldRow = $t477Store->getRunForChannel('lo', 'run_old_history');
+    check(
+        $t477OldRow !== null && array_key_exists('argv', $t477OldRow) && $t477OldRow['argv'] === null
+            && array_key_exists('log_level', $t477OldRow) && $t477OldRow['log_level'] === null
+            && array_key_exists('log_full', $t477OldRow) && $t477OldRow['log_full'] === null,
+        't477 history run has no argv recorded',
+        json_encode($t477OldRow)
+    );
+    // 最近已完成/最近异常运行选择（按 ended_at 排序；排除辅助批处理角色）。
+    $t477Store->pdo()->exec("UPDATE task_runs SET ended_at = 1000 WHERE id = 'run_old_history'");
+    $t477Store->pdo()->exec("UPDATE task_runs SET ended_at = 2000 WHERE id = '{$t477RunId}'");
+    $t477Store->pdo()->exec("UPDATE task_runs SET ended_at = 2001 WHERE id = '{$t477RunSig}'");
+    $t477Store->pdo()->exec("UPDATE task_runs SET ended_at = 2002 WHERE id = '{$t477RunOk}'");
+    $t477Store->pdo()->exec("UPDATE task_runs SET ended_at = 2003 WHERE id = '{$t477RunStop}'");
+    $t477LatestFinished = $t477Store->latestFinishedRunForChannel('lo');
+    $t477LatestAbnormal = $t477Store->latestAbnormalRunForChannel('lo');
+    check(
+        ($t477LatestFinished['id'] ?? '') === $t477RunStop,
+        't477 latest finished run picks STOPPED run'
+    );
+    check(
+        ($t477LatestAbnormal['id'] ?? '') === $t477RunSig,
+        't477 latest abnormal run picks signal run'
+    );
+
+    // T4-77：ProcessBackend 写 `<日志文件>.cmd`（脱敏、0600）且实例日志保留原始全量 stdout/stderr。
+    // 注意：WSL 的 /opt/frampp/bin/php 是包装脚本，PHP_BINARY 指向测试脚本本身，不能拿来当子进程可执行文件。
+    if (DIRECTORY_SEPARATOR === '/') {
+        $t477Pb = new ProcessBackend($tmp . '/t477-pb-logs', $tmp . '/t477-pb-media');
+        $t477PbSpec = new ProcessSpec(
+            role: 'main',
+            binary: '/bin/sh',
+            argv: [
+                '/bin/sh',
+                '-c',
+                'printf "out-line\n"; printf "token=abc123\n"; printf "err-line rtsp://user:pass@10.0.0.1/live\n" >&2',
+                'rtsp://user:pass@10.0.0.1/live',
+            ],
+            logLevel: 'trace',
+            logFull: true,
+        );
+        $t477Handle = $t477Pb->spawn($t477PbSpec, 'pbch');
+        $t477PbLog = (string)$t477Handle->logPath;
+        $t477PbCmd = $t477PbLog . '.cmd';
+        $t477Deadline = microtime(true) + 3;
+        $t477PbLogText = '';
+        while (microtime(true) < $t477Deadline) {
+            $t477PbLogText = (string)@file_get_contents($t477PbLog);
+            if (str_contains($t477PbLogText, 'err-line')) {
+                break;
+            }
+            usleep(50000);
+        }
+        $t477Handle->close();
+        $t477PbLogText = (string)@file_get_contents($t477PbLog);
+        $t477PbCmdText = (string)@file_get_contents($t477PbCmd);
+        check(
+            is_file($t477PbLog) && str_contains($t477PbLogText, 'out-line') && str_contains($t477PbLogText, 'err-line')
+                && str_contains($t477PbLogText, 'user:pass') && str_contains($t477PbLogText, 'token=abc123'),
+            't477 instance log keeps raw full stdout and stderr',
+            substr($t477PbLogText, 0, 200)
+        );
+        check(
+            is_file($t477PbCmd) && str_contains($t477PbCmdText, 'rtsp://***:***@10.0.0.1/live')
+                && str_contains($t477PbCmdText, 'token=***')
+                && !str_contains($t477PbCmdText, 'user:pass') && !str_contains($t477PbCmdText, 'abc123')
+                && str_contains($t477PbCmdText, '/bin/sh'),
+            't477 cmd file written sanitized next to log',
+            substr($t477PbCmdText, 0, 300)
+        );
+        check((fileperms($t477PbCmd) & 0777) === 0600, 't477 cmd file mode 0600');
+    } else {
+        check(true, 't477 instance log keeps raw full stdout and stderr (linux only)');
+        check(true, 't477 cmd file written sanitized next to log (linux only)');
+        check(true, 't477 cmd file mode 0600 (linux only)');
+    }
+
+    // T4-77：kill -9 后先判活再取退出状态，信号不能丢（proc_get_status 仅首次返回 termsig）。
+    if (DIRECTORY_SEPARATOR === '/' && function_exists('posix_kill')) {
+        $t477KillPb = new ProcessBackend($tmp . '/t477-kill-logs', $tmp . '/t477-kill-media');
+        $t477KillSpec = new ProcessSpec(
+            role: 'main',
+            binary: '/bin/sleep',
+            argv: ['/bin/sleep', '30'],
+            logLevel: 'info',
+            logFull: true,
+        );
+        $t477KillHandle = $t477KillPb->spawn($t477KillSpec, 'killch');
+        posix_kill($t477KillHandle->pid, 9);
+        $t477KillDeadline = microtime(true) + 3;
+        while (microtime(true) < $t477KillDeadline && $t477KillHandle->isAlive()) {
+            usleep(50000);
+        }
+        $t477KillExit = $t477KillHandle->exitStatus();
+        $t477KillHandle->close();
+        check(
+            ($t477KillExit['exit_signal'] ?? null) === 9
+                && array_key_exists('exit_code', $t477KillExit) && $t477KillExit['exit_code'] === null,
+            't477 kill -9 exit signal captured after liveness check',
+            json_encode($t477KillExit)
+        );
+    } else {
+        check(true, 't477 kill -9 exit signal captured after liveness check (linux only)');
+    }
+
+    // T4-77：日志保留保护——运行中不删、最新完成/最近异常优先保留、.cmd 随日志删除、容量过小给提示。
+    $t477CleanRoot = $tmp . '/t477-clean-logs';
+    $t477CleanDir = $t477CleanRoot . '/instances/cl';
+    @mkdir($t477CleanDir, 0700, true);
+    $t477CleanStore = StateStore::open($tmp . '/t477-clean.sqlite');
+    $t477CleanStore->upsertChannel('cl', 'transcode', 'cl-digest', true);
+    $t477CleanStore->upsertTask('cl:main', 'cl', 'main', 'on', 'cl-hash');
+    $t477CleanStore->upsertTask('cl:aux', 'cl', 'main', 'on', 'cl-hash2');
+    $t477MkLog = static function (string $name) use ($t477CleanDir): string {
+        $path = $t477CleanDir . '/' . $name;
+        file_put_contents($path, str_repeat('x', 100));
+        file_put_contents($path . '.cmd', "cmd\n");
+        return $path;
+    };
+    $t477LogRun = $t477MkLog('run.log');      // 运行中（最老，绝不删）
+    $t477LogC = $t477MkLog('older.log');      // 较旧已完成（可删）
+    $t477LogB = $t477MkLog('abnormal.log');   // 最近异常（保护）
+    $t477LogA = $t477MkLog('latest.log');     // 最新完成（保护）
+    $t477R1 = $t477CleanStore->startRun('cl:main', 1, 1, 1, 0, 'b', 'd', $t477LogC);
+    $t477CleanStore->finishRun($t477R1, 'EXITED', 0, null);
+    $t477R2 = $t477CleanStore->startRun('cl:main', 2, 2, 2, 0, 'b', 'd', $t477LogB);
+    $t477CleanStore->finishRun($t477R2, 'EXITED', 1, null);
+    $t477R3 = $t477CleanStore->startRun('cl:main', 3, 3, 3, 0, 'b', 'd', $t477LogA);
+    $t477CleanStore->finishRun($t477R3, 'EXITED', 0, null);
+    $t477RRun = $t477CleanStore->startRun('cl:aux', 1, 4, 4, 0, 'b', 'd', $t477LogRun);
+    $t477CleanStore->pdo()->exec("UPDATE task_runs SET ended_at = 100 WHERE id = '{$t477R1}'");
+    $t477CleanStore->pdo()->exec("UPDATE task_runs SET ended_at = 200 WHERE id = '{$t477R2}'");
+    $t477CleanStore->pdo()->exec("UPDATE task_runs SET ended_at = 300 WHERE id = '{$t477R3}'");
+    @touch($t477LogRun, time() - 10 * 86400);
+    @touch($t477LogRun . '.cmd', time() - 10 * 86400);
+    @touch($t477LogC, time() - 400);
+    @touch($t477LogC . '.cmd', time() - 400);
+    @touch($t477LogB, time() - 300);
+    @touch($t477LogB . '.cmd', time() - 300);
+    @touch($t477LogA, time() - 200);
+    @touch($t477LogA . '.cmd', time() - 200);
+    $t477Cleaner = new \Streaming\Infrastructure\LogCleaner();
+    $t477Cleaned = $t477Cleaner->cleanup($t477CleanRoot, 7, 150, $t477CleanStore);
+    check(
+        is_file($t477LogRun) && is_file($t477LogRun . '.cmd'),
+        't477 running log never deleted even when old'
+    );
+    check(
+        !is_file($t477LogC) && !is_file($t477LogC . '.cmd'),
+        't477 oldest unprotected log and cmd deleted under quota'
+    );
+    check(
+        is_file($t477LogA) && is_file($t477LogA . '.cmd') && is_file($t477LogB) && is_file($t477LogB . '.cmd'),
+        't477 latest completed and latest abnormal logs kept'
+    );
+    check(
+        ($t477Cleaned['overQuota'] ?? false) === true && str_contains((string)($t477Cleaned['hint'] ?? ''), 'log_max_bytes_per_channel'),
+        't477 over-quota hint returned when protected logs exceed cap'
+    );
+    // 超过保留天数的非运行日志仍按天数清理。
+    $t477OldLog = $t477CleanDir . '/old-age.log';
+    file_put_contents($t477OldLog, 'old');
+    file_put_contents($t477OldLog . '.cmd', 'oldcmd');
+    @touch($t477OldLog, time() - 10 * 86400);
+    @touch($t477OldLog . '.cmd', time() - 10 * 86400);
+    $t477Cleaned2 = $t477Cleaner->cleanup($t477CleanRoot, 7, 524288000, $t477CleanStore);
+    check(!is_file($t477OldLog) && !is_file($t477OldLog . '.cmd'), 't477 expired log and cmd deleted by keep days');
 
     // 阶段8：服务访问与 CIDR 访问控制。
     check(\Streaming\Kernel\AccessRule::inCidr('192.168.1.5', '192.168.1.0/24'), 'stage8 cidr match');
@@ -5049,6 +5443,280 @@ TV;
                 check(true, $skipName . ' (linux only)');
             }
         }
+
+        // T4-77 HTTP：运行输出接口（真实请求，断言 JSON 可解析且无 PHP 警告）。
+        $t477HttpStore = StateStore::open($httpRoot . '/var/state/transcoder.sqlite');
+        $t477HttpStore->upsertChannel('runch', 'transcode', 'runch-digest', true);
+        $t477HttpStore->setDesiredState('runch', 'on');
+        $t477HttpStore->upsertTask('runch:main', 'runch', 'main', 'on', 'runch-hash');
+        $t477HttpLogDir = $httpRoot . '/var/log/instances/runch';
+        @mkdir($t477HttpLogDir, 0700, true);
+        $t477PlainLog = $t477HttpLogDir . '/main.plain.log';
+        $t477PlainContent = "line-1\nline-2 中文\nline-3\nline-4\n";
+        file_put_contents($t477PlainLog, $t477PlainContent);
+        file_put_contents($t477PlainLog . '.cmd', "ffmpeg -loglevel trace\n");
+        $t477PlainArgv = ['/usr/bin/ffmpeg', '-loglevel', 'trace', '-i', 'rtsp://user:pass@host/x', '-f', 'hls', 'token=abc'];
+        $t477PlainRun = $t477HttpStore->startRun('runch:main', 1, 5001, 5001, 0, 'boot', 'h1', $t477PlainLog, $t477PlainArgv, 'trace', true);
+        $t477HttpStore->finishRun($t477PlainRun, 'EXITED', 1, null);
+        $t477SecretLog = $t477HttpLogDir . '/main.secret.log';
+        file_put_contents($t477SecretLog, "auth rtsp://user:pass@host token=tokenval password=pw\n");
+        $t477SecretRun = $t477HttpStore->startRun('runch:main', 2, 5002, 5002, 0, 'boot', 'h2', $t477SecretLog, ['/usr/bin/ffmpeg', '-i', 'rtsp://user:pass@host/x'], 'info', true);
+        $t477HttpStore->finishRun($t477SecretRun, 'EXITED', 0, null);
+        $t477KillLog = $t477HttpLogDir . '/main.kill.log';
+        file_put_contents($t477KillLog, "boom\n");
+        $t477KillRun = $t477HttpStore->startRun('runch:main', 3, 5003, 5003, 0, 'boot', 'h3', $t477KillLog, ['/usr/bin/ffmpeg', '-loglevel', 'trace'], 'trace', true);
+        $t477HttpStore->finishRun($t477KillRun, 'EXITED', null, 9);
+        $t477MissingLog = $t477HttpLogDir . '/missing.log';
+        $t477MissingRun = $t477HttpStore->startRun('runch:main', 4, 5004, 5004, 0, 'boot', 'h4', $t477MissingLog, ['/usr/bin/ffmpeg'], 'info', true);
+        $t477HttpStore->finishRun($t477MissingRun, 'EXITED', 0, null);
+        $t477HttpStore->pdo()->exec("UPDATE task_runs SET started_at = 100, ended_at = 100 WHERE id = '{$t477PlainRun}'");
+        $t477HttpStore->pdo()->exec("UPDATE task_runs SET started_at = 200, ended_at = 200 WHERE id = '{$t477SecretRun}'");
+        $t477HttpStore->pdo()->exec("UPDATE task_runs SET started_at = 300, ended_at = 300 WHERE id = '{$t477KillRun}'");
+        $t477HttpStore->pdo()->exec("UPDATE task_runs SET started_at = 400, ended_at = 400 WHERE id = '{$t477MissingRun}'");
+        // 升级前历史运行：无 argv/log 元数据。
+        $t477HttpStore->pdo()->exec("INSERT INTO task_runs (id, task_id, attempt, state, started_at, ended_at, log_path) VALUES ('run_oldhist', 'runch:main', 9, 'STOPPED', 50, 50, NULL)");
+        $t477RunsResp = httpRequest('GET', $httpBase . '/api/v1/channels/runch/runs?limit=50', $apiHeaders);
+        $t477RunsJson = json_decode($t477RunsResp['body'], true);
+        $t477RunsList = is_array($t477RunsJson['data']['runs'] ?? null) ? $t477RunsJson['data']['runs'] : [];
+        $t477ByRun = [];
+        foreach ($t477RunsList as $t477RunRow) {
+            if (is_array($t477RunRow) && isset($t477RunRow['id'])) {
+                $t477ByRun[(string)$t477RunRow['id']] = $t477RunRow;
+            }
+        }
+        $t477PlainRow = $t477ByRun[$t477PlainRun] ?? [];
+        check(
+            $t477RunsResp['status'] === 200 && !httpBodyLeaksInternal($t477RunsResp['body'])
+                && is_array($t477RunsJson),
+            't477 http runs list json no warnings',
+            substr($t477RunsResp['body'], 0, 200)
+        );
+        check(
+            ($t477PlainRow['has_argv'] ?? false) === true
+                && ($t477PlainRow['exit_reason'] ?? '') === 'exit_code'
+                && ($t477PlainRow['log_available'] ?? false) === true
+                && (int)($t477PlainRow['log_bytes'] ?? -1) === strlen($t477PlainContent)
+                && ($t477PlainRow['log_level'] ?? '') === 'trace'
+                && ($t477PlainRow['log_full'] ?? null) === true,
+            't477 http runs list has_argv/exit_reason/log_available/log_bytes',
+            json_encode($t477PlainRow)
+        );
+        check(
+            !array_key_exists('log_path', $t477PlainRow) && !str_contains($t477RunsResp['body'], $t477HttpLogDir),
+            't477 http runs list hides absolute log path and argv'
+        );
+        $t477OldRow = $t477ByRun['run_oldhist'] ?? [];
+        check(
+            ($t477OldRow['has_argv'] ?? true) === false && ($t477OldRow['argv_recorded'] ?? true) === false,
+            't477 http history run argv_recorded false'
+        );
+        $t477MissingRow = $t477ByRun[$t477MissingRun] ?? [];
+        check(($t477MissingRow['log_available'] ?? true) === false && (int)($t477MissingRow['log_bytes'] ?? -1) === 0, 't477 http missing log marked unavailable');
+        check(
+            is_array($t477RunsJson['data']['retention'] ?? null)
+                && array_key_exists('keep_days', $t477RunsJson['data']['retention'])
+                && array_key_exists('hint', $t477RunsJson['data']['retention']),
+            't477 http runs list retention info'
+        );
+        // 单次运行详情：脱敏 argv/命令、日志位置、.cmd、级别、完整标记、日志元数据。
+        $t477DetailResp = httpRequest('GET', $httpBase . '/api/v1/channels/runch/runs/' . $t477PlainRun, $apiHeaders);
+        $t477DetailJson = json_decode($t477DetailResp['body'], true);
+        $t477Detail = is_array($t477DetailJson['data']['run'] ?? null) ? $t477DetailJson['data']['run'] : [];
+        check(
+            $t477DetailResp['status'] === 200 && !httpBodyLeaksInternal($t477DetailResp['body'])
+                && ($t477Detail['argv_recorded'] ?? false) === true,
+            't477 http run detail json',
+            substr($t477DetailResp['body'], 0, 200)
+        );
+        check(
+            is_array($t477Detail['argv'] ?? null)
+                && in_array('rtsp://***:***@host/x', $t477Detail['argv'], true)
+                && in_array('token=***', $t477Detail['argv'], true)
+                && !str_contains((string)($t477Detail['command'] ?? ''), 'user:pass')
+                && !str_contains((string)($t477Detail['command'] ?? ''), 'abc'),
+            't477 http run detail argv and command sanitized'
+        );
+        check(
+            ($t477Detail['log_path'] ?? '') === realpath($t477PlainLog)
+                && ($t477Detail['cmd_path'] ?? '') === realpath($t477PlainLog) . '.cmd'
+                && ($t477Detail['cmd_available'] ?? false) === true
+                && ($t477Detail['log_level'] ?? '') === 'trace'
+                && ($t477Detail['log_full'] ?? null) === true
+                && (int)($t477Detail['log_lines'] ?? -1) === 4
+                && (int)($t477Detail['log_bytes'] ?? -1) === strlen($t477PlainContent),
+            't477 http run detail path/cmd/level/lines',
+            json_encode($t477Detail, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+        );
+        $t477OldDetailResp = httpRequest('GET', $httpBase . '/api/v1/channels/runch/runs/run_oldhist', $apiHeaders);
+        $t477OldDetail = json_decode($t477OldDetailResp['body'], true)['data']['run'] ?? [];
+        check(
+            $t477OldDetailResp['status'] === 200 && ($t477OldDetail['argv_recorded'] ?? true) === false
+                && array_key_exists('argv', $t477OldDetail) && $t477OldDetail['argv'] === null
+                && array_key_exists('log_path', $t477OldDetail) && $t477OldDetail['log_path'] === null,
+            't477 http history run detail does not fabricate argv',
+            'status=' . $t477OldDetailResp['status'] . ' body=' . substr($t477OldDetailResp['body'], 0, 300)
+        );
+        // 分块读取：offset/limit 拼接与日志原文件逐字节一致；download=1 一致。
+        $t477ChunkCat = '';
+        $t477Offset = 0;
+        $t477ChunkOk = true;
+        $t477ChunkErr = '';
+        for ($t477I = 0; $t477I < 50; $t477I++) {
+            $t477ChunkResp = httpRequest('GET', $httpBase . '/api/v1/channels/runch/runs/' . $t477PlainRun . '/log?offset=' . $t477Offset . '&limit=7', $apiHeaders);
+            $t477ChunkJson = json_decode($t477ChunkResp['body'], true);
+            $t477ChunkData = is_array($t477ChunkJson['data'] ?? null) ? $t477ChunkJson['data'] : [];
+            if ($t477ChunkResp['status'] !== 200 || httpBodyLeaksInternal($t477ChunkResp['body']) || ($t477ChunkData['available'] ?? false) !== true) {
+                $t477ChunkOk = false;
+                $t477ChunkErr = 'i=' . $t477I . ' status=' . $t477ChunkResp['status'] . ' body=' . substr($t477ChunkResp['body'], 0, 300);
+                break;
+            }
+            $t477ChunkCat .= (string)($t477ChunkData['content'] ?? '');
+            $t477Next = (int)($t477ChunkData['next_offset'] ?? -1);
+            if (($t477ChunkData['eof'] ?? false) === true) {
+                break;
+            }
+            if ($t477Next <= $t477Offset) {
+                $t477ChunkOk = false;
+                break;
+            }
+            $t477Offset = $t477Next;
+        }
+        check(
+            $t477ChunkOk && $t477ChunkCat === $t477PlainContent,
+            't477 http log chunk concatenation equals original file',
+            'ok=' . var_export($t477ChunkOk, true) . ' err=' . $t477ChunkErr . ' cat=' . bin2hex(substr($t477ChunkCat, 0, 120)) . ' want=' . bin2hex(substr($t477PlainContent, 0, 120))
+        );
+        $t477DlResp = httpRequest('GET', $httpBase . '/api/v1/channels/runch/runs/' . $t477PlainRun . '/log?download=1', $apiHeaders);
+        check(
+            $t477DlResp['status'] === 200 && $t477DlResp['body'] === $t477PlainContent
+                && str_contains((string)($t477DlResp['headers']['content-disposition'] ?? ''), 'attachment'),
+            't477 http log download equals full content'
+        );
+        $t477SecretDl = httpRequest('GET', $httpBase . '/api/v1/channels/runch/runs/' . $t477SecretRun . '/log?download=1', $apiHeaders);
+        $t477SecretChunk = httpRequest('GET', $httpBase . '/api/v1/channels/runch/runs/' . $t477SecretRun . '/log?offset=0&limit=4096', $apiHeaders);
+        check(
+            $t477SecretDl['status'] === 200 && !str_contains($t477SecretDl['body'], 'user:pass')
+                && !str_contains($t477SecretDl['body'], 'tokenval') && !str_contains($t477SecretDl['body'], 'password=pw')
+                && str_contains($t477SecretDl['body'], 'rtsp://***:***@host') && str_contains($t477SecretDl['body'], 'token=***'),
+            't477 http log download sanitizes credentials',
+            substr($t477SecretDl['body'], 0, 200)
+        );
+        check(
+            $t477SecretChunk['status'] === 200 && !str_contains($t477SecretChunk['body'], 'user:pass')
+                && str_contains($t477SecretChunk['body'], 'rtsp://***:***@host'),
+            't477 http log chunk sanitizes credentials'
+        );
+        $t477MissingLogResp = httpRequest('GET', $httpBase . '/api/v1/channels/runch/runs/' . $t477MissingRun . '/log?offset=0&limit=100', $apiHeaders);
+        $t477MissingLogJson = json_decode($t477MissingLogResp['body'], true);
+        check(
+            $t477MissingLogResp['status'] === 200 && ($t477MissingLogJson['data']['available'] ?? true) === false
+                && ($t477MissingLogJson['data']['content'] ?? 'x') === ''
+                && !httpBodyLeaksInternal($t477MissingLogResp['body']),
+            't477 http missing log chunk returns available false'
+        );
+        $t477MissingDl = httpRequest('GET', $httpBase . '/api/v1/channels/runch/runs/' . $t477MissingRun . '/log?download=1', $apiHeaders);
+        check($t477MissingDl['status'] === 404 && !httpBodyLeaksInternal($t477MissingDl['body']), 't477 http missing log download 404');
+        foreach (['offset=-1' => 400, 'limit=abc' => 400, 'limit=0' => 400, 'limit=99999999' => 400] as $t477Query => $t477Code) {
+            $t477BadResp = httpRequest('GET', $httpBase . '/api/v1/channels/runch/runs/' . $t477PlainRun . '/log?' . $t477Query, $apiHeaders);
+            check($t477BadResp['status'] === $t477Code && !httpBodyLeaksInternal($t477BadResp['body']), 't477 http bad log param 400 ' . $t477Query);
+        }
+        $t477MissingRunResp = httpRequest('GET', $httpBase . '/api/v1/channels/runch/runs/run_nope', $apiHeaders);
+        check($t477MissingRunResp['status'] === 404 && !httpBodyLeaksInternal($t477MissingRunResp['body']), 't477 http unknown run 404');
+        $t477OtherChannelResp = httpRequest('GET', $httpBase . '/api/v1/channels/demo/runs/' . $t477PlainRun, $apiHeaders);
+        check($t477OtherChannelResp['status'] === 404, 't477 http run belongs to channel only');
+        // 异常退出摘要：正常停止为空，信号终止有摘要与原因。
+        $t477ExitResp = httpRequest('GET', $httpBase . '/api/v1/channels/runch/exit-summary', $apiHeaders);
+        $t477ExitJson = json_decode($t477ExitResp['body'], true);
+        $t477Summary = is_array($t477ExitJson['data']['summary'] ?? null) ? $t477ExitJson['data']['summary'] : null;
+        check(
+            $t477ExitResp['status'] === 200 && !httpBodyLeaksInternal($t477ExitResp['body'])
+                && ($t477ExitJson['data']['abnormal'] ?? false) === true
+                && $t477Summary !== null,
+            't477 http exit-summary abnormal json',
+            substr($t477ExitResp['body'], 0, 200)
+        );
+        check(
+            ($t477Summary['run_id'] ?? '') === $t477KillRun && ($t477Summary['exit_signal'] ?? 0) === 9
+                && array_key_exists('exit_code', $t477Summary) && $t477Summary['exit_code'] === null
+                && ($t477Summary['exit_reason'] ?? '') === 'signal'
+                && str_contains((string)($t477Summary['reason_text'] ?? ''), 'SIGKILL')
+                && !array_key_exists('log_path', $t477Summary),
+            't477 http exit-summary kill -9 signal and reason',
+            json_encode($t477Summary, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+        );
+        $t477HttpStore->upsertChannel('runnormal', 'transcode', 'runnormal-digest', true);
+        $t477HttpStore->upsertTask('runnormal:main', 'runnormal', 'main', 'on', 'rn-hash');
+        $t477NormRun = $t477HttpStore->startRun('runnormal:main', 1, 6001, 6001, 0, 'boot', 'n1', '', ['/usr/bin/ffmpeg'], 'info', true);
+        $t477HttpStore->finishRun($t477NormRun, 'STOPPED', null, 15);
+        $t477NormResp = httpRequest('GET', $httpBase . '/api/v1/channels/runnormal/exit-summary', $apiHeaders);
+        $t477NormJson = json_decode($t477NormResp['body'], true);
+        check(
+            $t477NormResp['status'] === 200 && ($t477NormJson['data']['abnormal'] ?? true) === false
+                && array_key_exists('summary', (array)($t477NormJson['data'] ?? []))
+                && $t477NormJson['data']['summary'] === null,
+            't477 http exit-summary normal stop empty',
+            substr($t477NormResp['body'], 0, 240)
+        );
+        // 非法频道级日志记录设置经 HTTP 保存返回 422；全局非布尔 log_ffmpeg_full 也 422。
+        if (DIRECTORY_SEPARATOR === '/') {
+            $t477DemoCfgResp = httpRequest('GET', $httpBase . '/api/v1/channels/demo/config', $apiHeaders);
+            $t477DemoCfgJson = json_decode($t477DemoCfgResp['body'], true);
+            $t477DemoRaw = (string)($t477DemoCfgJson['data']['config']['raw'] ?? '');
+            $t477DemoDigest = (string)($t477DemoCfgJson['data']['config']['digest'] ?? '');
+            $t477BadCfg = httpRequest(
+                'PUT',
+                $httpBase . '/api/v1/channels/demo/config',
+                ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf],
+                (string)json_encode(['raw' => rtrim($t477DemoRaw) . "\n#log.ffmpegLevel loud\n", 'if_digest' => $t477DemoDigest]),
+                $jar
+            );
+            $t477BadCfgJson = json_decode($t477BadCfg['body'], true);
+            $t477BadFields = array_column((array)($t477BadCfgJson['errors'] ?? []), 'field');
+            check(
+                $t477BadCfg['status'] === 422 && ($t477BadCfgJson['code'] ?? '') === 'config.invalid'
+                    && in_array('log.ffmpegLevel', $t477BadFields, true)
+                    && !httpBodyLeaksInternal($t477BadCfg['body']),
+                't477 http invalid channel log level 422',
+                'status=' . $t477BadCfg['status'] . ' body=' . substr($t477BadCfg['body'], 0, 240)
+            );
+            $t477BadFullCfg = httpRequest(
+                'PUT',
+                $httpBase . '/api/v1/channels/demo/config',
+                ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf],
+                (string)json_encode(['raw' => rtrim($t477DemoRaw) . "\n#log.fullOutput maybe\n", 'if_digest' => $t477DemoDigest]),
+                $jar
+            );
+            $t477BadFullJson = json_decode($t477BadFullCfg['body'], true);
+            check(
+                $t477BadFullCfg['status'] === 422 && in_array('log.fullOutput', array_column((array)($t477BadFullJson['errors'] ?? []), 'field'), true),
+                't477 http invalid channel fullOutput 422',
+                'status=' . $t477BadFullCfg['status'] . ' body=' . substr($t477BadFullCfg['body'], 0, 240)
+            );
+            $t477BadSettings = httpRequest(
+                'POST',
+                $httpBase . '/api/v1/system/settings',
+                ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf],
+                (string)json_encode(['runtime' => ['log_ffmpeg_full' => 'true']]),
+                $jar
+            );
+            $t477BadSettingsJson = json_decode($t477BadSettings['body'], true);
+            check(
+                $t477BadSettings['status'] === 422 && ($t477BadSettingsJson['code'] ?? '') === 'settings.invalid',
+                't477 http non-bool log_ffmpeg_full 422',
+                'status=' . $t477BadSettings['status'] . ' body=' . substr($t477BadSettings['body'], 0, 200)
+            );
+        }
+        // 频道详情里的 runs 同样不含日志绝对路径。
+        $t477DetailChannel = httpRequest('GET', $httpBase . '/api/v1/channels/runch', $apiHeaders);
+        $t477DetailChannelJson = json_decode($t477DetailChannel['body'], true);
+        $t477ChannelRuns = is_array($t477DetailChannelJson['data']['runs'] ?? null) ? $t477DetailChannelJson['data']['runs'] : [];
+        $t477ChannelRunLeaks = false;
+        foreach ($t477ChannelRuns as $t477ChannelRun) {
+            if (is_array($t477ChannelRun) && array_key_exists('log_path', $t477ChannelRun)) {
+                $t477ChannelRunLeaks = true;
+            }
+        }
+        check($t477DetailChannel['status'] === 200 && !$t477ChannelRunLeaks, 't477 http channel detail runs hide log_path');
 
         // T4-50：错误页与响应头不回显技术栈/版本。
         $missingPage = httpRequest('GET', $httpBase . '/no-such-page');

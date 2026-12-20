@@ -431,6 +431,9 @@ final class Supervisor
                 $handle->bootId,
                 $specHash,
                 $handle->logPath,
+                $spec->argv,
+                $spec->logLevel,
+                $spec->logFull,
             );
             $nextRestart = $this->nextRestartAt($spec);
             $this->store->updateTask($taskId, [

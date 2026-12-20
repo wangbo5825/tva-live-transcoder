@@ -64,6 +64,8 @@ final class Plugin implements PluginInterface
         $warnings = [];
         $todos = [];
         $errors = [];
+        // T4-77：频道级日志级别/完整输出覆盖（inherit/具体值），解析为本次运行最终采用的设置。
+        $logSettings = $this->normalizeLogSettings($config, $context, $errors);
 
         $rawInputs = $config->get('inputs', []);
         // failover 是频道级默认（#failover.mode），输入级可覆盖；off/failover/sequential 都识别。
@@ -529,6 +531,9 @@ final class Plugin implements PluginInterface
                     1,
                     $passLog,
                     ['outputKind' => '', 'outputTarget' => '', 'passlog' => $passLog],
+                    [],
+                    $logSettings['level'],
+                    $logSettings['full'],
                 );
                 $processes[] = $this->buildProcess(
                     $config,
@@ -546,6 +551,8 @@ final class Plugin implements PluginInterface
                     $passLog,
                     ['passlog' => $passLog, 'afterBatch' => 'pass1'],
                     ['pass1'],
+                    $logSettings['level'],
+                    $logSettings['full'],
                 );
                 continue;
             }
@@ -561,6 +568,12 @@ final class Plugin implements PluginInterface
                 $gpuMode,
                 $gpuVendor,
                 $extraInputs,
+                0,
+                '',
+                [],
+                [],
+                $logSettings['level'],
+                $logSettings['full'],
             );
         }
 
@@ -1537,8 +1550,10 @@ final class Plugin implements PluginInterface
         string $passLog = '',
         array $extraLabels = [],
         array $dependsOn = [],
+        string $logLevel = '',
+        bool $logFull = true,
     ): ProcessSpec {
-        $argv = $this->buildArgv($context, $input, $outputs, $profile, $watermark, $gpuMode, $gpuVendor, $extraInputs, $passMode, $passLog);
+        $argv = $this->buildArgv($context, $input, $outputs, $profile, $watermark, $gpuMode, $gpuVendor, $extraInputs, $passMode, $passLog, $logLevel, $logFull);
         $prepare = [];
         $outputSpecs = [];
         $primary = null;
@@ -1633,7 +1648,60 @@ final class Plugin implements PluginInterface
                 // T4-46：低优先级频道在 tmpfs 95% 保护时先暂停（输入优先级越高数值越大）。
                 'priority' => (string)(int)($input['priority'] ?? 10),
             ] + $extraLabels,
+            logLevel: $logLevel,
+            logFull: $logFull,
         );
+    }
+
+    /**
+     * T4-77：解析频道级输出记录设置。
+     *  - log.ffmpegLevel: inherit（继承全局）或 error/warning/info/verbose/debug/trace；
+     *  - log.fullOutput: inherit（继承全局）或 true/false。
+     * 非法值写字段级错误（经 Planner 校验后返回 422），不静默回落。
+     *
+     * @return array{level:string,full:bool}
+     */
+    private function normalizeLogSettings(ChannelConfig $config, RuntimeContext $context, array &$errors): array
+    {
+        $globalLevel = (string)$context->logFfmpegLevel;
+        if (!in_array($globalLevel, RuntimeContext::FFMPEG_LOG_LEVELS, true)) {
+            $globalLevel = RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL;
+        }
+        $rawLevel = $config->get('log.ffmpegLevel', 'inherit');
+        $level = $globalLevel;
+        if (is_string($rawLevel)) {
+            $candidate = strtolower(trim($rawLevel));
+            if ($candidate === '' || $candidate === 'inherit') {
+                $level = $globalLevel;
+            } elseif (in_array($candidate, RuntimeContext::FFMPEG_LOG_LEVELS, true)) {
+                $level = $candidate;
+            } else {
+                $errors[] = 'log.ffmpegLevel 只能是 inherit/' . implode('/', RuntimeContext::FFMPEG_LOG_LEVELS);
+            }
+        } elseif ($rawLevel !== null) {
+            $errors[] = 'log.ffmpegLevel 只能是 inherit/' . implode('/', RuntimeContext::FFMPEG_LOG_LEVELS);
+        }
+
+        $globalFull = (bool)$context->logFfmpegFull;
+        $rawFull = $config->get('log.fullOutput', 'inherit');
+        $full = $globalFull;
+        if (is_bool($rawFull)) {
+            $full = $rawFull;
+        } elseif (is_string($rawFull)) {
+            $candidate = strtolower(trim($rawFull));
+            if ($candidate === '' || $candidate === 'inherit') {
+                $full = $globalFull;
+            } elseif ($candidate === 'true' || $candidate === '1' || $candidate === 'on') {
+                $full = true;
+            } elseif ($candidate === 'false' || $candidate === '0' || $candidate === 'off') {
+                $full = false;
+            } else {
+                $errors[] = 'log.fullOutput 只能是 inherit/true/false';
+            }
+        } elseif ($rawFull !== null) {
+            $errors[] = 'log.fullOutput 只能是 inherit/true/false';
+        }
+        return ['level' => $level, 'full' => $full];
     }
 
     /**
@@ -1641,13 +1709,20 @@ final class Plugin implements PluginInterface
      * @param list<array<string,mixed>> $extraInputs 多输入（角色 video/audio/data）
      * @return list<string>
      */
-    private function buildArgv(RuntimeContext $context, array $input, array $outputs, array $profile, ?array $watermark, string $gpuMode, string $gpuVendor, array $extraInputs = [], int $passMode = 0, string $passLog = ''): array
+    private function buildArgv(RuntimeContext $context, array $input, array $outputs, array $profile, ?array $watermark, string $gpuMode, string $gpuVendor, array $extraInputs = [], int $passMode = 0, string $passLog = '', string $logLevel = '', bool $logFull = true): array
     {
-        $level = $context->logFfmpegLevel;
+        // T4-77：本次运行最终级别（频道覆盖后的结果）；非法时回落默认 info。
+        $level = $logLevel !== '' ? $logLevel : $context->logFfmpegLevel;
         if (!in_array($level, \Streaming\Contract\RuntimeContext::FFMPEG_LOG_LEVELS, true)) {
             $level = \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL;
         }
-        $argv = [$context->ffmpeg, '-hide_banner', '-loglevel', $level];
+        // 完整输出：不传 -hide_banner/-nostats 等抑制参数（保留进度统计）；关闭时保持既有行为。
+        $argv = [$context->ffmpeg];
+        if (!$logFull) {
+            $argv[] = '-hide_banner';
+        }
+        $argv[] = '-loglevel';
+        $argv[] = $level;
         $audioIndex = $this->appendInputArgs($argv, $input);
         $extraIndexes = [];
         // T4-41：水印图片作为额外输入追加在业务输入之后，索引按真实输入个数顺延。
@@ -2982,6 +3057,9 @@ final class Plugin implements PluginInterface
                 'storageRoot' => trim((string)$config->get('storage.root', '')),
                 'awaitPlaylist' => $playlist,
             ],
+            // T4-77：缩略图/预览类进程固定 error 级、不参与完整输出（保持既有行为）。
+            logLevel: 'error',
+            logFull: false,
         );
     }
 
@@ -3081,6 +3159,8 @@ final class Plugin implements PluginInterface
             singletonKey: $config->name . ':sprite',
             dependsOn: $dependsOn,
             labels: $labels,
+            logLevel: 'error',
+            logFull: false,
         );
     }
 
@@ -3151,6 +3231,9 @@ final class Plugin implements PluginInterface
                 // 预览读取的是 HLS 入口；主任务还没切出切片就启动会立即失败（exit 254）。
                 'awaitPlaylist' => $playlist,
             ],
+            // T4-77：预览图进程固定 error 级、不参与完整输出（保持既有行为）。
+            logLevel: 'error',
+            logFull: false,
         );
     }
 

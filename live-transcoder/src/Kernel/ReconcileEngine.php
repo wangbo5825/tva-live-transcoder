@@ -17,10 +17,19 @@ final class ReconcileEngine
         private readonly Planner $planner,
         private readonly PreflightRunner $preflight,
         private readonly Supervisor $supervisor,
-        private readonly RuntimeContext $context,
+        private RuntimeContext $context,
         private readonly string $tvlistDir,
         private readonly bool $skipPreflight = false,
     ) {}
+
+    /**
+     * T4-77：运行设置（log_ffmpeg_level/log_ffmpeg_full）保存后，于下一次计划/对账时
+     * 读取 config/runtime.json 生效（无需重启守护进程）；频道级覆盖由配置决定。
+     */
+    private function refreshRuntimeLogSettings(): void
+    {
+        $this->context = App::withRuntimeLogSettings($this->context, dirname(rtrim($this->tvlistDir, '/\\')));
+    }
 
     public function loadChannel(string $name): ChannelConfig
     {
@@ -53,6 +62,7 @@ final class ReconcileEngine
 
     public function planChannel(string $name): array
     {
+        $this->refreshRuntimeLogSettings();
         $config = $this->loadChannel($name);
         $config = $this->withActiveSource($config);
         $plan = $this->planner->plan($config, $this->context);
@@ -155,6 +165,7 @@ final class ReconcileEngine
      */
     public function planRaw(string $name, string $raw, bool $runPreflight = false): array
     {
+        $this->refreshRuntimeLogSettings();
         $config = $this->loader->loadString($raw, $name);
         $plan = $this->planner->plan($config, $this->context);
         // W70/T4-46：新建 tmpfs 频道做容量准入（已有频道编辑不拦；启动时由 reconcile 再判）。
@@ -290,6 +301,7 @@ final class ReconcileEngine
      */
     public function reconcileOnce(int $maxSpawn = 3): array
     {
+        $this->refreshRuntimeLogSettings();
         $budget = $maxSpawn;
         $summary = ['channels' => [], 'spawned' => 0, 'stopped' => 0, 'errors' => 0];
         $seen = [];

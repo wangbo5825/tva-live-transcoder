@@ -198,6 +198,7 @@ CREATE TABLE IF NOT EXISTS incident_logs (
 CREATE INDEX IF NOT EXISTS idx_incident_channel ON incident_logs(channel, created_at);
 SQL);
         $this->ensureTaskColumns($pdo);
+        $this->ensureTaskRunColumns($pdo);
         $this->ensureSourcePoolColumns($pdo);
         $this->ensureHealthColumns($pdo);
         $this->ensureChannelId($pdo);
@@ -205,6 +206,29 @@ SQL);
         $this->ensureIncidentColumns($pdo);
         $this->ensureStorageColumns($pdo);
         $this->ensureQuarantineRetryWindow($pdo);
+    }
+
+    /**
+     * T4-77：运行记录补充最终 argv、退出原因、本次日志级别与是否完整记录。
+     * 历史运行保持 NULL（接口标 argv_recorded=false，不拿当前计划冒充）。
+     */
+    private function ensureTaskRunColumns(PDO $pdo): void
+    {
+        $existing = [];
+        foreach ($pdo->query('PRAGMA table_info(task_runs)')->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $existing[(string)$row['name']] = true;
+        }
+        $columns = [
+            'argv' => 'TEXT',
+            'exit_reason' => 'TEXT',
+            'log_level' => 'TEXT',
+            'log_full' => 'INTEGER',
+        ];
+        foreach ($columns as $name => $definition) {
+            if (!isset($existing[$name])) {
+                $pdo->exec("ALTER TABLE task_runs ADD COLUMN {$name} {$definition}");
+            }
+        }
     }
 
     /**

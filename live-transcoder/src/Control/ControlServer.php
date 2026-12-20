@@ -1000,6 +1000,14 @@ final class ControlServer
                     $runtime[$key] = $level;
                     continue;
                 }
+                // T4-77：log_ffmpeg_full 必须是 JSON 布尔（非 bool 422，不静默转换）。
+                if ($key === 'log_ffmpeg_full') {
+                    if (!is_bool($value)) {
+                        throw new ControlError('settings.invalid', 'log_ffmpeg_full 必须是布尔值 true/false', 422);
+                    }
+                    $runtime[$key] = $value;
+                    continue;
+                }
                 if (!isset($ranges[$key])) {
                     throw new ControlError('settings.invalid', "不允许修改: {$key}", 422);
                 }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Streaming\Infrastructure;
 
 use PDO;
+use Streaming\Kernel\RunOutput;
 
 final class StateStore
 {
@@ -409,11 +410,14 @@ final class StateStore
         ?string $bootId,
         string $argvDigest,
         string $logPath,
+        ?array $argv = null,
+        string $logLevel = '',
+        ?bool $logFull = null,
     ): string {
         $id = 'run_' . bin2hex(random_bytes(8));
         $stmt = $this->pdo->prepare(
-            'INSERT INTO task_runs (id, task_id, attempt, state, pid, pgid, start_ticks, boot_id, started_at, argv_digest, log_path)
-             VALUES (:id, :task, :attempt, \'RUNNING\', :pid, :pgid, :ticks, :boot, :now, :digest, :log)'
+            'INSERT INTO task_runs (id, task_id, attempt, state, pid, pgid, start_ticks, boot_id, started_at, argv_digest, log_path, argv, log_level, log_full)
+             VALUES (:id, :task, :attempt, \'RUNNING\', :pid, :pgid, :ticks, :boot, :now, :digest, :log, :argv, :level, :full)'
         );
         $stmt->execute([
             ':id' => $id,
@@ -426,6 +430,9 @@ final class StateStore
             ':now' => $this->now(),
             ':digest' => $argvDigest,
             ':log' => $logPath,
+            ':argv' => $argv === null ? null : (json_encode(array_values($argv), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '[]'),
+            ':level' => $logLevel !== '' ? $logLevel : null,
+            ':full' => $logFull === null ? null : ($logFull ? 1 : 0),
         ]);
         return $id;
     }
@@ -433,15 +440,117 @@ final class StateStore
     public function finishRun(string $runId, string $state, ?int $exitCode, ?int $exitSignal): void
     {
         $stmt = $this->pdo->prepare(
-            'UPDATE task_runs SET state = :state, ended_at = :now, exit_code = :code, exit_signal = :signal WHERE id = :id'
+            'UPDATE task_runs SET state = :state, ended_at = :now, exit_code = :code, exit_signal = :signal, exit_reason = :reason WHERE id = :id'
         );
         $stmt->execute([
             ':state' => $state,
             ':now' => $this->now(),
             ':code' => $exitCode,
             ':signal' => $exitSignal,
+            ':reason' => RunOutput::exitReason($exitCode, $exitSignal, $state),
             ':id' => $runId,
         ]);
+    }
+
+    /**
+     * T4-77：单次运行详情（含任务所属频道/角色/任务状态）。带频道校验，避免跨频道读取。
+     *
+     * @return array<string,mixed>|null
+     */
+    public function getRunForChannel(string $channel, string $runId): ?array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT r.*, t.channel AS channel, t.role AS role, t.state AS task_state,
+                    t.attempts AS task_attempts, t.next_attempt_at AS task_next_attempt_at, t.batch AS task_batch
+             FROM task_runs r JOIN tasks t ON t.id = r.task_id
+             WHERE r.id = :id AND t.channel = :channel LIMIT 1'
+        );
+        $stmt->execute([':id' => $runId, ':channel' => $channel]);
+        $row = $stmt->fetch();
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * T4-77：频道最近一次已结束的运行（排除预览/缩略图/雪碧图等辅助批处理）。
+     *
+     * @return array<string,mixed>|null
+     */
+    public function latestFinishedRunForChannel(string $channel): ?array
+    {
+        $stmt = $this->pdo->prepare(
+            "SELECT r.*, t.channel AS channel, t.role AS role, t.state AS task_state,
+                    t.attempts AS task_attempts, t.next_attempt_at AS task_next_attempt_at, t.batch AS task_batch
+             FROM task_runs r JOIN tasks t ON t.id = r.task_id
+             WHERE t.channel = :channel AND r.state IN ('EXITED', 'STOPPED')
+               AND COALESCE(t.batch, 0) = 0 AND t.role NOT IN ('preview', 'thumbnail', 'sprite')
+             ORDER BY COALESCE(r.ended_at, r.started_at) DESC, r.rowid DESC LIMIT 1"
+        );
+        $stmt->execute([':channel' => $channel]);
+        $row = $stmt->fetch();
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * T4-77：频道最近一次异常退出运行（非计划停止、非 0 退出或被信号终止）。
+     *
+     * @return array<string,mixed>|null
+     */
+    public function latestAbnormalRunForChannel(string $channel): ?array
+    {
+        $stmt = $this->pdo->prepare(
+            "SELECT r.*, t.channel AS channel, t.role AS role, t.state AS task_state,
+                    t.attempts AS task_attempts, t.next_attempt_at AS task_next_attempt_at, t.batch AS task_batch
+             FROM task_runs r JOIN tasks t ON t.id = r.task_id
+             WHERE t.channel = :channel AND r.state = 'EXITED'
+               AND ((r.exit_signal IS NOT NULL AND r.exit_signal > 0)
+                    OR (r.exit_code IS NOT NULL AND r.exit_code <> 0)
+                    OR (r.exit_code IS NULL AND r.exit_signal IS NULL))
+               AND COALESCE(t.batch, 0) = 0 AND t.role NOT IN ('preview', 'thumbnail', 'sprite')
+             ORDER BY COALESCE(r.ended_at, r.started_at) DESC, r.rowid DESC LIMIT 1"
+        );
+        $stmt->execute([':channel' => $channel]);
+        $row = $stmt->fetch();
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * T4-77：日志清理保护——最近一次完成运行与最近一次异常运行的日志路径（按频道）。
+     *
+     * @return list<string>
+     */
+    public function protectedRunLogPaths(string $channel): array
+    {
+        $paths = [];
+        foreach ([$this->latestFinishedRunForChannel($channel), $this->latestAbnormalRunForChannel($channel)] as $run) {
+            if ($run === null) {
+                continue;
+            }
+            $path = trim((string)($run['log_path'] ?? ''));
+            if ($path !== '') {
+                $paths[] = $path;
+            }
+        }
+        return array_values(array_unique($paths));
+    }
+
+    /**
+     * T4-77：所有运行中（state=RUNNING）实例日志路径，清理时绝不删除。
+     *
+     * @return list<string>
+     */
+    public function runningLogPaths(): array
+    {
+        $rows = $this->pdo->query(
+            "SELECT log_path FROM task_runs WHERE state = 'RUNNING' AND log_path IS NOT NULL AND log_path <> ''"
+        )->fetchAll();
+        $paths = [];
+        foreach ($rows as $row) {
+            $path = trim((string)($row['log_path'] ?? ''));
+            if ($path !== '') {
+                $paths[] = $path;
+            }
+        }
+        return $paths;
     }
 
     public function addEvent(

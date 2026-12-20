@@ -896,7 +896,7 @@ final class HttpKernel
         }
 
         if ($method === 'POST' && $path === '/api/v1/publish/apply') {
-            $this->respondControl($this->forward('publish.apply_mapping'));
+            $this->respondControl($this->forward('publish.apply_mapping', []));
             return;
         }
 
@@ -972,6 +972,38 @@ final class HttpKernel
         if (preg_match('#^/api/v1/channels/([^/]+)/config$#', $path, $m) === 1) {
             $name = $this->safeName(rawurldecode($m[1]));
             $this->handleConfigApi($method, $name);
+            return;
+        }
+
+        // T4-77：运行输出（完整命令 / 完整输出 / 退出摘要）。日志文件位置只在这里的单次运行详情返回。
+        if (preg_match('#^/api/v1/channels/([^/]+)/runs/([^/]+)/log$#', $path, $m) === 1) {
+            if ($method !== 'GET') {
+                throw new HttpError(405, '请使用 GET');
+            }
+            $this->handleRunLog($this->safeName(rawurldecode($m[1])), rawurldecode($m[2]));
+            return;
+        }
+        if (preg_match('#^/api/v1/channels/([^/]+)/runs/([^/]+)$#', $path, $m) === 1) {
+            if ($method !== 'GET') {
+                throw new HttpError(405, '请使用 GET');
+            }
+            $name = $this->safeName(rawurldecode($m[1]));
+            $run = $this->store->getRunForChannel($name, rawurldecode($m[2]));
+            if ($run === null) {
+                throw new HttpError(404, '运行记录不存在');
+            }
+            $this->json(['ok' => true, 'data' => ['channel' => $name, 'run' => $this->runDetailFor($run)]]);
+            return;
+        }
+        if (preg_match('#^/api/v1/channels/([^/]+)/exit-summary$#', $path, $m) === 1) {
+            if ($method !== 'GET') {
+                throw new HttpError(405, '请使用 GET');
+            }
+            $name = $this->safeName(rawurldecode($m[1]));
+            if (!$this->configInfo($name)['exists'] && $this->store->getChannel($name) === null) {
+                throw new HttpError(404, "频道不存在: {$name}");
+            }
+            $this->json(['ok' => true, 'data' => $this->buildExitSummary($name)]);
             return;
         }
 
@@ -1230,8 +1262,21 @@ final class HttpKernel
         }
 
         if ($resource === 'runs') {
-            $limit = (int)($_GET['limit'] ?? 50);
-            $this->json(['ok' => true, 'data' => ['channel' => $name, 'runs' => $this->store->listRuns($name, $limit)]]);
+            $rawLimit = $_GET['limit'] ?? '50';
+            $limit = filter_var($rawLimit, FILTER_VALIDATE_INT);
+            if ($limit === false || $limit < 1) {
+                throw new HttpError(400, 'limit 必须是正整数');
+            }
+            $limit = min(200, $limit);
+            $runs = array_map(
+                fn (array $run): array => $this->runSummaryFor($run),
+                $this->store->listRuns($name, $limit)
+            );
+            $this->json(['ok' => true, 'data' => [
+                'channel' => $name,
+                'runs' => $runs,
+                'retention' => $this->logRetentionInfo($name),
+            ]]);
             return;
         }
 
@@ -1369,7 +1414,10 @@ final class HttpKernel
                 ),
             ],
             'events' => $this->store->listEvents($name, 50),
-            'runs' => $this->store->listRuns($name, 50),
+            'runs' => array_map(
+                fn (array $run): array => $this->runSummaryFor($run),
+                $this->store->listRuns($name, 50)
+            ),
             'sources' => $this->sourcesPayload(['name' => $name] + $info),
             'outputs' => $this->outputsPayload($name, $info),
             'logs' => $this->logsPayload($name),
@@ -3096,11 +3144,563 @@ final class HttpKernel
         fclose($handle);
     }
 
+    /**
+     * T4-77：运行列表行。不返回 argv 原文与日志绝对路径；只给元数据与可用性。
+     *
+     * @param array<string,mixed> $run
+     * @return array<string,mixed>
+     */
+    private function runSummaryFor(array $run): array
+    {
+        $argv = $this->decodeRunArgv($run);
+        $real = $this->runLogRealPath($run);
+        $state = (string)($run['state'] ?? '');
+        $exitReason = (string)($run['exit_reason'] ?? '');
+        if ($exitReason === '') {
+            $exitReason = \Streaming\Kernel\RunOutput::exitReason(
+                isset($run['exit_code']) ? (int)$run['exit_code'] : null,
+                isset($run['exit_signal']) ? (int)$run['exit_signal'] : null,
+                $state
+            );
+        }
+        return [
+            'id' => (string)($run['id'] ?? ''),
+            'task_id' => (string)($run['task_id'] ?? ''),
+            'attempt' => (int)($run['attempt'] ?? 0),
+            'state' => $state,
+            'pid' => isset($run['pid']) ? (int)$run['pid'] : null,
+            'pgid' => isset($run['pgid']) ? (int)$run['pgid'] : null,
+            'started_at' => (int)($run['started_at'] ?? 0),
+            'ended_at' => isset($run['ended_at']) ? (int)$run['ended_at'] : null,
+            'exit_code' => isset($run['exit_code']) ? (int)$run['exit_code'] : null,
+            'exit_signal' => isset($run['exit_signal']) ? (int)$run['exit_signal'] : null,
+            'exit_reason' => $exitReason,
+            'log_level' => isset($run['log_level']) && $run['log_level'] !== '' ? (string)$run['log_level'] : null,
+            'log_full' => isset($run['log_full']) && $run['log_full'] !== null ? (bool)$run['log_full'] : null,
+            'has_argv' => $argv !== null,
+            'argv_recorded' => $argv !== null,
+            'log_available' => $real !== null,
+            'log_bytes' => $real !== null ? (int)(@filesize($real) ?: 0) : 0,
+            'log_running' => $state === 'RUNNING',
+            'log_updated_at' => $real !== null ? (int)(@filemtime($real) ?: 0) : null,
+        ];
+    }
+
+    /**
+     * T4-77：单次运行详情（诊断接口）。包含脱敏 argv/命令、退出原因、日志与 .cmd 位置、级别与是否完整。
+     *
+     * @param array<string,mixed> $run
+     * @return array<string,mixed>
+     */
+    private function runDetailFor(array $run): array
+    {
+        $argv = $this->decodeRunArgv($run);
+        $real = $this->runLogRealPath($run);
+        $declaredLog = $this->runLogDeclaredPath($run);
+        $cmdPath = null;
+        $cmdAvailable = false;
+        if ($declaredLog !== null) {
+            $candidate = $declaredLog . '.cmd';
+            $inside = $this->runLogDeclaredPath(['log_path' => $candidate]);
+            if ($inside !== null && is_file($candidate)) {
+                $cmdPath = $candidate;
+                $cmdAvailable = true;
+            }
+        }
+        $detail = $this->runSummaryFor($run);
+        $detail['role'] = isset($run['role']) ? (string)$run['role'] : null;
+        $detail['channel'] = isset($run['channel']) ? (string)$run['channel'] : null;
+        $detail['argv'] = $argv !== null ? \Streaming\Kernel\RunOutput::sanitizeArgv($argv) : null;
+        $detail['command'] = $argv !== null ? \Streaming\Kernel\RunOutput::commandLine($argv) : null;
+        // 日志文件位置仅在本诊断接口返回（绝对路径来自 task_runs.log_path，且必须在日志根内）。
+        $detail['log_path'] = $declaredLog;
+        $detail['cmd_path'] = $cmdPath;
+        $detail['cmd_available'] = $cmdAvailable;
+        $detail['log_available'] = $real !== null;
+        $detail['log_bytes'] = $real !== null ? (int)(@filesize($real) ?: 0) : 0;
+        $detail['log_lines'] = $real !== null ? \Streaming\Kernel\RunOutput::countLines($real) : null;
+        $detail['log_updated_at'] = $real !== null ? (int)(@filemtime($real) ?: 0) : null;
+        return $detail;
+    }
+
+    /**
+     * @param array<string,mixed> $run
+     * @return list<string>|null
+     */
+    private function decodeRunArgv(array $run): ?array
+    {
+        $raw = $run['argv'] ?? null;
+        if (!is_string($raw) || trim($raw) === '') {
+            return null;
+        }
+        $decoded = json_decode($raw, true);
+        if (!is_array($decoded) || !array_is_list($decoded)) {
+            return null;
+        }
+        return array_map(static fn (mixed $arg): string => is_scalar($arg) ? (string)$arg : (string)json_encode($arg), $decoded);
+    }
+
+    private function logsRootReal(): ?string
+    {
+        $root = rtrim((string)($this->config['paths']['logs'] ?? ''), '/\\');
+        if ($root === '') {
+            return null;
+        }
+        $real = realpath($root);
+        return $real !== false ? $real : null;
+    }
+
+    /**
+     * 日志文件的真实路径：必须存在且位于配置的日志根目录内（防止越权读取）。
+     *
+     * @param array<string,mixed> $run
+     */
+    private function runLogRealPath(array $run): ?string
+    {
+        $path = trim((string)($run['log_path'] ?? ''));
+        if ($path === '') {
+            return null;
+        }
+        $root = $this->logsRootReal();
+        if ($root === null) {
+            return null;
+        }
+        $real = realpath($path);
+        if ($real === false || !is_file($real)) {
+            return null;
+        }
+        return ($real === $root || str_starts_with($real . DIRECTORY_SEPARATOR, $root . DIRECTORY_SEPARATOR)) ? $real : null;
+    }
+
+    /**
+     * 日志文件声明位置（文件被清理后仍返回服务器位置；同样限制在日志根内）。
+     *
+     * @param array<string,mixed> $run
+     */
+    private function runLogDeclaredPath(array $run): ?string
+    {
+        $path = trim((string)($run['log_path'] ?? ''));
+        if ($path === '') {
+            return null;
+        }
+        $root = $this->logsRootReal();
+        if ($root === null) {
+            return null;
+        }
+        $real = realpath($path);
+        if ($real !== false) {
+            return ($real === $root || str_starts_with($real . DIRECTORY_SEPARATOR, $root . DIRECTORY_SEPARATOR)) ? $real : null;
+        }
+        $parent = realpath(dirname($path));
+        if ($parent === false) {
+            return null;
+        }
+        return ($parent === $root || str_starts_with($parent . DIRECTORY_SEPARATOR, $root . DIRECTORY_SEPARATOR)) ? $path : null;
+    }
+
+    /**
+     * 日志保留信息（供 runs 列表提示容量过小）。
+     *
+     * @return array<string,mixed>
+     */
+    private function logRetentionInfo(string $channel): array
+    {
+        $keepDays = max(1, (int)($this->config['runtime']['log_keep_days'] ?? 7));
+        $maxBytes = max(0, (int)($this->config['runtime']['log_max_bytes_per_channel'] ?? 524288000));
+        $dir = rtrim((string)($this->config['paths']['logs'] ?? ''), '/\\') . '/instances/' . $channel;
+        $used = 0;
+        foreach (glob($dir . '/*') ?: [] as $file) {
+            if (is_file($file)) {
+                $used += (int)(@filesize($file) ?: 0);
+            }
+        }
+        $over = $maxBytes > 0 && $used > $maxBytes;
+        return [
+            'keep_days' => $keepDays,
+            'max_bytes_per_channel' => $maxBytes,
+            'used_bytes' => $used,
+            'over_quota' => $over,
+            'hint' => $over
+                ? '每频道日志占用超过上限；运行中与最近完成/异常运行的日志优先保留，请调大每频道日志上限或缩短保留天数'
+                : '',
+        ];
+    }
+
+    /**
+     * T4-77：完整输出分块只读（按字节 offset/limit），download=1 下载脱敏全文。
+     */
+    private function handleRunLog(string $name, string $runId): void
+    {
+        $run = $this->store->getRunForChannel($name, $runId);
+        if ($run === null) {
+            throw new HttpError(404, '运行记录不存在');
+        }
+        if ((string)($_GET['download'] ?? '') === '1') {
+            $this->downloadRunLog($run);
+            return;
+        }
+        $offsetRaw = $_GET['offset'] ?? '0';
+        $limitRaw = $_GET['limit'] ?? '65536';
+        if (!is_string($offsetRaw) || preg_match('/^\d+$/', $offsetRaw) !== 1) {
+            throw new HttpError(400, 'offset 必须是非负整数');
+        }
+        if (!is_string($limitRaw) || preg_match('/^\d+$/', $limitRaw) !== 1) {
+            throw new HttpError(400, 'limit 必须是正整数');
+        }
+        $offset = (int)$offsetRaw;
+        $limit = (int)$limitRaw;
+        if ($limit < 1 || $limit > 1048576) {
+            throw new HttpError(400, 'limit 范围 1-1048576');
+        }
+        $summary = $this->runSummaryFor($run);
+        $real = $this->runLogRealPath($run);
+        if ($real === null) {
+            $this->json(['ok' => true, 'data' => [
+                'channel' => $name,
+                'run_id' => $runId,
+                'available' => false,
+                'content' => '',
+                'offset' => $offset,
+                'limit' => $limit,
+                'next_offset' => $offset,
+                'total_bytes' => 0,
+                'total_lines' => 0,
+                'eof' => true,
+                'log_running' => $summary['log_running'],
+                'log_level' => $summary['log_level'],
+                'log_full' => $summary['log_full'],
+                'message' => '日志文件不可用（已按保留策略清理或未生成）',
+            ]]);
+            return;
+        }
+        $total = (int)(@filesize($real) ?: 0);
+        $handle = @fopen($real, 'rb');
+        $raw = '';
+        if ($handle !== false) {
+            if ($offset < $total) {
+                @fseek($handle, $offset);
+                $raw = (string)fread($handle, min($limit, $total - $offset));
+                // 块尾尽量落在行尾（最多再读 4KB）：避免令牌/凭据被切在两块之间导致掩码失效。
+                $raw = $this->extendChunkToLineEnd($handle, $raw, $total, $offset + strlen($raw));
+                // 不把多字节 UTF-8 字符切在半截：块尾不完整时补读最多 3 字节（块可能略大于 limit）。
+                $raw = $this->completeUtf8Chunk($handle, $raw, $total, $offset + strlen($raw));
+            }
+            fclose($handle);
+        }
+        $next = $offset + strlen($raw);
+        $this->json(['ok' => true, 'data' => [
+            'channel' => $name,
+            'run_id' => $runId,
+            'available' => true,
+            'content' => \Streaming\Kernel\IncidentRecorder::sanitize($raw),
+            'offset' => $offset,
+            'limit' => $limit,
+            'next_offset' => $next,
+            'total_bytes' => $total,
+            'total_lines' => \Streaming\Kernel\RunOutput::countLines($real) ?? 0,
+            'eof' => $next >= $total,
+            'log_running' => $summary['log_running'],
+            'log_level' => $summary['log_level'],
+            'log_full' => $summary['log_full'],
+            'message' => '',
+        ]]);
+    }
+
+    /**
+     * T4-77：分块读取时把块尾补到行尾（最多再读 4KB），避免凭据跨块被切开导致掩码失效。
+     *
+     * @param resource $handle
+     */
+    private function extendChunkToLineEnd($handle, string $raw, int $total, int $readEnd): string
+    {
+        if ($raw === '' || str_ends_with($raw, "\n") || $readEnd >= $total) {
+            return $raw;
+        }
+        $more = (string)fread($handle, min(4096, $total - $readEnd));
+        if ($more === '') {
+            return $raw;
+        }
+        $pos = strpos($more, "\n");
+        return $raw . ($pos === false ? $more : substr($more, 0, $pos + 1));
+    }
+
+    /**
+     * T4-77：分块读取时补齐块尾被切断的 UTF-8 多字节字符（最多补 3 字节）。
+     *
+     * @param resource $handle
+     */
+    private function completeUtf8Chunk($handle, string $raw, int $total, int $readEnd): string
+    {
+        $len = strlen($raw);
+        if ($len === 0) {
+            return $raw;
+        }
+        for ($back = 1; $back <= 3 && $back <= $len; $back++) {
+            $byte = ord($raw[$len - $back]);
+            if ($byte < 0x80) {
+                return $raw;
+            }
+            if (($byte & 0xC0) === 0xC0) {
+                $expected = $byte >= 0xF0 ? 4 : ($byte >= 0xE0 ? 3 : 2);
+                $missing = $expected - $back;
+                if ($missing > 0 && $readEnd < $total) {
+                    $extra = (string)fread($handle, min($missing, $total - $readEnd));
+                    return $raw . $extra;
+                }
+                return $raw;
+            }
+        }
+        return $raw;
+    }
+
+    /**
+     * T4-77：下载脱敏后的完整输出（逐行读取，不把整份大日志载入内存）。
+     *
+     * @param array<string,mixed> $run
+     */
+    private function downloadRunLog(array $run): void
+    {
+        $real = $this->runLogRealPath($run);
+        if ($real === null) {
+            throw new HttpError(404, '日志文件不可用');
+        }
+        $handle = @fopen($real, 'rb');
+        if ($handle === false) {
+            throw new HttpError(404, '日志文件不可用');
+        }
+        $safeName = preg_replace('/[^A-Za-z0-9_\-]/', '', (string)($run['id'] ?? 'run')) ?: 'run';
+        header('Content-Type: text/plain; charset=utf-8');
+        header('Content-Disposition: attachment; filename="run-' . $safeName . '.log"');
+        header('Cache-Control: no-store');
+        while (($line = fgets($handle)) !== false) {
+            echo \Streaming\Kernel\IncidentRecorder::sanitize($line);
+        }
+        fclose($handle);
+    }
+
+    /**
+     * T4-77：最近一次异常退出摘要；正常计划内停止返回 summary=null。
+     *
+     * @return array<string,mixed>
+     */
+    private function buildExitSummary(string $channel): array
+    {
+        $events = $this->store->listEvents($channel, 100);
+        $latest = $this->store->latestFinishedRunForChannel($channel);
+        $abnormal = $this->store->latestAbnormalRunForChannel($channel);
+        $summary = null;
+        if ($latest !== null && strtoupper((string)($latest['state'] ?? '')) === 'STOPPED') {
+            $latestEnd = (int)($latest['ended_at'] ?? $latest['started_at'] ?? 0);
+            $abnormalEnd = $abnormal !== null ? (int)($abnormal['ended_at'] ?? $abnormal['started_at'] ?? 0) : 0;
+            if ($abnormal !== null && $abnormalEnd > $latestEnd) {
+                // 正常停止之后又发生异常退出：以更近的异常为准。
+                $summary = $this->exitSummaryFromRun($channel, $abnormal, $events);
+            } else {
+                // 正常计划内停止：没有新的异常则返回空；健康检查失败/启动失败等无退出码的事件仍给出原因。
+                $event = $this->latestAbnormalEvent($events, (string)($latest['task_id'] ?? ''), $latestEnd);
+                if ($event !== null) {
+                    $summary = $this->exitSummaryFromEvent($channel, $event, $latest, $events);
+                }
+            }
+        } elseif ($abnormal !== null) {
+            // 最近一次异常退出（即使之后已自动重启并正常运行）仍是最近异常摘要。
+            $summary = $this->exitSummaryFromRun($channel, $abnormal, $events);
+        } else {
+            $event = $this->latestAbnormalEvent($events, null, 0);
+            if ($event !== null) {
+                $summary = $this->exitSummaryFromEvent($channel, $event, $latest, $events);
+            }
+        }
+        return ['channel' => $channel, 'abnormal' => $summary !== null, 'summary' => $summary];
+    }
+
+    /**
+     * @param array<string,mixed> $run
+     * @param list<array<string,mixed>> $events
+     * @return array<string,mixed>
+     */
+    private function exitSummaryFromRun(string $channel, array $run, array $events): array
+    {
+        $reason = (string)($run['exit_reason'] ?? '');
+        if ($reason === '' || $reason === 'unknown') {
+            $reason = \Streaming\Kernel\RunOutput::exitReason(
+                isset($run['exit_code']) ? (int)$run['exit_code'] : null,
+                isset($run['exit_signal']) ? (int)$run['exit_signal'] : null,
+                (string)($run['state'] ?? '')
+            );
+        }
+        $exitCode = isset($run['exit_code']) ? (int)$run['exit_code'] : null;
+        $exitSignal = isset($run['exit_signal']) ? (int)$run['exit_signal'] : null;
+        $taskId = (string)($run['task_id'] ?? '');
+        $argv = $this->decodeRunArgv($run);
+        $summary = [
+            'run_id' => (string)($run['id'] ?? ''),
+            'task_id' => $taskId,
+            'role' => isset($run['role']) ? (string)$run['role'] : null,
+            'started_at' => isset($run['started_at']) ? (int)$run['started_at'] : null,
+            'ended_at' => isset($run['ended_at']) ? (int)$run['ended_at'] : null,
+            'exit_code' => $exitCode,
+            'exit_signal' => $exitSignal,
+            'exit_reason' => $reason,
+            'reason_text' => \Streaming\Kernel\RunOutput::exitReasonText($reason, $exitCode, $exitSignal),
+            'reason_detail' => '',
+            'task_state' => isset($run['task_state']) ? (string)$run['task_state'] : null,
+            'attempts' => isset($run['task_attempts']) ? (int)$run['task_attempts'] : 0,
+            'next_attempt_at' => isset($run['task_next_attempt_at']) ? (int)$run['task_next_attempt_at'] : null,
+            'quarantined' => (string)($run['task_state'] ?? '') === 'QUARANTINED',
+            'argv_recorded' => $argv !== null,
+            'log_available' => $this->runLogRealPath($run) !== null,
+            'log_level' => isset($run['log_level']) && $run['log_level'] !== '' ? (string)$run['log_level'] : null,
+            'log_full' => isset($run['log_full']) && $run['log_full'] !== null ? (bool)$run['log_full'] : null,
+            'events' => $this->relatedRunEvents($events, $taskId, (int)($run['started_at'] ?? 0)),
+            'incident' => $this->incidentForRun($channel, (string)($run['id'] ?? '')),
+        ];
+        return $summary;
+    }
+
+    /**
+     * @param array<string,mixed> $event
+     * @param array<string,mixed>|null $run
+     * @param list<array<string,mixed>> $events
+     * @return array<string,mixed>
+     */
+    private function exitSummaryFromEvent(string $channel, array $event, ?array $run, array $events): array
+    {
+        $taskId = (string)($event['task_id'] ?? ($run['task_id'] ?? ''));
+        $task = $taskId !== '' ? $this->store->getTask($taskId) : null;
+        $reason = $this->abnormalEventReason($event) ?? 'unknown';
+        $endedAt = (int)($event['at'] ?? 0);
+        $detail = \Streaming\Kernel\IncidentRecorder::sanitize((string)($event['reason'] ?? ''));
+        $taskState = $task !== null ? (string)($task['state'] ?? '') : (string)($run['task_state'] ?? '');
+        return [
+            'run_id' => isset($run['id']) ? (string)$run['id'] : null,
+            'task_id' => $taskId !== '' ? $taskId : null,
+            'role' => isset($run['role']) ? (string)$run['role'] : ($task !== null ? (string)($task['role'] ?? '') : null),
+            'started_at' => isset($run['started_at']) ? (int)$run['started_at'] : null,
+            'ended_at' => $endedAt,
+            'exit_code' => null,
+            'exit_signal' => null,
+            'exit_reason' => $reason,
+            'reason_text' => \Streaming\Kernel\RunOutput::exitReasonText($reason, null, null),
+            'reason_detail' => $detail,
+            'task_state' => $taskState !== '' ? $taskState : null,
+            'attempts' => $task !== null ? (int)($task['attempts'] ?? 0) : 0,
+            'next_attempt_at' => $task !== null && isset($task['next_attempt_at']) ? (int)$task['next_attempt_at'] : null,
+            'quarantined' => $taskState === 'QUARANTINED',
+            'argv_recorded' => false,
+            'log_available' => false,
+            'log_level' => null,
+            'log_full' => null,
+            'events' => $this->relatedRunEvents($events, $taskId, isset($run['started_at']) ? (int)$run['started_at'] : $endedAt),
+            'incident' => $this->incidentForRun($channel, isset($run['id']) ? (string)$run['id'] : ''),
+        ];
+    }
+
+    /**
+     * @param list<array<string,mixed>> $events
+     * @return array<string,mixed>|null
+     */
+    private function latestAbnormalEvent(array $events, ?string $taskId, int $minAt): ?array
+    {
+        foreach ($events as $event) {
+            if ($taskId !== null && $taskId !== '' && (string)($event['task_id'] ?? '') !== $taskId) {
+                continue;
+            }
+            if ((int)($event['at'] ?? 0) < $minAt) {
+                continue;
+            }
+            if ($this->abnormalEventReason($event) !== null) {
+                return $event;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 无运行级退出码可依时，从事件归因异常原因（健康检查失败 / 启动失败 / 隔离）。
+     *
+     * @param array<string,mixed> $event
+     */
+    private function abnormalEventReason(array $event): ?string
+    {
+        $kind = (string)($event['kind'] ?? '');
+        $reason = strtolower(trim((string)($event['reason'] ?? '')));
+        if ($kind === 'task.spawn_failed' || $kind === 'task.start_blocked') {
+            return 'spawn';
+        }
+        if ($kind === 'task.restart' && $reason === 'health') {
+            return 'health';
+        }
+        if (in_array($kind, ['task.backoff', 'task.quarantined'], true) && in_array($reason, ['health', 'spawn'], true)) {
+            return $reason;
+        }
+        return null;
+    }
+
+    /**
+     * @param list<array<string,mixed>> $events
+     * @return list<array<string,mixed>>
+     */
+    private function relatedRunEvents(array $events, string $taskId, int $sinceAt): array
+    {
+        $out = [];
+        foreach ($events as $event) {
+            if ($taskId !== '' && (string)($event['task_id'] ?? '') !== $taskId) {
+                continue;
+            }
+            if ((int)($event['at'] ?? 0) < $sinceAt - 1) {
+                continue;
+            }
+            $out[] = [
+                'id' => (int)($event['id'] ?? 0),
+                'kind' => (string)($event['kind'] ?? ''),
+                'reason' => \Streaming\Kernel\IncidentRecorder::sanitize((string)($event['reason'] ?? '')),
+                'detail' => \Streaming\Kernel\IncidentRecorder::sanitize((string)($event['detail'] ?? '')),
+                'at' => (int)($event['at'] ?? 0),
+            ];
+            if (count($out) >= 5) {
+                break;
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * @return array<string,mixed>|null
+     */
+    private function incidentForRun(string $channel, string $runId): ?array
+    {
+        if ($runId === '') {
+            return null;
+        }
+        foreach ($this->store->listIncidents($channel, 20) as $incident) {
+            if ((string)($incident['run_id'] ?? '') !== $runId) {
+                continue;
+            }
+            return [
+                'id' => (int)($incident['id'] ?? 0),
+                'reason' => (string)($incident['reason'] ?? ''),
+                'created_at' => (int)($incident['created_at'] ?? 0),
+                'exit_code' => isset($incident['exit_code']) ? (int)$incident['exit_code'] : null,
+                'exit_signal' => isset($incident['exit_signal']) ? (int)$incident['exit_signal'] : null,
+                'log_bytes' => (int)($incident['log_bytes'] ?? 0),
+                'snapshot_bytes' => (int)($incident['snapshot_bytes'] ?? 0),
+                'head' => (string)($incident['head'] ?? ''),
+                'tail' => (string)($incident['tail'] ?? ''),
+            ];
+        }
+        return null;
+    }
+
     private function logsPayload(string $name): array
     {
         $logDir = rtrim((string)($this->config['paths']['logs'] ?? ''), '/\\') . '/instances/' . $name;
         $entries = [];
         foreach (glob($logDir . '/*.log*') ?: [] as $file) {
+            // T4-77：`.cmd` 命令文本不是实例日志，不列进日志尾部。
+            if (str_ends_with($file, '.cmd')) {
+                continue;
+            }
             $lines = \Streaming\Kernel\IncidentRecorder::readTailLines($file, 120);
             $entries[] = [
                 'file' => basename($file),
@@ -3485,7 +4085,7 @@ final class HttpKernel
         http_response_code($status);
         header('Content-Type: application/json; charset=utf-8');
         header('Cache-Control: no-store');
-        echo json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
+        echo json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_INVALID_UTF8_SUBSTITUTE);
     }
 
     private function redirect(string $location, int $status = 303): void

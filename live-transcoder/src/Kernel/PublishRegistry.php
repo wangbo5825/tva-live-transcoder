@@ -45,8 +45,18 @@ final class PublishRegistry
         if (!is_dir($dir)) {
             @mkdir($dir, 0700, true);
         }
+        // 保留 settings / mapping_state 等其它顶层键（真实站点验收：保存入口曾把映射设置清掉）。
+        $data = [];
+        if (is_file($this->file)) {
+            $raw = json_decode((string)@file_get_contents($this->file), true);
+            if (is_array($raw)) {
+                $data = $raw;
+            }
+        }
+        $data['entries'] = array_values($entries);
+        $data['updated_at'] = time();
         $json = json_encode(
-            ['entries' => array_values($entries), 'updated_at' => time()],
+            $data,
             JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
         );
         if ($json === false) {

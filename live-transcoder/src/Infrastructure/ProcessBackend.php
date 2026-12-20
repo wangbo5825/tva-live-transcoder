@@ -23,6 +23,8 @@ final class ProcessBackend
             @mkdir($logDir, 0700, true);
         }
         $logPath = $logDir . DIRECTORY_SEPARATOR . $spec->role . '.' . date('YmdHis') . '.' . getmypid() . '.log';
+        // T4-77：同目录写脱敏后的完整命令文本 `<日志文件>.cmd`（0600，随日志一起清理）。
+        $this->writeCommandFile($logPath, $spec->argv);
 
         $argv = $spec->argv;
         if ($this->canSetsid() && ($argv[0] ?? '') !== 'setsid') {
@@ -104,6 +106,20 @@ final class ProcessBackend
             return;
         }
         @proc_terminate($handle->resource, $signal);
+    }
+
+    /**
+     * T4-77：写 `<日志文件>.cmd` 侧写命令文本（脱敏；每个参数掩码后做 shell 转义）。
+     *
+     * @param list<string> $argv
+     */
+    private function writeCommandFile(string $logPath, array $argv): void
+    {
+        $text = \Streaming\Kernel\RunOutput::commandLine($argv) . "\n";
+        $cmdPath = $logPath . '.cmd';
+        if (@file_put_contents($cmdPath, $text) !== false) {
+            @chmod($cmdPath, 0600);
+        }
     }
 
     private function prepare(ProcessSpec $spec): void

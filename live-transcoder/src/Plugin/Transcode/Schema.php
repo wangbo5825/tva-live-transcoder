@@ -41,6 +41,9 @@ final class Schema
             new ConfigField('storage.maxAge', 'string', '0', false, null, null, null, '/^(off|0|\d+[smhd])$/', '存储保留期', 'storage'),
             // T6-04：雪碧图周期刷新（默认 off；运行期按周期重跑 BATCH，不堆积）。
             new ConfigField('sprite.refresh', 'string', 'off', false, null, null, null, '/^(off|\d+[smhd])$/', '雪碧图刷新', 'preview'),
+            // T4-77：输出记录设置（频道级覆盖全局）；inherit 表示继承全局 log_ffmpeg_level / log_ffmpeg_full。
+            new ConfigField('log.ffmpegLevel', 'enum', 'inherit', false, ['inherit', 'error', 'warning', 'info', 'verbose', 'debug', 'trace'], null, null, null, '转码日志级别', 'log'),
+            new ConfigField('log.fullOutput', 'enum', 'inherit', false, ['inherit', 'true', 'false'], null, null, null, '保存完整输出', 'log'),
             new ConfigField('health.stallTimeout', 'int', 10, false, null, 1, 300, null, 'stall 阈值（秒）', 'resilience'),
         ]);
     }

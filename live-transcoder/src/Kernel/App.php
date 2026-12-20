@@ -55,15 +55,51 @@ final class App
                 $runtime[$key] = 0;
             }
         }
-        // ffmpeg 日志级别是枚举键：非法值静默回落默认 warning（配置加载不能抛异常）。
+        // ffmpeg 日志级别是枚举键：非法值静默回落默认 info（配置加载不能抛异常）。
         $level = $data['runtime']['log_ffmpeg_level'] ?? null;
         if (is_string($level) && in_array($level, RuntimeContext::FFMPEG_LOG_LEVELS, true)) {
             $runtime['log_ffmpeg_level'] = $level;
         } elseif ($level !== null) {
             $runtime['log_ffmpeg_level'] = RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL;
         }
+        // T4-77：是否保存完整输出（布尔键）。非法值（非 JSON 布尔）与级别一致静默回落默认 true；
+        // 保存入口（ControlServer settings.save）对非布尔直接 422，不静默。
+        $full = $data['runtime']['log_ffmpeg_full'] ?? null;
+        if (is_bool($full)) {
+            $runtime['log_ffmpeg_full'] = $full;
+        } elseif ($full !== null) {
+            $runtime['log_ffmpeg_full'] = RuntimeContext::DEFAULT_FFMPEG_LOG_FULL;
+        }
         $config['runtime'] = $runtime;
         return $config;
+    }
+
+    /**
+     * T4-77：只刷新全局日志记录设置（log_ffmpeg_level / log_ffmpeg_full），供守护进程在
+     * 运行设置保存后于下一次计划/对账时读取 config/runtime.json 生效；其余字段保持不变。
+     */
+    public static function withRuntimeLogSettings(RuntimeContext $context, string $configDir): RuntimeContext
+    {
+        $overrideFile = rtrim($configDir, '/\\') . '/runtime.json';
+        if (!is_file($overrideFile)) {
+            return $context;
+        }
+        $data = json_decode((string)@file_get_contents($overrideFile), true);
+        if (!is_array($data) || !is_array($data['runtime'] ?? null)) {
+            return $context;
+        }
+        $merged = self::mergeRuntimeOverrides(['runtime' => []], $configDir);
+        $runtime = is_array($merged['runtime'] ?? null) ? $merged['runtime'] : [];
+        $level = isset($runtime['log_ffmpeg_level']) && is_string($runtime['log_ffmpeg_level'])
+            ? $runtime['log_ffmpeg_level']
+            : $context->logFfmpegLevel;
+        $full = array_key_exists('log_ffmpeg_full', $runtime) && is_bool($runtime['log_ffmpeg_full'])
+            ? $runtime['log_ffmpeg_full']
+            : $context->logFfmpegFull;
+        if ($level === $context->logFfmpegLevel && $full === $context->logFfmpegFull) {
+            return $context;
+        }
+        return $context->withLogSettings($level, $full);
     }
 
     /**
@@ -115,6 +151,10 @@ final class App
         if (!in_array($level, RuntimeContext::FFMPEG_LOG_LEVELS, true)) {
             $level = RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL;
         }
+        $full = $config['runtime']['log_ffmpeg_full'] ?? RuntimeContext::DEFAULT_FFMPEG_LOG_FULL;
+        if (!is_bool($full)) {
+            $full = RuntimeContext::DEFAULT_FFMPEG_LOG_FULL;
+        }
         return new RuntimeContext(
             root: $config['paths']['root'],
             paths: $config['paths'],
@@ -124,6 +164,7 @@ final class App
             logFfmpegLevel: $level,
             php: (string)($config['php'] ?? ''),
             storage: is_array($config['storage'] ?? null) ? (array)$config['storage'] : [],
+            logFfmpegFull: $full,
         );
     }
 
