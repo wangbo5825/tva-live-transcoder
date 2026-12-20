@@ -8,8 +8,11 @@ release notes — not in the README.
 
 Fast channel setup, simple/advanced console mode, channel detail basic view and update history
 (T4-85/86/89/90/91, `a245f77`); memory-first output storage, tmpfs detection/prepare, stricter
-cleanup and HLS options (T4-80~T4-84, `2fef0f9`). Not included in the 0.6.3 package; the next
-version number is not decided yet.
+cleanup and HLS options (T4-80~T4-84, `2fef0f9`); service-access mapping and default-output follow
+(T4-87/88/98, `b373412`/`6726dbf`/`d6814de`/`a67586a`); run output backend and UI (T4-77/T4-78,
+`e1b1411`/`b4aa621`); release-retest fixes (`bd4481e`) and executable-bit fix (`b81eb2e`).
+**Not included in the 0.6.3 package; VERSION is still 0.6.3 and 0.7.0 has not been built or
+released.**
 
 ### Added
 
@@ -103,7 +106,35 @@ version number is not decided yet.
   `service_access` adds `effectiveMaxBytes`/`derivedMaxBytes`. Publish-status prompts use
   `mapping_state` to distinguish saved-not-applied, applied/not-published and published; the
   unpublished 404 remains expected and is not an error.
-
+- **Run output backend: full ffmpeg output and command/exit diagnostics (T4-77, `e1b1411`).**
+  `log_ffmpeg_level` accepts `trace` and defaults to `info`; new global `log_ffmpeg_full` (default
+  `true`) and per-channel `log.ffmpegLevel`/`log.fullOutput` (`inherit` or override) make changes
+  trigger a rolling restart and take effect on the next run (invalid values 422, invalid on-disk
+  values fall back). With full output enabled the transcode argv no longer passes `-hide_banner`/
+  `-nostats`, `-loglevel` uses the effective level and stdout/stderr is written raw and complete;
+  disabled keeps the old behavior. `task_runs` stores `argv`, `exit_reason`, `log_level` and
+  `log_full`; startup writes a masked `<log>.cmd` (0600); historical runs report
+  `argv_recorded=false` and cleaned logs `log_available=false`. APIs: `runs` list safe summary plus
+  `has_argv`/`exit_reason`/`log_available`/`log_bytes`/`log_level`/`log_full`/`retention`;
+  `GET /api/v1/channels/{name}/runs/{run_id}`, `.../runs/{run_id}/log?offset=&limit=`
+  (`download=1` masked full text) and `GET /api/v1/channels/{name}/exit-summary`; log file paths are
+  returned only by the diagnostic endpoint. `LogCleaner` never deletes a running log, keeps the
+  latest completed and latest abnormal run, deletes `.cmd` with its log and warns when the limit is
+  too small. Tests at this commit: WSL 1144 passed / 0 failed, root 1148 / 0; real daemon + ffmpeg
+  evidence reported by development.
+- **Run output UI: advanced-mode tab and output-record settings (T4-78, `b4aa621`).** Channel detail
+  gets the `outputruns` page/tab (visible in advanced mode; reachable from simple mode's "Advanced
+  information"): run list plus selected run with full command (read-only, masked, copy, `.cmd`
+  location), complete output viewer/download with path, level and full-record marker, empty/cleaned
+  states, abnormal-exit summary and reason panel (retry/events/snapshot/jumps). Output-record
+  settings support inherit/on/off and inherit/each level, "maximum recording" (full + `trace`) with a
+  second confirmation and restart warning, and restore-inherit; the system page's log-level select
+  adds `trace` (default `info`) and the "save full output" switch. Quick entries from "Running
+  instances" (command), "Logs" (full output) and event rows open the same data; the transcode
+  diagnostic fold labels the current planned command as "used by the next start". `app.js` handles
+  boolean settings and chunked output viewing. Tests at this commit: WSL 1168 passed / 0 failed,
+  root 1172 / 0; `node --check` passes. Real page walk-through has no browser-click pass yet
+  (T4-79 pending).
 ### Fixed
 
 - **C batch real-site fixes (W92, `a67586a`).** The dedicated stream-port fragment now validates
@@ -111,18 +142,36 @@ version number is not decided yet.
   `tva_stream_<key>` to avoid colliding with the main site; the dedicated fragment ends with
   `respond 404` so unmatched paths do not return an empty 200; prefix overlap validation now also
   rejects an extra prefix that is a parent of the default path (e.g. default `/a/b` plus `/a`).
-  Real-site acceptance remains partially complete (W94); code is implemented but not yet called
-  verified.
+  These fixes were included in the W105 real-site acceptance (`bd4481e`) and T4-88/T4-98 passed.
+- **C batch retest fixes (W103/W104, `bd4481e`).** Preserving and re-applying settings mappings
+  after saving/deleting/apply of single publish entries (R1); finalize now renders rules with the same
+  entries as the deferred sync so `cleanupRules` no longer deletes rules still referenced by the
+  current fragments (`mapping_state.groups` reflects real mappings, R2/P2-6); orphan reclamation
+  targets only ffmpeg/`tva-sprite` transcoding children and excludes `tva-publish-finalize`/
+  `tva-plugin`/`tvatask` control helpers (R3); single-entry publish resolves follow targets
+  (P1-4a); changing `publish.root` now rolling-restarts a running follow channel once when its
+  `spec_hash` changes (P1-4b); legacy `outputs[].publish.*` is readable and `/live/<id>.m3u8`
+  aliases plus old `root-compat`/`live-path` entries are mapped while `dedicated-port` keeps its old
+  semantics (P1-5). Tests: WSL 1181 passed / 0 failed, root 1185 / 0; real WSL FrankenPHP verified
+  R1/R2/R3 and the legacy alias; browser-click walk-through remains T4-79.
+- **Executable bits for `bin/` in git (`b81eb2e`).** `transcoderd`, `tva-plugin`,
+  `tva-publish-finalize`, `tva-sprite` and `tvatask` are tracked as `100755`, fixing a clean
+  checkout/package install smoke failure where `bin/tvatask` lacked execute permission; the W105
+  temporary package install passed (`PASS=7 WARN=1 FAIL=0`).
 - **tvlist line splitting with non-UTF-8 PHP (`a245f77`).** `ConfigLoader`, `HttpKernel`, `View` and
   `ControlServer` used `preg_split('/\R/')`, which in non-UTF-8 mode treats byte 0x85 inside Chinese
   text as a line break; a Chinese description could split into a bogus input line and break the plan.
   Splitting now uses explicit `\r\n|\n|\r`.
-- Release verification for this unreleased batch: WSL core **1076 passed / 0 failed** (default
-  user) and **1080 passed / 0 failed** (root, including 4 real tmpfs cases); `node --check
-  public/assets/app.js` passes (Chief ran these). A batch was 987/991 and B batch 1024/1028 on
-  their commits. The 0.6.3 package does not contain these changes. **C batch (T4-87/88/98) real
-  site acceptance and browser walkthrough are still pending (W94)**; the code is implemented but
-  must not be called verified until those complete.
+- Release verification for this unreleased batch: current main (`bd4481e`) has WSL core **1181
+  passed / 0 failed** (default user) and **1185 passed / 0 failed** (root, including 4 real tmpfs
+  cases); `node --check public/assets/app.js` passes (Chief ran these). Per-commit history: A batch
+  987/991; B batch 1024/1028; C batch 1076/1080 at `a67586a`; T4-77 1144/1148; T4-78 1168/1172;
+  W104 fixes 1181/1185. The 0.6.3 package does not contain these changes; VERSION remains 0.6.3 and
+  0.7.0 is not built or released. **C batch (T4-87/88/98) real-site acceptance passed in W105
+  (2026-12-20, clean worktree `bd4481e`, independent real FrankenPHP site 18791 and stream port
+  18792); T4-88 and T4-98 are verified (real site, W105).** T4-77 and T4-78 are implemented
+  (unreleased); T4-79 full acceptance/browser click-through is still pending (real-page smoke passed
+  in W105).
   Known limits: `storage.tmpfs.serviceRoot`, `preferMount`, `memorySweepSeconds` and
   `memoryHotInterval` are config/environment settings only (not editable on the runtime settings
   page yet); old channel-level `storage.type=tmpfs` keeps its 0.6.2 directory/validation behavior;

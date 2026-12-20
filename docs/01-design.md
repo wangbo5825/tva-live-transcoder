@@ -161,7 +161,7 @@
 | 发布 | `publish.apply_failed` | 回滚旧规则，保留错误 |
 
 - 所有错误必须落事件或日志，禁止只返回空响应。
-- 对外响应不含堆栈、绝对路径、SQL/表名、组件版本；管理端错误页只给原因与错误码，详细信息只进日志。**唯一例外**：高级模式「运行输出」诊断接口/视图可返回并显示本次运行的服务器日志文件位置（T4-77，未实现）。
+- 对外响应不含堆栈、绝对路径、SQL/表名、组件版本；管理端错误页只给原因与错误码，详细信息只进日志。**唯一例外**：高级模式「运行输出」诊断接口/视图可返回并显示本次运行的服务器日志文件位置（T4-77/T4-78 已实现，未发版 `e1b1411`/`b4aa621`）。
 - 可重试错误带 `retryable=true` 与建议等待时间；不可重试错误带修复建议。
 - HTTP 状态码只表达协议语义，具体原因在 `code` 与事件中。
 
@@ -481,7 +481,7 @@ legacy 别名 `hls/timeshift/streampush` 映射到 `transcode` 的不同默认�
 
 - 简单模式：列表只显示基础列（频道名/ID、状态、质量徽标、输入摘要、最近更新、缓存大小、操作）；新建/编辑只暴露 5 项（2.6.4）；详情只显示「服务基本视图」（下表）与常用操作。
 - 高级模式：原完整列（类型/输出协议/码率/CPU/内存/重启次数/运行时长/最近事件/批量操作）、完整步骤式表单与原 11 个标签页全部可见（规划新增「进程」「运行输出」tab 后为 13 个，见 §3.7/§3.17）；详情「概览」= 服务基本视图 + 原概览内容。
-- 简单模式不删除高级/诊断能力：原标签页收进「高级信息（配置/输入源/转码/输出/运行实例/日志/预览/事件/健康/质量）」；运行诊断入口（5.4.1：本次运行指令、完整输出、退出原因）属 T4-77~T4-79（未实现），就绪后仍通过异常状态旁链接与「高级信息」可达；当前 A 批只保证「高级信息」可进入原日志/运行实例页。
+- 简单模式不删除高级/诊断能力：原标签页收进「高级信息（运行输出 / 配置 / 输入源 / 转码 / 输出 / 运行实例 / 日志 / 预览 / 事件 / 健康 / 质量）」；**运行输出 T4-77/T4-78 已实现（未发版，`e1b1411`/`b4aa621`）**，简单模式经「高级信息」/异常状态链接进入「运行输出」与原日志/运行实例页；T4-79 验收仍待测试完成。
 
 **2. 频道详情基本数据（服务基本视图）**：按顺序给出 4 组，全部来自真实数据，缺失显示空/未知，不编造。
 
@@ -1005,7 +1005,7 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 **6. 配置界面与默认/回退（03 §5.3 / §5.8.1、04 §3.5）**
 
 - 新建/编辑向导：HLS/DASH 输出新增「输出存储」二选一：**内存盘（推荐）**（检测到可用 tmpfs 时默认选中）/ 磁盘；显示自动所选挂载点与可用容量、配额输入、预计占用（≈ `(listSize+deleteThreshold) × 平均切片大小`）；未检测到 tmpfs 时默认磁盘并提示；选择内存盘但容量不足/无挂载点时阻止保存并给原因与「改用磁盘」动作。**快速配置默认（已实现，`2fef0f9`）**：有推荐 tmpfs 时默认 memory、配额 `min(1GiB, 可用×50%)`（下限 `min(16MiB, 可用×80%)`）、`storage.maxAge 10m`、`deleteThreshold 1`；无 tmpfs 或 `storageMode:"disk"` 时磁盘 `<media>/hls/<id>`、`deleteThreshold 3`。快速创建载荷新增可选 `storageMode`（`disk` 强制磁盘；错误时可回退磁盘重试）。**C 批 T4-87 起**：默认输出目录取服务访问缺省根（`publish.root=auto` 时即上述默认；显式根时落在该根 `<id>/`），快速配置不询问路径；高级配置/编辑显示「跟随服务访问（默认）」或自定义路径，并显示是否服务访问子目录、前缀/根与类型（内存盘/磁盘/自定义），见 2.9。
-- 服务访问页：设置缺省路径、存储根（`auto`/内存盘目录/磁盘目录）、额外前缀与专用端口映射（已实现，未发版，`b373412`/`6726dbf`/`d6814de`/`a67586a`；真实站点验收待补 W94；见 §2.9，T4-87/T4-98）；`outputs[].publish.storage.*` 仅兼容读取；内存盘探测/初始化在系统页 5.8.1 与 T4-80。
+- 服务访问页：设置缺省路径、存储根（`auto`/内存盘目录/磁盘目录）、额外前缀与专用端口映射（已验证（真实站点，W105，2026-12-20，`bd4481e`）；含 W104 修复；见 §2.9，T4-87/T4-98）；`outputs[].publish.storage.*` 仅兼容读取；内存盘探测/初始化在系统页 5.8.1 与 T4-80。
 
 ### 2.8 扩展新流/协议的步骤
 
@@ -1022,7 +1022,7 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 - 所有管理页面与 API 统一挂 `/admin`：`/admin/signin`、`/admin/channels`、`/admin/legacy`、`/admin/api/v1/...`；根路径不再进入管理台。
 - 根路径与 `/live` 留给媒体发布；保留名 `admin`、`api`、`assets`、`legacy`、`live` 禁止作为频道 ID 或流名，ID 生成器与发布校验双重拒绝。
 
-**服务访问默认路径与存储根映射（重新设计，代码已实现（未发版），`b373412`/`6726dbf`/`d6814de`/`a67586a`；真实站点验收待补 W94；T4-87~T4-88、T4-98）**
+**服务访问默认路径与存储根映射（重新设计，已验证（真实站点，W105，2026-12-20，`bd4481e`）；提交 `b373412`/`6726dbf`/`d6814de`/`a67586a`/`bd4481e`；T4-87~T4-88、T4-98）**
 
 服务访问由「**前缀 → 存储根**」的映射表组成；URL 统一为 `<前缀>/<channel_id>/<playlist>`，不再要求先选发布模式。
 
@@ -1038,8 +1038,8 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 - **高级配置/编辑的目录归属与类型提示**：频道高级配置可选择「跟随服务访问（默认）」或指定其他输出目录（`outputs[].target`/`outputs[].storage.root`）。服务端对每个输出解析并返回：`followsServiceAccess`（是否跟随默认）、是否落在某个服务访问根下、匹配的前缀/根（缺省路径或额外前缀）、根类型（`memory` 内存盘 / `disk` 磁盘 / `custom` 其他自定义目录）、是否暴露及访问 URL。UI 在路径下方显示状态标签：**「服务访问子目录 · 缺省路径 /（内存盘）」/「服务访问子目录 · 额外前缀 /live（磁盘）」**，或**「自定义目录（用户管理）：不在服务访问根下，不通过服务访问提供」**；修改路径时实时校验（非法/保留/符号链接逃逸 422）。不在任何映射根下的自定义目录由用户自行管理（不生成 URL、不暴露；不随服务访问默认根调整而移动）。落在映射根下的自定义目录按对应前缀暴露；若服务访问根调整导致其落入/离开映射范围，保存前受影响列表会列出。
 - **修改影响**：修改缺省路径、存储根或额外前缀会改变受影响频道的 URL 与映射；保存前二次确认并列出受影响频道/输出与新旧 URL；应用走 validate → apply → 探针，失败回滚。未发布入口仍返回 404（属未发布预期，0.6.1 语义不变）。
 - **兼容（0.6.2 及更早）**：旧 `publish.mode`：`root-compat` ≡ 缺省路径 `/`；`dedicated-port` ≡ 同一映射 + 独立流端口；`none` ≡ 不设映射；旧 `live-path` 的 `/live/<id>.m3u8` 与 `/live/<id>/` 保留兼容别名，新配置统一 `<前缀>/<id>/playlist.m3u8`（`/live/<id>/playlist.m3u8` 按新规则）；旧 `outputs[].publish.storage.*` 仅兼容读取；旧配置升级不改写，默认按 `/` 映射读；旧 `publish.mode=dedicated-port` 只保留旧 entry，**不自动转成新 `publish.port`**。
-- **API（实现，未验证真实站点）**：`GET /api/v1/publish/settings`（返回 `defaultPath`、`root`、`storage`、`aliases[]`、`port`，可带 `?channelId=abc` 返回各前缀示例 URL）、`PUT /api/v1/publish/settings`（校验/规范化；`preview:true` 预演；带 `if_digest`；返回受影响频道与新旧 URL）、`POST /api/v1/publish/apply`（应用并发布映射）、`POST /api/v1/publish/path-check`（follow/custom 目录实时校验与归属解析）；发布/应用/探针接口覆盖多前缀。频道详情/输出接口（`GET /api/v1/channels/{name}`）返回每个输出的目录归属解析：`service_access: {followsDefault, inServiceRoot, prefix, root, rootType: memory|disk|custom, exposed, url?, effectiveMaxBytes, derivedMaxBytes}`，供高级配置/详情显示“是否服务访问子目录及类型”；`PUT publish/settings` 受影响列表带 `changeKind: follow|custom` 区分“跟随默认（随根变化）”与“自定义目录（仅重新判定是否落在映射根下）”。
-- **实现补充（代码已实现，未发版，`b373412`/`6726dbf`/`d6814de`/`a67586a`；真实站点验收待补 W94）**：输出 `pathMode=follow|custom`（follow 时由服务端按 publish 设置推导目录，快速创建写 follow 不写死 path/storage；旧频道无 pathMode 不迁移）；快速配置/默认高级配置的输出默认跟随服务访问缺省根；follow 输出解析为内存盘且未显式配置 `storage.maxBytes` 时按 `min(1GiB, 挂载可用×50%)`（下限 `min(16MiB, 可用×80%)`）**运行时派生默认配额**（不写回 tvlist；显式配额优先；显式 0 或非法仍 422；custom 内存输出仍要求显式配额）；`service_access` 增加 `effectiveMaxBytes/derivedMaxBytes`；`storageMode:"disk"` 回退为 custom 目录；旧频道 `/live` 兼容不变。发布状态通过 `mapping_state` 区分已保存未应用/已应用未发布/已发布；未发布 404 不计 error；新映射入口访问策略默认 `intranet`，同频道/同目录的旧 entry 沿用其 access/allow/deny（本轮不新增访问策略编辑 UI）；旧 per-entry 发布不更新 `mapping_state`；`service_access` 只覆盖 HLS/DASH 输出。**以上代码未做真实站点与浏览器验收（W94），不能标已验证。**
+- **API（已验证（真实站点，W105，2026-12-20，`bd4481e`））**：`GET /api/v1/publish/settings`（返回 `defaultPath`、`root`、`storage`、`aliases[]`、`port`，可带 `?channelId=abc` 返回各前缀示例 URL）、`PUT /api/v1/publish/settings`（校验/规范化；`preview:true` 预演；带 `if_digest`；返回受影响频道与新旧 URL）、`POST /api/v1/publish/apply`（应用并发布映射）、`POST /api/v1/publish/path-check`（follow/custom 目录实时校验与归属解析）；发布/应用/探针接口覆盖多前缀。频道详情/输出接口（`GET /api/v1/channels/{name}`）返回每个输出的目录归属解析：`service_access: {followsDefault, inServiceRoot, prefix, root, rootType: memory|disk|custom, exposed, url?, effectiveMaxBytes, derivedMaxBytes}`，供高级配置/详情显示“是否服务访问子目录及类型”；`PUT publish/settings` 受影响列表带 `changeKind: follow|custom` 区分“跟随默认（随根变化）”与“自定义目录（仅重新判定是否落在映射根下）”。
+- **实现补充（已验证（真实站点，W105，2026-12-20，`bd4481e`）；提交 `b373412`/`6726dbf`/`d6814de`/`a67586a`/`bd4481e`）**：输出 `pathMode=follow|custom`（follow 时由服务端按 publish 设置推导目录，快速创建写 follow 不写死 path/storage；旧频道无 pathMode 不迁移）；快速配置/默认高级配置的输出默认跟随服务访问缺省根；follow 输出解析为内存盘且未显式配置 `storage.maxBytes` 时按 `min(1GiB, 挂载可用×50%)`（下限 `min(16MiB, 可用×80%)`）**运行时派生默认配额**（不写回 tvlist；显式配额优先；显式 0 或非法仍 422；custom 内存输出仍要求显式配额）；`service_access` 增加 `effectiveMaxBytes/derivedMaxBytes`；`storageMode:"disk"` 回退为 custom 目录；旧频道 `/live` 兼容不变。发布状态通过 `mapping_state` 区分已保存未应用/已应用未发布/已发布；未发布 404 不计 error；新映射入口访问策略默认 `intranet`，同频道/同目录的旧 entry 沿用其 access/allow/deny（本轮不新增访问策略编辑 UI）；旧 per-entry 发布不更新 `mapping_state`；`service_access` 只覆盖 HLS/DASH 输出。**W105（2026-12-20，干净 worktree `bd4481e` + 独立真实 FrankenPHP 站点 18791/18792）已通过真实站点验收（含 R1/R2/R3/P1-4a/P1-4b/P1-5/P2-6 复测与页面走查），T4-88/T4-98 可标已验证（真实站点，W105）；T4-79 浏览器点击走查仍待测试完成。**
 
 **发布模式（仅 HLS/DASH 文件型输出；0.6.2 现状）**
 
@@ -1068,7 +1068,7 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 - 发布入口必须完整配置：模式 + 根路径（`/` 或可配置前缀，如 `/live`）+ 可选端口；路径唯一、规范化，禁止 `..` 与 symlink 逃逸。
 - 发布根目录可位于磁盘或 tmpfs；支持 `/dev/shm/live` 或 `/dev/shm` 下其他子目录（允许用符号链接指向内存盘）。**已实现（未发版，`2fef0f9`；T4-80~T4-84，见 2.7.12）**：存储选择归输出级/服务根映射（内存盘为 HLS/DASH 推荐默认，自动探测系统 tmpfs + 初始化服务子目录）；本处 `publish.storage.*` 示例仅兼容读取，不再作为新配置入口；内存输出的清理间隔更严（默认 sweep 15s、热检查 1s、`deleteThreshold` 默认 1）。
 - **内存盘容量与频道数**：按 `storage.hotInterval`（默认 5s；**规划：内存输出 1s**）检查使用率（**不检查 inode**）；80% 预警、90% 热清理、95% 拒绝新发布并暂停低优先级频道。按 `quota / 单频道预留` 估算可用频道数上限，在创建/启动时做准入，不允许写满内存盘。
-- 输出目标默认引用发布根；自定义其他目录需提示“可能无法通过发布入口访问”。**已实现（未发版，`b373412`/`6726dbf`/`d6814de`/`a67586a`；真实站点验收待补 W94；T4-87/T4-98）**：默认输出目录 = 缺省路径存储根下 `<channel_id>/`（follow 可随根解析）；高级配置自定义到任何映射根之外时不生成 URL、不对外暴露（见上文）。
+- 输出目标默认引用发布根；自定义其他目录需提示“可能无法通过发布入口访问”。**已验证（真实站点，W105，2026-12-20，`bd4481e`；T4-87/T4-98）**：默认输出目录 = 缺省路径存储根下 `<channel_id>/`（follow 可随根解析）；高级配置自定义到任何映射根之外时不生成 URL、不对外暴露（见上文）。
 - 映射由 reconcile 创建/清理；禁止目录列表；修改根/前缀/端口必须提示 URL 变化。
 - **发布是独立步骤（0.6.1，`9af1a53`，已发布）**：站点片段里的发布映射由管理员在「服务访问」**显式发布**后动态插入，**默认不自动发布**（对外暴露应是显式动作）。发布前 `/live/<id>/` 的 **404 属「未发布」预期行为，不是 `install-site` 缺块，也不是故障**；推导出的入口标 `published=false`、`status=unpublished`，**不计入异常**（`errors=0`），行内显示「发布后生效」并提供一键发布。实测：发布后 3 秒 200、删除入口 4 秒后 404、重新发布 3 秒后 200。
 
@@ -1218,10 +1218,10 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 
 - 路径：`var/log/instances/<channel>/<role>.<instanceId>.log`。
 - 捕获：ffmpeg 的 stdout/stderr 全部重定向到实例日志（`ProcessBackend` 已实现），不遗漏错误输出。
-- **ffmpeg 日志级别与完整输出记录**：0.6.3 默认 `-loglevel warning`、运行设置 `log_ffmpeg_level` 五档（`error/warning/info/verbose/debug`）只全局可改（T4-76，`3dc8296`，已验证）；`info` 及以上保留 `Input #0` 输入流分析与每秒统计；预览图进程固定 `error`。**新设计（T4-77 起，未实现，2026-12-18 按用户要求调整）**：①级别扩展为 `error/warning/info/verbose/debug/trace`（`trace` 为最高程度），默认由 `warning` 调为 `info`；②新增全局 `log_ffmpeg_full`（默认 `true`）与频道级覆盖 `#log.ffmpegLevel`（`inherit` 或具体级别）、`#log.fullOutput`（`inherit`/`true`/`false`）；③`fullOutput=true` 时每个运行把 stdout/stderr **原始全量**写入独立日志文件，**不截断、不抽样**，不传 `-hide_banner`/`-nostats` 等抑制输出的参数（进度统计保留），`-loglevel` 按所选级别；④每次运行记录最终执行的完整命令（`task_runs.argv`）与日志文件路径（`task_runs.log_path`），日志同目录写脱敏后的 `<日志文件>.cmd` 命令文本；⑤系统设置/高级模式可修改这些设置，按频道改动触发现有滚动重启、重启后生效。
+- **ffmpeg 日志级别与完整输出记录**：0.6.3 默认 `-loglevel warning`、运行设置 `log_ffmpeg_level` 五档（`error/warning/info/verbose/debug`）只全局可改（T4-76，`3dc8296`，已验证）；`info` 及以上保留 `Input #0` 输入流分析与每秒统计；预览图进程固定 `error`。**实现（T4-77 后端已实现（未发版），`e1b1411`；T4-78 UI `b4aa621`；T4-79 验收待补）**：①级别扩展为 `error/warning/info/verbose/debug/trace`（`trace` 为最高程度），默认由 `warning` 调为 `info`；②新增全局 `log_ffmpeg_full`（默认 `true`）与频道级覆盖 `#log.ffmpegLevel`（`inherit` 或具体级别）、`#log.fullOutput`（`inherit`/`true`/`false`）；③`fullOutput=true` 时每个运行把 stdout/stderr **原始全量**写入独立日志文件，**不截断、不抽样**，不传 `-hide_banner`/`-nostats` 等抑制输出的参数（进度统计保留），`-loglevel` 按所选级别；④每次运行记录最终执行的完整命令（`task_runs.argv`）与日志文件路径（`task_runs.log_path`），日志同目录写脱敏后的 `<日志文件>.cmd` 命令文本（0600）；⑤系统设置/高级模式可修改这些设置，按频道改动触发现有滚动重启、重启后生效。
 - 轮转：大小 + 保留数 + 压缩；写入与轮转命名一致；默认保留 7 天、单频道 ≤500MB。
 - 日志元数据（实例、起止、退出码）写入 `task_runs`，UI 可按频道/实例检索。
-- **运行诊断数据与完整输出（规划，未实现；T4-77~T4-79；需求调整 2026-12-18）**：高级模式的常用功能，用于分析流异常，用户需能获得**实际执行的完整命令**与**完整输出日志**，并能在服务器上找到对应文件：
+- **运行诊断数据与完整输出（T4-77/T4-78 已实现（未发版），`e1b1411`/`b4aa621`；T4-79 验收待补；2026-12-18 需求调整）**：高级模式的常用功能，用于分析流异常，用户需能获得**实际执行的完整命令**与**完整输出日志**，并能在服务器上找到对应文件；W105 真实页面冒烟通过（未含浏览器点击走查）：
   - **完整指令**：`task_runs.argv` 记录启动实例前由运行时渲染后的最终 argv（JSON 数组；**不是** `argv_digest` 也不是模板），包含最终 `-loglevel` 与其他已解析参数、实际执行路径；同时在该次日志同目录写脱敏后的 `<日志文件>.cmd`（0600，清理时随日志一起删）。升级前的历史运行该列为空 → 接口标 `argv_recorded=false`，页面说明未记录，**不得用 `plan_snapshots` 当前计划冒充历史指令**。
   - **完整输出**：`fullOutput=true` 的实例日志文件即 stdout/stderr **原始全量**（`ProcessBackend` 直接重定向写入，不截断/不抽样）；`fullOutput=false` 时仍写普通实例日志，但不保证完整。新增只读分块读取（`offset`/`limit` 的 `next_offset`/`total_bytes`、总行数、时间范围）；大日志不整文件载入；运行中可读已写入部分；日志按保留策略清理后返回明确标记，不返回旧内容或假数据。
   - **输出记录设置**：全局 `log_ffmpeg_level`（`error/warning/info/verbose/debug/trace`，默认 `info`）与 `log_ffmpeg_full`（默认 `true`）；频道级 `#log.ffmpegLevel`（`inherit` 或具体级别）、`#log.fullOutput`（`inherit`/`true`/`false`）。按频道设置改动使配置摘要变化，触发既有滚动重启，下次运行生效；`trace` 输出量很大，界面明确提示磁盘占用。
@@ -1590,8 +1590,8 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 | `health.quality.recoverBelow` | 2.25 / 1.5 / 0.8 | 逐级恢复下界（critical→bad / bad→warn / warn→ok） |
 | `health.quality.upgradeAfter` / `recoverAfter` | 3 / 2 | 连续 N 次升级/恢复 |
 | `health.aggregate.windows` / `retention` | `1m,1h` / `7d,90d` | 长期历史桶与保留 |
-| `log.ffmpegLevel` | `warning`（0.6.3 现状；**T4-77 规划改为 `info`**） | 全局：`error/warning/info/verbose/debug/trace`（`trace` 最高程度）；频道级 `#log.ffmpegLevel`：`inherit` 或具体级别 |
-| `log.fullOutput` | 0.6.3 无此开关（始终写实例日志）；**T4-77 规划默认 `true`** | 全局 `log_ffmpeg_full` / 频道级 `#log.fullOutput`（`inherit`/`true`/`false`）；`true`=原始 stdout/stderr 全量保存、不截断不抽样、不传 `-hide_banner`/`-nostats`；`false`=普通实例日志（允许裁剪，不保证完整） |
+| `log.ffmpegLevel` | 0.6.3 `warning`；**T4-77 已实现（未发版，`e1b1411`）默认 `info`** | 全局：`error/warning/info/verbose/debug/trace`（`trace` 最高程度）；频道级 `#log.ffmpegLevel`：`inherit` 或具体级别 |
+| `log.fullOutput` | 0.6.3 无此开关；**T4-77 已实现（未发版，`e1b1411`）默认 `true`** | 全局 `log_ffmpeg_full` / 频道级 `#log.fullOutput`（`inherit`/`true`/`false`）；`true`=原始 stdout/stderr 全量保存、不截断不抽样、不传 `-hide_banner`/`-nostats`；`false`=普通实例日志（允许裁剪，不保证完整） |
 | `log.incidentHeadLines` / `incidentTailLines` | 50 / 200 | 故障快照首尾行数；单条 ≤64KB |
 | `log.incidentKeep` | 50 条 / 30d | 每频道快照保留 |
 | `failover.failbackSuppress` / `probeTimeout` / `rwTimeout` | 600s / 1s / 5s | |
@@ -1726,11 +1726,11 @@ CREATE TABLE task_runs (
     exit_code       INTEGER,
     exit_signal     INTEGER,
     argv_digest     TEXT,
-    argv            TEXT,             -- 规划（未实现，T4-77）：本次运行渲染后的最终 argv，JSON 数组；返回前脱敏；同目录写 <日志文件>.cmd
-    exit_reason     TEXT,             -- 规划（未实现，T4-77）：本次退出原因码（如 task.exited/spawn.failed/preflight.failed/task.stopped），缺失时关联 task_events
+    argv            TEXT,             -- T4-77 已实现（未发版，e1b1411）：本次运行渲染后的最终 argv，JSON 数组；返回前脱敏；同目录写 <日志文件>.cmd
+    exit_reason     TEXT,             -- T4-77 已实现：本次退出原因码（如 task.exited/spawn.failed/preflight.failed/task.stopped），缺失时关联 task_events
     log_path        TEXT,             -- 本次实例日志文件（服务器位置；高级模式「运行输出」诊断视图/接口返回）
-    log_level       TEXT,             -- 规划（未实现，T4-77）：本次运行实际使用的日志级别（error..trace）
-    log_full        INTEGER           -- 规划（未实现，T4-77）：本次运行是否完整输出（1/0）
+    log_level       TEXT,             -- T4-77 已实现：本次运行实际使用的日志级别（error..trace）
+    log_full        INTEGER           -- T4-77 已实现：本次运行是否完整输出（1/0）
 );
 
 -- 规划（未实现，T4-92）：外部进程当前快照（仅当前状态，每核验周期刷新，见 3.17）
@@ -1936,10 +1936,10 @@ transcoderd run [--interval=1000]
 | GET | `/api/v1/channels/{name}/quality` | 深度质量检查结果与最近样本 |
 | GET | `/api/v1/channels/{name}/previews` | 预览图列表（时间、尺寸、URL） |
 | POST | `/api/v1/channels/{name}/actions/quality-check` | 手动触发一次质量检查 |
-| GET | `/api/v1/channels/{name}/runs` | 实例列表（规划未实现：含 `has_argv`/`exit_reason`/`log_available`/`log_bytes`） |
-| GET | `/api/v1/channels/{name}/runs/{run_id}` | 单次运行详情（规划，未实现，T4-77）：脱敏后完整 argv、退出原因、日志元数据（总字节/行数/可用性/运行中、级别、是否完整输出、服务器日志文件路径） |
-| GET | `/api/v1/channels/{name}/runs/{run_id}/log?offset=&limit=` | 完整输出分块读取（规划，未实现，T4-77）；`download=1` 下载，均走脱敏 |
-| GET | `/api/v1/channels/{name}/exit-summary` | 最近一次异常退出摘要（规划，未实现，T4-77）；正常停止返回空 |
+| GET | `/api/v1/channels/{name}/runs` | 实例列表（**已实现（未发版），`e1b1411`，T4-77**：安全摘要 + `has_argv`/`exit_reason`/`log_available`/`log_bytes`/`log_level`/`log_full`/`retention`） |
+| GET | `/api/v1/channels/{name}/runs/{run_id}` | 单次运行详情（**已实现（未发版），`e1b1411`，T4-77**）：脱敏后完整 argv、退出原因、日志元数据（总字节/行数/可用性/运行中、级别、是否完整输出、服务器日志文件路径与 `.cmd` 位置） |
+| GET | `/api/v1/channels/{name}/runs/{run_id}/log?offset=&limit=` | 完整输出分块读取（**已实现（未发版），`e1b1411`，T4-77**）；`download=1` 下载，均走脱敏 |
+| GET | `/api/v1/channels/{name}/exit-summary` | 最近一次异常退出摘要（**已实现（未发版），`e1b1411`，T4-77**）；正常停止返回空 |
 | POST | `/api/v1/channels` | 新建（默认停用）；**已实现（未发版），`a245f77`（T4-85）**：支持快速载荷（`name` 必填；`channel_id?`、`inputs[0].url`、`profile?`、`description?`，其余取默认） |
 | PATCH | `/api/v1/channels/{name}/basic` | **已实现（未发版），`a245f77`（T4-85）**：快速编辑基础字段（`inputUrl`/`profile`/`description`，带 `if_digest`）；只改基础字段、其余配置原样保留，返回新 `digest` |
 | PUT | `/api/v1/channels/{name}` | 编辑；必须带 `if_digest`，冲突返回 409 |
@@ -1952,9 +1952,9 @@ transcoderd run [--interval=1000]
 | GET/POST | `/api/v1/profiles/{name}/versions` | 版本列表/新增版本 |
 | DELETE | `/api/v1/profiles/{name}/versions/{n}` | 被引用则 409 |
 | GET/POST | `/api/v1/publish` | 服务访问入口 |
-| GET/PUT | `/api/v1/publish/settings` | **已实现（未发版），`b373412`/`d6814de`（T4-87/T4-98）**：服务访问缺省路径/存储根/额外前缀/专用端口映射（`defaultPath`、`root`、`storage`、`aliases[]`、`port`）；GET 带 `channelId` 返回各前缀示例 URL；PUT 校验/规范化，`preview:true` 预演，返回受影响频道新旧 URL（`changeKind: follow|custom`），带 `if_digest` |
-| POST | `/api/v1/publish/apply` | **已实现（未发版），`b373412`/`d6814de`**：应用并发布当前映射（专用端口片段同步/移除；validate→restart→selftest→rollback）；**真实站点验收待补 W94** |
-| POST | `/api/v1/publish/path-check` | **已实现（未发版），`6726dbf`/`d6814de`（T4-98）**：输出目录实时校验：follow 返回推导目录；custom 校验绝对路径/`..`/保留名/符号链接链，422 `publish.invalid`，返回归属/类型/URL 与派生配额 |
+| GET/PUT | `/api/v1/publish/settings` | **已验证（真实站点，W105，2026-12-20，`bd4481e`；提交 `b373412`/`d6814de`）**：服务访问缺省路径/存储根/额外前缀/专用端口映射（`defaultPath`、`root`、`storage`、`aliases[]`、`port`）；GET 带 `channelId` 返回各前缀示例 URL；PUT 校验/规范化，`preview:true` 预演，返回受影响频道新旧 URL（`changeKind: follow|custom`），带 `if_digest` |
+| POST | `/api/v1/publish/apply` | **已验证（真实站点，W105，2026-12-20，`bd4481e`）**：应用并发布当前映射（专用端口片段同步/移除；validate→restart→selftest→rollback）；含 W104 修复（R1/R2/R3/P1-4a/P1-4b/P1-5/P2-6） |
+| POST | `/api/v1/publish/path-check` | **已验证（真实站点，W105，2026-12-20，`bd4481e`；提交 `6726dbf`/`d6814de`）**：输出目录实时校验：follow 返回推导目录；custom 校验绝对路径/`..`/保留名/符号链接链，422 `publish.invalid`，返回归属/类型/URL 与派生配额 |
 | GET | `/api/v1/system/capabilities` | 编码器/GPU 三态与探测时间 |
 | GET | `/api/v1/system/tmpfs` | **已实现（未发版），`2fef0f9`（T4-80）**：系统 tmpfs 探测列表（挂载点/总容量/可用/可写/推荐）、`default`/`serviceRoot`/`sweep`/`hot`、serviceRoot 初始化状态与频道目录占用 |
 | POST | `/api/v1/system/tmpfs/prepare` | **已实现（未发版），`2fef0f9`（T4-80）**：初始化/重建 serviceRoot（body `mount` 可选；幂等；仅管理员）；返回各挂载点服务目录状态 |
