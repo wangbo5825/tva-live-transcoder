@@ -3,7 +3,9 @@
 # 用法：bin/start.sh [--prefix <目录>] [--php <解释器>]
 # PHP 解析顺序：--php > TVA_PHP > <prefix>/var/state/php-path（安装时记录）> $FRAMPP_HOME/bin/php > /opt/frampp/bin/php > PATH
 set -uo pipefail
+orig_args=("$@")
 here="$(cd "$(dirname "$0")" && pwd)"
+self="$here/$(basename "$0")"
 PREFIX="$(cd "$here/.." && pwd)"
 PHP_BIN=""
 while [ $# -gt 0 ]; do
@@ -14,6 +16,30 @@ while [ $# -gt 0 ]; do
     *) echo "未知参数: $1" >&2; exit 2 ;;
   esac
 done
+
+# R1：以 root 执行时，若前缀属主是非 root 运行用户（--run-as），整个启动流程自动降权到该用户，
+# 保证 pid/日志/socket 属主一致；属主为 root 或当前已是该用户时行为不变。
+if [ "$(id -u)" -eq 0 ]; then
+  run_user="$(stat -c '%U' "$PREFIX/var/state" 2>/dev/null || true)"
+  if [ -z "$run_user" ] || [ "$run_user" = "UNKNOWN" ]; then
+    run_user="$(stat -c '%U' "$PREFIX" 2>/dev/null || true)"
+  fi
+  if [ -n "$run_user" ] && [ "$run_user" != "root" ] && [ "$run_user" != "UNKNOWN" ]; then
+    if ! id -u "$run_user" >/dev/null 2>&1; then
+      echo "ERROR: $PREFIX 属主 $run_user 不是有效用户，无法以该用户启动" >&2
+      exit 1
+    fi
+    if command -v runuser >/dev/null 2>&1; then
+      exec runuser -u "$run_user" -- "$self" ${orig_args[@]+"${orig_args[@]}"}
+    elif command -v su >/dev/null 2>&1; then
+      exec su -s /bin/sh -c 'exec "$0" "$@"' "$run_user" "$self" ${orig_args[@]+"${orig_args[@]}"}
+    else
+      echo "ERROR: 需要以运行用户 $run_user 启动（$PREFIX/var/state 属主），但找不到 runuser/su；请手工执行 sudo -u $run_user $self" >&2
+      exit 1
+    fi
+  fi
+fi
+
 PHP_PATH_FILE="$PREFIX/var/state/php-path"
 if [ -z "$PHP_BIN" ]; then
   if [ -n "${TVA_PHP:-}" ]; then PHP_BIN="$TVA_PHP"
@@ -38,11 +64,6 @@ for d in "$PREFIX/var/state" "$PREFIX/var/log" "$PREFIX/var/run"; do
     echo "ERROR: $d 不可写（请用安装用户执行或修正权限）" >&2; exit 1
   fi
 done
-# 非 root 安装（--run-as）后 var/ 属主不是 root：以 root 启动会把 pid/日志写成 root，后续非 root 启动会失败，提醒一下。
-owner="$(stat -c '%U' "$PREFIX/var/state" 2>/dev/null || true)"
-if [ "$(id -u)" -eq 0 ] && [ -n "$owner" ] && [ "$owner" != "root" ]; then
-  echo "WARN: $PREFIX/var/state 属主是 $owner，建议以该用户运行：sudo -u $owner $PREFIX/bin/start.sh" >&2
-fi
 if [ -f "$PID_FILE" ]; then
   pid="$(cat "$PID_FILE" 2>/dev/null || true)"
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then

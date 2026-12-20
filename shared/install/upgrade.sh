@@ -378,18 +378,56 @@ if [ "$CHECK" -eq 1 ]; then
 fi
 
 # ---------- 服务控制 ----------
+# R1：以 root 执行升级/回滚时，若 prefix 运行用户（var/state 属主，空则回退 prefix 属主）是非 root，
+# 直接启停脚本按该用户降权执行；--start-cmd/--stop-cmd 与 systemd 分支保持原语义。
+svc_run_user() {
+  local owner=""
+  [ "$(id -u)" -eq 0 ] || return 0
+  owner="$(stat -c '%U' "$PREFIX/var/state" 2>/dev/null || true)"
+  if [ -z "$owner" ] || [ "$owner" = "UNKNOWN" ]; then
+    owner="$(stat -c '%U' "$PREFIX" 2>/dev/null || true)"
+  fi
+  case "$owner" in ''|UNKNOWN|root) return 0 ;; esac
+  printf '%s' "$owner"
+}
+run_as_owner() {
+  local owner="$1"; shift
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u "$owner" -- "$@"
+  else
+    su -s /bin/sh -c 'exec "$0" "$@"' "$owner" "$@"
+  fi
+}
 svc_stop() {
   [ "$NO_SERVICE" -eq 1 ] && return 0
   if [ -n "$STOP_CMD" ]; then bash -c "$STOP_CMD" || return 1; return 0; fi
   if has_systemd_unit; then systemctl stop "$SERVICE" >/dev/null 2>&1; return $?; fi
-  if [ -x "$PREFIX/bin/stop.sh" ]; then "$PREFIX/bin/stop.sh" >/dev/null 2>&1 || return 1; return 0; fi
+  if [ -x "$PREFIX/bin/stop.sh" ]; then
+    local owner
+    owner="$(svc_run_user)"
+    if [ -n "$owner" ]; then
+      run_as_owner "$owner" "$PREFIX/bin/stop.sh" >/dev/null 2>&1 || return 1
+    else
+      "$PREFIX/bin/stop.sh" >/dev/null 2>&1 || return 1
+    fi
+    return 0
+  fi
   return 1
 }
 svc_start() {
   [ "$NO_SERVICE" -eq 1 ] && return 0
   if [ -n "$START_CMD" ]; then bash -c "$START_CMD" || return 1; return 0; fi
   if has_systemd_unit; then systemctl start "$SERVICE" >/dev/null 2>&1; return $?; fi
-  if [ -x "$PREFIX/bin/start.sh" ]; then "$PREFIX/bin/start.sh" >/dev/null 2>&1 || return 1; return 0; fi
+  if [ -x "$PREFIX/bin/start.sh" ]; then
+    local owner
+    owner="$(svc_run_user)"
+    if [ -n "$owner" ]; then
+      run_as_owner "$owner" "$PREFIX/bin/start.sh" >/dev/null 2>&1 || return 1
+    else
+      "$PREFIX/bin/start.sh" >/dev/null 2>&1 || return 1
+    fi
+    return 0
+  fi
   return 1
 }
 

@@ -7219,6 +7219,231 @@ TV;
         check($w64StRc2 !== 0, 'w64 status.sh reports stopped after stop');
     }
 
+    // W113/R1：--run-as 非 root + --supervisor none 前缀经 root 升级/回滚/启动时按运行用户降权；
+    // status/stop 区分 EPERM 与进程不存在（不误报 stopped、不删仍存活进程的 pid 文件）。
+    $r1StartSrc = (string)@file_get_contents($root . '/bin/start.sh');
+    check(
+        str_contains($r1StartSrc, 'orig_args=("$@")')
+            && str_contains($r1StartSrc, 'stat -c \'%U\' "$PREFIX/var/state"')
+            && str_contains($r1StartSrc, 'stat -c \'%U\' "$PREFIX"')
+            && str_contains($r1StartSrc, '[ "$run_user" != "root" ]')
+            && str_contains($r1StartSrc, 'runuser -u "$run_user" -- "$self"')
+            && str_contains($r1StartSrc, "su -s /bin/sh -c 'exec \"\$0\" \"\$@\"' \"\$run_user\" \"\$self\"")
+            && str_contains($r1StartSrc, '${orig_args[@]+"${orig_args[@]}"}')
+            && !str_contains($r1StartSrc, '建议以该用户运行'),
+        'r1 start.sh auto-drops root to prefix run user with original args'
+    );
+    $r1StatusSrc = (string)@file_get_contents($root . '/bin/status.sh');
+    check(
+        str_contains($r1StatusSrc, 'proc_exists()')
+            && str_contains($r1StatusSrc, '[ -d "/proc/$pid" ]')
+            && str_contains($r1StatusSrc, 'proc_exists "$pid"')
+            && str_contains($r1StatusSrc, 'running pid=$pid（由其他用户 $owner 运行；当前用户无权限检查和停止）')
+            && strpos($r1StatusSrc, 'proc_exists "$pid"') !== false
+            && strpos($r1StatusSrc, 'proc_exists "$pid"') < strpos($r1StatusSrc, 'rm -f "$PID_FILE"')
+            && str_contains($r1StatusSrc, 'stopped（pid 文件已失效）'),
+        'r1 status.sh treats EPERM process as running and cleans only dead pid'
+    );
+    $r1StopSrc = (string)@file_get_contents($root . '/bin/stop.sh');
+    check(
+        str_contains($r1StopSrc, 'proc_exists()')
+            && str_contains($r1StopSrc, 'proc_exists "$pid"')
+            && str_contains($r1StopSrc, '无权限停止（由其他用户 $owner 运行）')
+            && str_contains($r1StopSrc, 'exit 4')
+            && strpos($r1StopSrc, 'proc_exists "$pid"') !== false
+            && strpos($r1StopSrc, 'proc_exists "$pid"') < strpos($r1StopSrc, 'rm -f "$PID_FILE"')
+            && str_contains($r1StopSrc, 'kill -TERM') && str_contains($r1StopSrc, 'kill -KILL'),
+        'r1 stop.sh refuses EPERM without deleting pid or claiming stopped'
+    );
+    $r1UpgradeSrc = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/upgrade.sh');
+    check(
+        str_contains($r1UpgradeSrc, 'svc_run_user()')
+            && str_contains($r1UpgradeSrc, 'stat -c \'%U\' "$PREFIX/var/state"')
+            && str_contains($r1UpgradeSrc, 'stat -c \'%U\' "$PREFIX"')
+            && str_contains($r1UpgradeSrc, 'run_as_owner()')
+            && str_contains($r1UpgradeSrc, 'runuser -u "$owner" -- "$@"')
+            && str_contains($r1UpgradeSrc, "su -s /bin/sh -c 'exec \"\$0\" \"\$@\"' \"\$owner\" \"\$@\"")
+            && str_contains($r1UpgradeSrc, 'run_as_owner "$owner" "$PREFIX/bin/stop.sh"')
+            && str_contains($r1UpgradeSrc, 'run_as_owner "$owner" "$PREFIX/bin/start.sh"')
+            && str_contains($r1UpgradeSrc, 'if [ -n "$STOP_CMD" ]; then bash -c "$STOP_CMD"')
+            && str_contains($r1UpgradeSrc, 'if [ -n "$START_CMD" ]; then bash -c "$START_CMD"'),
+        'r1 upgrade.sh drops privileges for start/stop scripts only'
+    );
+
+    $r1OwnerName = static function (string $path): string {
+        $uid = @fileowner($path);
+        if ($uid === false) {
+            return '';
+        }
+        if (function_exists('posix_getpwuid')) {
+            $pw = posix_getpwuid($uid);
+            if (is_array($pw) && isset($pw['name'])) {
+                return (string)$pw['name'];
+            }
+        }
+        return (string)$uid;
+    };
+    $r1IsRoot = DIRECTORY_SEPARATOR === '/' && function_exists('posix_geteuid') && posix_geteuid() === 0;
+    if ($r1IsRoot) {
+        $r1HasRunuser = trim((string)@shell_exec('command -v runuser 2>/dev/null || true')) !== '';
+        $r1User = '';
+        foreach (['nobody', 'daemon'] as $r1Cand) {
+            $r1CandOut = [];
+            $r1CandRc = 1;
+            @exec('id -u ' . escapeshellarg($r1Cand) . ' >/dev/null 2>&1', $r1CandOut, $r1CandRc);
+            if ($r1CandRc === 0) {
+                $r1User = $r1Cand;
+                break;
+            }
+        }
+        if ($r1HasRunuser && $r1User !== '') {
+            $r1Base = rtrim(sys_get_temp_dir(), '/') . '/tva-r1-' . bin2hex(random_bytes(4));
+            $r1Php = phpCliBinary();
+            $r1PidA = '';
+            $r1PidB = '';
+            try {
+                // 场景 A：前缀属主为非 root 用户，root 调 start.sh → 自动降权（含带空格路径与 --php 参数传递）。
+                $r1PrefixA = $r1Base . ' space/prefix';
+                @mkdir($r1PrefixA . '/bin', 0755, true);
+                @mkdir($r1PrefixA . '/var/state', 0755, true);
+                @mkdir($r1PrefixA . '/var/log', 0755, true);
+                @mkdir($r1PrefixA . '/var/run', 0755, true);
+                @chmod($r1Base, 0755);
+                @chmod($r1Base . ' space', 0755);
+                foreach (['start.sh', 'stop.sh', 'status.sh'] as $r1Script) {
+                    copy($root . '/bin/' . $r1Script, $r1PrefixA . '/bin/' . $r1Script);
+                    chmod($r1PrefixA . '/bin/' . $r1Script, 0755);
+                }
+                file_put_contents(
+                    $r1PrefixA . '/bin/transcoderd',
+                    "<?php\nfor (\$i = 0; \$i < 600; \$i++) { usleep(100000); }\n"
+                );
+                $r1WrapperA = $r1PrefixA . '/php-run';
+                file_put_contents($r1WrapperA, "#!/bin/sh\nexec '" . $r1Php . "' \"\$@\"\n");
+                chmod($r1WrapperA, 0755);
+                @exec('chown -R ' . escapeshellarg($r1User) . ' ' . escapeshellarg($r1PrefixA) . ' 2>/dev/null');
+                $r1AOut = [];
+                $r1ARc = -1;
+                @exec('env -u TVA_PHP -u FRAMPP_HOME bash ' . escapeshellarg($r1PrefixA . '/bin/start.sh')
+                    . ' --php ' . escapeshellarg($r1WrapperA) . ' 2>&1', $r1AOut, $r1ARc);
+                $r1APidFile = $r1PrefixA . '/var/state/transcoderd.pid';
+                $r1PidA = is_file($r1APidFile) ? trim((string)file_get_contents($r1APidFile)) : '';
+                $r1AProcOwner = ($r1PidA !== '' && is_dir('/proc/' . $r1PidA)) ? $r1OwnerName('/proc/' . $r1PidA) : '';
+                $r1AFileOwner = is_file($r1APidFile) ? $r1OwnerName($r1APidFile) : '';
+                check(
+                    $r1ARc === 0 && $r1PidA !== '' && $r1AProcOwner === $r1User && $r1AFileOwner === $r1User,
+                    'r1 start.sh as root auto-drops to prefix owner and preserves args',
+                    'rc=' . $r1ARc . ' pid=' . $r1PidA . ' proc_owner=' . $r1AProcOwner
+                        . ' pid_owner=' . $r1AFileOwner . ' out=' . implode(' ', (array)$r1AOut)
+                );
+                $r1AStOut = [];
+                $r1AStRc = -1;
+                @exec('runuser -u ' . escapeshellarg($r1User) . ' -- env -u TVA_PHP bash '
+                    . escapeshellarg($r1PrefixA . '/bin/status.sh') . ' 2>&1', $r1AStOut, $r1AStRc);
+                check(
+                    $r1AStRc === 0 && str_contains(implode(' ', (array)$r1AStOut), 'running pid=' . $r1PidA),
+                    'r1 dropped daemon reported running by run-user status.sh',
+                    'rc=' . $r1AStRc . ' out=' . implode(' ', (array)$r1AStOut)
+                );
+                $r1AStopOut = [];
+                $r1AStopRc = -1;
+                @exec('runuser -u ' . escapeshellarg($r1User) . ' -- env -u TVA_PHP bash '
+                    . escapeshellarg($r1PrefixA . '/bin/stop.sh') . ' 2>&1', $r1AStopOut, $r1AStopRc);
+                for ($r1Wait = 0; $r1Wait < 30 && $r1PidA !== '' && is_dir('/proc/' . $r1PidA); $r1Wait++) {
+                    usleep(100000);
+                }
+                check(
+                    $r1AStopRc === 0 && !is_file($r1APidFile) && ($r1PidA === '' || !is_dir('/proc/' . $r1PidA)),
+                    'r1 run-user stop.sh stops own daemon',
+                    'rc=' . $r1AStopRc . ' out=' . implode(' ', (array)$r1AStopOut)
+                );
+                $r1PidA = '';
+
+                // 场景 B：root 属主前缀 + root 进程 → 非 root status 视为运行中(0)，stop 拒绝且不删 pid、不停进程。
+                $r1PrefixB = $r1Base . '/rootprefix';
+                @mkdir($r1PrefixB . '/bin', 0755, true);
+                @mkdir($r1PrefixB . '/var/state', 0755, true);
+                @mkdir($r1PrefixB . '/var/log', 0755, true);
+                @mkdir($r1PrefixB . '/var/run', 0755, true);
+                @chmod($r1PrefixB, 0755);
+                foreach (['start.sh', 'stop.sh', 'status.sh'] as $r1Script) {
+                    copy($root . '/bin/' . $r1Script, $r1PrefixB . '/bin/' . $r1Script);
+                    chmod($r1PrefixB . '/bin/' . $r1Script, 0755);
+                }
+                file_put_contents(
+                    $r1PrefixB . '/bin/transcoderd',
+                    "<?php\nfor (\$i = 0; \$i < 600; \$i++) { usleep(100000); }\n"
+                );
+                $r1WrapperB = $r1PrefixB . '/php-run';
+                file_put_contents($r1WrapperB, "#!/bin/sh\nexec '" . $r1Php . "' \"\$@\"\n");
+                chmod($r1WrapperB, 0755);
+                $r1BOut = [];
+                $r1BRc = -1;
+                @exec('env -u TVA_PHP -u FRAMPP_HOME bash ' . escapeshellarg($r1PrefixB . '/bin/start.sh')
+                    . ' --php ' . escapeshellarg($r1WrapperB) . ' 2>&1', $r1BOut, $r1BRc);
+                $r1BPidFile = $r1PrefixB . '/var/state/transcoderd.pid';
+                $r1PidB = is_file($r1BPidFile) ? trim((string)file_get_contents($r1BPidFile)) : '';
+                $r1BProcOwner = ($r1PidB !== '' && is_dir('/proc/' . $r1PidB)) ? $r1OwnerName('/proc/' . $r1PidB) : '';
+                $r1BStOut = [];
+                $r1BStRc = -1;
+                @exec('bash ' . escapeshellarg($r1PrefixB . '/bin/status.sh') . ' 2>&1', $r1BStOut, $r1BStRc);
+                check(
+                    $r1BRc === 0 && $r1PidB !== '' && $r1BProcOwner === 'root'
+                        && $r1BStRc === 0 && str_contains(implode(' ', (array)$r1BStOut), 'running pid=' . $r1PidB),
+                    'r1 root-owned prefix keeps root behavior unchanged',
+                    'rc=' . $r1BRc . ' owner=' . $r1BProcOwner . ' status_rc=' . $r1BStRc
+                        . ' out=' . implode(' ', (array)$r1BOut) . ' ' . implode(' ', (array)$r1BStOut)
+                );
+                $r1BOtherStOut = [];
+                $r1BOtherStRc = -1;
+                @exec('runuser -u ' . escapeshellarg($r1User) . ' -- env -u TVA_PHP bash '
+                    . escapeshellarg($r1PrefixB . '/bin/status.sh') . ' 2>&1', $r1BOtherStOut, $r1BOtherStRc);
+                $r1BOtherStText = implode(' ', (array)$r1BOtherStOut);
+                check(
+                    $r1BOtherStRc === 0 && str_contains($r1BOtherStText, 'running pid=' . $r1PidB)
+                        && str_contains($r1BOtherStText, '由其他用户 root 运行')
+                        && str_contains($r1BOtherStText, '当前用户无权限检查和停止')
+                        && is_file($r1BPidFile),
+                    'r1 non-root status.sh reports root process as running (EPERM)',
+                    'rc=' . $r1BOtherStRc . ' out=' . $r1BOtherStText
+                );
+                $r1BOtherStopOut = [];
+                $r1BOtherStopRc = -1;
+                @exec('runuser -u ' . escapeshellarg($r1User) . ' -- env -u TVA_PHP bash '
+                    . escapeshellarg($r1PrefixB . '/bin/stop.sh') . ' 2>&1', $r1BOtherStopOut, $r1BOtherStopRc);
+                $r1BOtherStopText = implode(' ', (array)$r1BOtherStopOut);
+                check(
+                    $r1BOtherStopRc === 4 && str_contains($r1BOtherStopText, '无权限停止')
+                        && str_contains($r1BOtherStopText, '由其他用户 root 运行')
+                        && !str_contains($r1BOtherStopText, '未运行')
+                        && is_file($r1BPidFile) && $r1PidB !== '' && is_dir('/proc/' . $r1PidB),
+                    'r1 non-root stop.sh refuses root process without deleting pid',
+                    'rc=' . $r1BOtherStopRc . ' out=' . $r1BOtherStopText
+                );
+                $r1BStopOut = [];
+                $r1BStopRc = -1;
+                @exec('bash ' . escapeshellarg($r1PrefixB . '/bin/stop.sh') . ' 2>&1', $r1BStopOut, $r1BStopRc);
+                for ($r1Wait = 0; $r1Wait < 30 && $r1PidB !== '' && is_dir('/proc/' . $r1PidB); $r1Wait++) {
+                    usleep(100000);
+                }
+                check(
+                    $r1BStopRc === 0 && !is_file($r1BPidFile) && ($r1PidB === '' || !is_dir('/proc/' . $r1PidB)),
+                    'r1 root stop.sh still stops root process and cleans pid',
+                    'rc=' . $r1BStopRc . ' out=' . implode(' ', (array)$r1BStopOut)
+                );
+                $r1PidB = '';
+            } finally {
+                if ($r1PidA !== '' && is_dir('/proc/' . $r1PidA)) {
+                    @exec('kill -KILL ' . (int)$r1PidA . ' 2>/dev/null');
+                }
+                if ($r1PidB !== '' && is_dir('/proc/' . $r1PidB)) {
+                    @exec('kill -KILL ' . (int)$r1PidB . ' 2>/dev/null');
+                }
+                @exec('rm -rf ' . escapeshellarg($r1Base) . ' 2>/dev/null');
+            }
+        }
+    }
+
     // W65：HLS 过期切片删除（delete_segments + outputs[].deleteThreshold）与默认输出目录跟随 paths.media。
     $w65Base = "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
         . "#inputs.0.test.timecode false\n#outputs.0.name hls\n#outputs.0.type hls\n"
