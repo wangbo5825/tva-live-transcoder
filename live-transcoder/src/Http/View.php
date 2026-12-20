@@ -970,6 +970,7 @@ final class View
             . '<span class="sub">需在「服务访问」发布后生效</span></span>';
 
         // 原型 10 tab；quality 为现状附加 tab（原型健康页含质量检查），保留以免丢失既有能力。
+        // T4-78：新增「运行输出」常用入口（高级模式 tab；简单模式经「高级信息」进入）。
         $tabs = [
             'overview' => '概览',
             'health' => '健康',
@@ -978,6 +979,7 @@ final class View
             'sources' => '输入源',
             'transcode' => '转码',
             'outputs' => '输出',
+            'outputruns' => '运行输出',
             'runs' => '运行实例',
             'logs' => '日志',
             'preview' => '预览',
@@ -995,7 +997,7 @@ final class View
             $advLinks .= '<a class="btn btn-sm' . ($tab === $key ? ' active' : '') . '" href="/channels/' . rawurlencode($name) . '?tab=' . $key . '">' . $label . '</a>';
         }
         $advInfo = '<details class="card adv-info simple-only" id="adv-info" style="margin-top:16px"><summary class="card-hd"><div><h3 class="card-title">高级信息</h3>'
-            . '<div class="card-sub">输入源 / 转码 / 输出 / 运行实例 / 日志 / 预览 / 事件 / 健康 / 质量 / 配置 — 点击展开</div></div></summary>'
+            . '<div class="card-sub">输入源 / 转码 / 输出 / 运行输出 / 运行实例 / 日志 / 预览 / 事件 / 健康 / 质量 / 配置 — 点击展开</div></div></summary>'
             . '<div class="card-bd"><div class="config-actions">' . $advLinks . '</div></div></details>';
 
         // T4-89/T4-90：简单模式默认显示「服务基本视图」；高级模式标签页保留，概览 = 基本视图 + 原概览内容。
@@ -1007,6 +1009,7 @@ final class View
             'sources' => self::detailSources($data),
             'transcode' => self::detailTranscode($data),
             'outputs' => self::detailOutputs($data),
+            'outputruns' => self::detailOutputRuns($data),
             'runs' => self::detailRuns($data),
             'logs' => self::detailLogs($data),
             'preview' => self::detailPreview($data),
@@ -1039,7 +1042,11 @@ final class View
     <div class="detail-title">
       <a class="btn btn-sm" href="/channels">返回</a>
       <h1>' . self::e($name) . '</h1>
-      ' . self::statePill($observed) . '
+      ' . self::statePill($observed)
+            . (in_array(strtoupper($observed), ['FAILED', 'BACKOFF', 'QUARANTINED', 'ORPHANED'], true)
+                ? '<a class="btn btn-sm" href="/channels/' . rawurlencode($name) . '?tab=outputruns&reason=1#exit-summary">查看退出原因</a>'
+                : '')
+            . '
       <span class="pill ' . $combo['cls'] . '">目标 ' . self::e(self::desiredLabel($desired)) . '</span>
       <span class="pill info">' . self::e(self::typeLabel($type)) . '</span>
     </div>
@@ -1350,11 +1357,12 @@ final class View
                 . '<div class="hint">' . self::e($hint) . '</div></div>';
         };
         $levelLabels = [
-            'error' => 'error（仅错误）',
-            'warning' => 'warning（警告，默认）',
-            'info' => 'info（含输入流分析与每秒统计）',
-            'verbose' => 'verbose（更详细）',
-            'debug' => 'debug（最详细）',
+            'error' => '错误（error，仅错误）',
+            'warning' => '警告（warning）',
+            'info' => '信息（info，默认；含输入流分析与每秒统计）',
+            'verbose' => '详细（verbose）',
+            'debug' => '调试（debug）',
+            'trace' => '跟踪（trace，最高程度）',
         ];
         $currentLevel = (string)($runtime['log_ffmpeg_level'] ?? \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL);
         if (!in_array($currentLevel, \Streaming\Contract\RuntimeContext::FFMPEG_LOG_LEVELS, true)) {
@@ -1367,8 +1375,20 @@ final class View
         // 页面文案与 DOM 标识用中性词（T4-50：不出现技术栈字样）；配置键仍是 log_ffmpeg_level。
         $levelField = '<div class="field"><label for="rt-log_level">转码日志级别</label>'
             . '<select id="rt-log_level" data-runtime="log_level" data-runtime-type="string">' . $levelOptions . '</select>'
-            . '<div class="hint">info 记录输入流分析、每秒编码统计与丢包/同步告警，便于判断节目源状态；'
-            . 'verbose/debug 更细但日志增长更快。日志仍按保留天数与每频道上限清理，重启服务生效。</div></div>';
+            . '<div class="hint">默认“信息”：记录输入流分析、每秒编码统计与丢包/同步告警，便于判断节目源状态；'
+            . '详细/调试/跟踪更细但日志增长更快，跟踪级别输出量最大，请留意每频道日志上限与保留天数。保存后下一次运行生效，无需重启服务。</div></div>';
+        // T4-77/T4-78：全局「保存完整输出」开关（默认开）；保存为 JSON 布尔。
+        $currentFull = $runtime['log_ffmpeg_full'] ?? \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_FULL;
+        if (!is_bool($currentFull)) {
+            $currentFull = \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_FULL;
+        }
+        $fullField = '<div class="field"><label for="rt-log_full">保存完整输出</label>'
+            . '<select id="rt-log_full" data-runtime="log_full" data-runtime-type="bool">'
+            . '<option value="true"' . ($currentFull ? ' selected' : '') . '>开（原始全量保存，默认）</option>'
+            . '<option value="false"' . (!$currentFull ? ' selected' : '') . '>关（普通实例日志，不保证完整）</option>'
+            . '</select>'
+            . '<div class="hint">开：每次运行的原始输出全量写入独立日志，不截断、不抽样；关：普通实例日志（允许裁剪）。'
+            . '日志级别决定记录多少，本开关保证写下来的不丢；保存后下一次运行生效。</div></div>';
 
         $body = '
 <div class="page-head">
@@ -1411,7 +1431,7 @@ final class View
 ' . self::gpuCard((array)($data['gpu'] ?? [])) . '
 ' . self::storageCard((array)($data['storage'] ?? []), (array)($data['tmpfs'] ?? [])) . '
 <section class="card" style="margin-top:16px">
-  <div class="card-hd"><div><h3 class="card-title">运行设置</h3><div class="card-sub">修改后重新启动服务生效</div></div></div>
+  <div class="card-hd"><div><h3 class="card-title">运行设置</h3><div class="card-sub">输出记录设置保存后下一次运行生效；其余设置修改后重新启动服务生效</div></div></div>
   <div class="card-bd">
     <div class="form-grid">
       ' . $runtimeField('tick_ms', '调度周期（毫秒）', '100-60000') . '
@@ -1420,10 +1440,11 @@ final class View
       ' . $runtimeField('log_max_bytes_per_channel', '每频道日志上限（字节）', '≥ 1 MiB') . '
       ' . $runtimeField('segment_sweep_seconds', '过期切片兜底清理间隔（秒）', '0 关闭，默认 300；定期删除输出目录里未被播放列表引用且超过保留窗口的旧切片') . '
       ' . $levelField . '
+      ' . $fullField . '
     </div>
     <div class="config-actions">
       <button class="btn btn-primary" data-action="save-settings">保存设置</button>
-      <span class="hint">修改后重新启动服务生效</span>
+      <span class="hint">输出记录设置保存后下一次运行生效；其余设置修改后重新启动服务生效</span>
     </div>
     <div class="kv" style="margin-top:14px">
       <div class="k">API 访问令牌</div><div class="v">' . self::e($tokenSource) . '</div>
@@ -2260,7 +2281,9 @@ final class View
             $rows = '<div class="empty">' . self::e((string)($data['plan_error'] ?? '无法生成计划')) . '</div>';
         }
         $diagBlock = $diag !== ''
-            ? '<details class="diag"><summary>诊断信息（进程 argv / labels）</summary><div class="diag-body">' . $diag . '</div></details>'
+            ? '<span id="plan-diag"></span><details class="diag"><summary>诊断信息 · 当前计划指令（下一步启动使用，不是已运行的指令）</summary>'
+                . '<div class="diag-body"><div class="inline-note" style="margin-bottom:8px">当前计划指令：下一步启动使用，不是已运行的指令；与「运行输出」中本次运行的指令区分。</div>'
+                . $diag . '</div></details>'
             : '';
         $unitRows = '';
         foreach ($units as $unit) {
@@ -2305,6 +2328,426 @@ final class View
         return '<div class="output-grid">' . $cards . '</div>';
     }
 
+    private static function logLevelLabel(string $level): string
+    {
+        return match (strtolower($level)) {
+            'inherit' => '继承全局',
+            'error' => '错误',
+            'warning' => '警告',
+            'info' => '信息',
+            'verbose' => '详细',
+            'debug' => '调试',
+            'trace' => '跟踪（最高程度）',
+            default => $level !== '' ? $level : '—',
+        };
+    }
+
+    private static function runStateLabel(string $state): string
+    {
+        return match (strtoupper($state)) {
+            'RUNNING' => '运行中',
+            'EXITED' => '已退出',
+            'STOPPED' => '已停止',
+            'BACKOFF' => '等待重试',
+            'QUARANTINED' => '已暂停',
+            'DEGRADED' => '输出异常',
+            'FAILED' => '启动失败',
+            default => self::stateLabel($state),
+        };
+    }
+
+    private static function logFullLabel(mixed $full): string
+    {
+        if ($full === true) {
+            return '完整记录（原始全量）';
+        }
+        if ($full === false) {
+            return '普通记录（不保证完整）';
+        }
+        return '未记录';
+    }
+
+    private static function runTime(?int $at): string
+    {
+        return $at !== null && $at > 0 ? date('m-d H:i:s', $at) : '—';
+    }
+
+    private static function runEventLabel(string $kind): string
+    {
+        return match ($kind) {
+            'task.started' => '任务已启动',
+            'task.stopped' => '任务已停止',
+            'task.exited' => '进程已退出',
+            'task.backoff' => '进入退避重试',
+            'task.quarantined' => '连续失败已隔离',
+            'task.spawn_failed' => '启动失败',
+            'task.start_blocked' => '启动被阻止',
+            'task.restart' => '触发重启',
+            'task.recovered' => '任务恢复',
+            'task.batch.done' => '批处理完成',
+            'task.batch.refresh' => '批处理重新排队',
+            'incident.captured' => '已记录故障快照',
+            'incident.skipped' => '未生成故障快照',
+            'quality.failed' => '质量检查未通过',
+            'stream.stalled' => '输出停滞',
+            'source.switch' => '已切换输入源',
+            'source.exhausted' => '全部输入源不可用',
+            default => '系统事件',
+        };
+    }
+
+    private static function copyBtn(string $value, string $label = '复制'): string
+    {
+        if ($value === '') {
+            return '';
+        }
+        return '<button class="btn btn-sm" type="button" data-action="copy-text" data-copy="' . self::e($value) . '">' . self::e($label) . '</button>';
+    }
+
+    /**
+     * T4-78：E4 最近一次异常退出摘要 + 原因面板（「运行输出」与「日志」顶部；正常停止不出现）。
+     *
+     * @param array<string,mixed> $data
+     */
+    private static function exitSummaryCard(array $data): string
+    {
+        $exit = is_array($data['exit_summary'] ?? null) ? $data['exit_summary'] : [];
+        $summary = is_array($exit['summary'] ?? null) ? $exit['summary'] : null;
+        if ($summary === null) {
+            return '';
+        }
+        $name = (string)($data['name'] ?? '');
+        $open = !empty($data['reason_open']);
+        $signal = $summary['exit_signal'] ?? null;
+        $code = $summary['exit_code'] ?? null;
+        $signalInt = $signal !== null ? (int)$signal : null;
+        $codeInt = $code !== null ? (int)$code : null;
+        $exitText = $signalInt !== null
+            ? '信号 ' . $signalInt
+            : ($codeInt !== null ? '退出码 ' . $codeInt : '无退出码记录');
+        $at = (int)($summary['ended_at'] ?? $summary['started_at'] ?? 0);
+        $reasonText = trim((string)($summary['reason_text'] ?? ''));
+        if ($reasonText === '') {
+            $reasonText = '无具体原因记录';
+        }
+        $taskState = strtoupper((string)($summary['task_state'] ?? ''));
+        $attempts = (int)($summary['attempts'] ?? 0);
+        $next = $summary['next_attempt_at'] ?? null;
+        $quarantined = !empty($summary['quarantined']) || $taskState === 'QUARANTINED';
+        if ($quarantined) {
+            $stateText = '隔离中';
+        } elseif ($taskState === 'BACKOFF') {
+            $stateText = '退避第 ' . max(1, $attempts) . ' 次'
+                . ($next !== null ? '，下次重试 ' . date('m-d H:i:s', (int)$next) : '');
+        } elseif ($taskState === 'RUNNING') {
+            $stateText = '已自动重启运行中';
+        } elseif ($taskState !== '') {
+            $stateText = self::stateLabel($taskState);
+        } else {
+            $stateText = '—';
+        }
+        $headline = '<div class="inline-note warn" style="align-items:center;flex-wrap:wrap">'
+            . '<div style="flex:1"><b>异常退出摘要</b> · ' . self::e(self::runTime($at > 0 ? $at : null))
+            . ' · ' . self::e($exitText) . ' · ' . self::e($reasonText)
+            . ' · <span>' . self::e($stateText) . '</span></div></div>';
+        $kv = '<div class="kv">'
+            . '<div class="k">原因说明</div><div class="v">' . self::e($reasonText) . '</div>'
+            . '<div class="k">原因码</div><div class="v mono">' . self::e((string)($summary['exit_reason'] ?? '—')) . '</div>'
+            . '<div class="k">退出码 / 信号</div><div class="v">'
+            . self::e(($codeInt !== null ? (string)$codeInt : '—') . ' / ' . ($signalInt !== null ? (string)$signalInt : '—')) . '</div>'
+            . '<div class="k">当前状态</div><div class="v">' . self::e($stateText) . '</div>'
+            . '<div class="k">尝试次数</div><div class="v">' . $attempts . '</div>'
+            . '<div class="k">下次重试</div><div class="v">' . self::e($next !== null ? date('m-d H:i:s', (int)$next) : '—') . '</div>'
+            . '<div class="k">是否隔离</div><div class="v">' . ($quarantined ? '是' : '否') . '</div>'
+            . '<div class="k">指令记录</div><div class="v">' . (!empty($summary['argv_recorded']) ? '已记录' : '未记录') . '</div>'
+            . '<div class="k">日志可用</div><div class="v">' . (!empty($summary['log_available']) ? '可用' : '不可用') . '</div>'
+            . '</div>';
+        $events = is_array($summary['events'] ?? null) ? $summary['events'] : [];
+        $evRows = '';
+        foreach ($events as $event) {
+            if (!is_array($event)) {
+                continue;
+            }
+            $detail = trim((string)($event['detail'] ?? ''));
+            if ($detail !== '' && (str_starts_with($detail, '{') || stripos($detail, 'digest') !== false)) {
+                $detail = '';
+            }
+            $reason = trim((string)($event['reason'] ?? ''));
+            $evRows .= '<tr><td class="mono">' . self::e(self::runTime(isset($event['at']) ? (int)$event['at'] : null)) . '</td>'
+                . '<td>' . self::e(self::runEventLabel((string)($event['kind'] ?? ''))) . '</td>'
+                . '<td>' . self::e($reason !== '' ? $reason : '—') . '</td>'
+                . '<td>' . self::e($detail !== '' ? $detail : '—') . '</td></tr>';
+        }
+        $eventsHtml = $evRows !== ''
+            ? '<div style="margin-top:10px"><div class="card-sub" style="margin-bottom:6px">最近相关事件</div>'
+                . '<div class="table-wrap"><table><thead><tr><th>时间</th><th>事件</th><th>原因</th><th>说明</th></tr></thead>'
+                . '<tbody>' . $evRows . '</tbody></table></div></div>'
+            : '<div class="hint" style="margin-top:10px">暂无相关事件</div>';
+        $incident = is_array($summary['incident'] ?? null) ? $summary['incident'] : null;
+        if ($incident !== null) {
+            $incidentHtml = '<details class="diag"><summary>查看日志首尾快照</summary><div class="diag-body">'
+                . '<div class="log-box">' . self::e((string)($incident['head'] ?? '')) . '</div>'
+                . '<div class="log-box" style="margin-top:8px">' . self::e((string)($incident['tail'] ?? '')) . '</div>'
+                . '<div class="row-actions"><a class="btn btn-sm" href="/api/v1/incidents/' . (int)($incident['id'] ?? 0) . '/download">下载快照日志</a></div>'
+                . '</div></details>';
+        } else {
+            $incidentHtml = '<div class="hint" style="margin-top:8px">无故障快照</div>';
+        }
+        $runId = (string)($summary['run_id'] ?? '');
+        $target = '/channels/' . rawurlencode($name) . '?tab=outputruns'
+            . ($runId !== '' ? '&run_id=' . rawurlencode($runId) : '');
+        $actions = '<div class="config-actions" style="margin-top:10px">'
+            . '<button class="btn btn-sm btn-primary" type="button" data-action="retry" data-channel="' . self::e($name) . '">重试</button>'
+            . '<a class="btn btn-sm" href="' . self::e($target . '#run-output-command') . '">查看本次指令</a>'
+            . '<a class="btn btn-sm" href="' . self::e($target . '#run-output-log') . '">查看完整输出</a>'
+            . '</div>';
+        return '<section class="card" id="exit-summary-card" style="margin-bottom:16px">'
+            . '<div class="card-hd"><div><h3 class="card-title">异常退出</h3>'
+            . '<div class="card-sub">最近一次异常退出摘要；正常计划内停止不显示</div></div>'
+            . '<span class="pill bad">异常</span></div>'
+            . '<div class="card-bd">' . $headline
+            . '<details class="diag" id="exit-summary"' . ($open ? ' open' : '') . '>'
+            . '<summary>查看原因</summary><div class="diag-body">' . $kv . $eventsHtml . $incidentHtml . $actions . '</div></details>'
+            . '</div></section>';
+    }
+
+    /**
+     * T4-78：高级模式频道详情「运行输出」tab（简单模式经「高级信息」进入）。
+     * 该视图是技术诊断例外：可显示实际完整指令、原始日志与服务器日志文件位置。
+     *
+     * @param array<string,mixed> $data
+     */
+    private static function detailOutputRuns(array $data): string
+    {
+        $name = (string)($data['name'] ?? '');
+        $ro = is_array($data['run_output'] ?? null) ? $data['run_output'] : [];
+        $runs = is_array($ro['runs'] ?? null) ? $ro['runs'] : (is_array($data['runs'] ?? null) ? $data['runs'] : []);
+        $selectedId = (string)($ro['selected_run_id'] ?? '');
+        $run = is_array($ro['run'] ?? null) ? $ro['run'] : null;
+
+        $html = self::exitSummaryCard($data);
+        $html .= self::runOutputSettingsCard(is_array($ro['settings'] ?? null) ? $ro['settings'] : [], $name);
+
+        $rows = '';
+        foreach ($runs as $r) {
+            if (!is_array($r)) {
+                continue;
+            }
+            $rid = (string)($r['id'] ?? '');
+            $taskId = (string)($r['task_id'] ?? '');
+            $role = str_contains($taskId, ':') ? substr($taskId, strpos($taskId, ':') + 1) : $taskId;
+            $state = (string)($r['state'] ?? '');
+            $stKey = strtoupper($state);
+            $pillCls = $stKey === 'RUNNING' ? 'ok' : (in_array($stKey, ['EXITED', 'STOPPED'], true) ? 'idle' : 'warn');
+            $code = $r['exit_code'] ?? null;
+            $signal = $r['exit_signal'] ?? null;
+            $exitText = $code !== null ? '退出码 ' . (int)$code : ($signal !== null ? '信号 ' . (int)$signal : '—');
+            $level = (string)($r['log_level'] ?? '');
+            $full = $r['log_full'] ?? null;
+            $fullText = $full === true ? '完整' : ($full === false ? '普通' : '未记录');
+            $levelText = $level !== '' ? self::logLevelLabel($level) : '—';
+            $selected = $rid !== '' && $rid === $selectedId;
+            $viewLink = '<a class="btn btn-sm' . ($selected ? ' active' : '') . '" href="'
+                . self::e('/channels/' . rawurlencode($name) . '?tab=outputruns&run_id=' . rawurlencode($rid)) . '">'
+                . ($selected ? '当前查看' : '查看') . '</a>';
+            $rows .= '<tr>'
+                . '<td><span class="name mono">' . self::e($rid) . '</span>' . ($selected ? ' <span class="pill ok">当前</span>' : '') . '</td>'
+                . '<td class="num">' . (int)($r['attempt'] ?? 0) . '</td>'
+                . '<td>' . self::e($role) . '</td>'
+                . '<td><span class="pill ' . $pillCls . '">' . self::e(self::runStateLabel($state)) . '</span></td>'
+                . '<td class="num">' . self::e(self::runTime(isset($r['started_at']) ? (int)$r['started_at'] : null)) . '</td>'
+                . '<td class="num">' . self::e(self::runTime(isset($r['ended_at']) ? (int)$r['ended_at'] : null)) . '</td>'
+                . '<td class="num">' . self::e($exitText) . '</td>'
+                . '<td>' . self::e($levelText . ' · ' . $fullText) . '</td>'
+                . '<td class="right">' . $viewLink . '</td>'
+                . '</tr>';
+        }
+        if ($rows === '') {
+            $rows = '<tr><td colspan="9"><div class="empty">暂无运行记录。启动频道后可查看最近运行。</div></td></tr>';
+        }
+        $html .= '<section class="card" style="margin-bottom:16px"><div class="card-hd"><div><h3 class="card-title">运行列表</h3>'
+            . '<div class="card-sub">最近运行（最新在前）；默认选中最近一次，可切换历史运行</div></div>'
+            . '<a class="btn btn-sm" href="' . self::e('/channels/' . rawurlencode($name) . '?tab=outputruns') . '">刷新列表</a></div>'
+            . '<div class="table-wrap"><table><thead><tr><th>运行</th><th class="right">attempt</th><th>角色</th><th>状态</th>'
+            . '<th>开始</th><th>结束</th><th class="right">退出</th><th>级别 · 完整记录</th><th class="right">操作</th></tr></thead>'
+            . '<tbody>' . $rows . '</tbody></table></div></section>';
+
+        if ($run === null) {
+            $html .= '<section class="card"><div class="card-hd"><div><h3 class="card-title">本次运行的完整指令</h3></div></div>'
+                . '<div class="card-bd"><div class="empty">暂无可查看的运行记录。</div></div></section>';
+            return $html;
+        }
+        return $html . self::runOutputCommandCard($run, $name) . self::runOutputLogCard($run, $name);
+    }
+
+    /**
+     * @param array<string,mixed> $settings
+     */
+    private static function runOutputSettingsCard(array $settings, string $name): string
+    {
+        $channelLevel = (string)($settings['channel_level'] ?? 'inherit');
+        if (!in_array($channelLevel, ['inherit', 'error', 'warning', 'info', 'verbose', 'debug', 'trace'], true)) {
+            $channelLevel = 'inherit';
+        }
+        $channelFull = (string)($settings['channel_full'] ?? 'inherit');
+        if (!in_array($channelFull, ['inherit', 'true', 'false'], true)) {
+            $channelFull = 'inherit';
+        }
+        $globalLevel = (string)($settings['global_level'] ?? \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL);
+        if (!in_array($globalLevel, \Streaming\Contract\RuntimeContext::FFMPEG_LOG_LEVELS, true)) {
+            $globalLevel = \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL;
+        }
+        $globalFull = $settings['global_full'] ?? \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_FULL;
+        if (!is_bool($globalFull)) {
+            $globalFull = \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_FULL;
+        }
+        $levels = [
+            'inherit' => '继承全局',
+            'error' => '错误',
+            'warning' => '警告',
+            'info' => '信息',
+            'verbose' => '详细',
+            'debug' => '调试',
+            'trace' => '跟踪（最高程度）',
+        ];
+        $levelOptions = '';
+        foreach ($levels as $value => $label) {
+            $levelOptions .= '<option value="' . self::e($value) . '"' . ($channelLevel === $value ? ' selected' : '') . '>'
+                . self::e($label) . '</option>';
+        }
+        $fulls = [
+            'inherit' => '继承全局',
+            'true' => '开（原始全量保存）',
+            'false' => '关（普通实例日志，不保证完整）',
+        ];
+        $fullOptions = '';
+        foreach ($fulls as $value => $label) {
+            $fullOptions .= '<option value="' . self::e($value) . '"' . ($channelFull === $value ? ' selected' : '') . '>'
+                . self::e($label) . '</option>';
+        }
+        return '<section class="card" id="run-output-settings" data-channel="' . self::e($name) . '" style="margin-bottom:16px">'
+            . '<div class="card-hd"><div><h3 class="card-title">输出记录设置</h3>'
+            . '<div class="card-sub">本频道覆盖全局；保存后配置变化会触发频道滚动重启，下次运行生效</div></div></div>'
+            . '<div class="card-bd"><div class="form-grid">'
+            . '<div class="field"><label for="run-output-level">日志级别</label>'
+            . '<select id="run-output-level" data-run-output="level">' . $levelOptions . '</select>'
+            . '<div class="hint">错误 / 警告 / 信息 / 详细 / 调试 / 跟踪（最高程度）；级别越详细日志增长越快。</div></div>'
+            . '<div class="field"><label for="run-output-full">保存完整输出</label>'
+            . '<select id="run-output-full" data-run-output="full">' . $fullOptions . '</select>'
+            . '<div class="hint">开：每次运行的原始输出全量保存，不截断不抽样；关：普通实例日志。</div></div>'
+            . '</div>'
+            . '<div class="inline-note" style="margin-top:12px">继承全局时使用系统设置：当前日志级别为“'
+            . self::e(self::logLevelLabel($globalLevel)) . '”，保存完整输出为“' . ($globalFull ? '开' : '关') . '”。'
+            . '保存后频道会滚动重启，下次运行生效；跟踪级别输出量很大，请留意每频道日志上限与保留天数。</div>'
+            . '<div class="config-actions">'
+            . '<button class="btn btn-primary" type="button" data-action="run-output-save" data-channel="' . self::e($name) . '">保存记录设置</button>'
+            . '<button class="btn" type="button" data-action="run-output-max" data-channel="' . self::e($name) . '" title="保存完整输出=开 + 日志级别=跟踪（最高程度）">最大程度记录</button>'
+            . '<span class="hint">恢复继承全局：两项都选“继承全局”后保存。</span>'
+            . '</div><div id="run-output-settings-hint"></div>'
+            . '</div></section>';
+    }
+
+    /**
+     * @param array<string,mixed> $run
+     */
+    private static function runOutputCommandCard(array $run, string $name): string
+    {
+        $runId = (string)($run['id'] ?? '');
+        $taskId = (string)($run['task_id'] ?? '');
+        $role = (string)($run['role'] ?? '');
+        if ($role === '') {
+            $role = str_contains($taskId, ':') ? substr($taskId, strpos($taskId, ':') + 1) : $taskId;
+        }
+        $attempt = (int)($run['attempt'] ?? 0);
+        $started = self::runTime(isset($run['started_at']) ? (int)$run['started_at'] : null);
+        $endedRaw = $run['ended_at'] ?? null;
+        $ended = $endedRaw !== null ? self::runTime((int)$endedRaw) : '—';
+        $argvRecorded = !empty($run['argv_recorded']);
+        $command = (string)($run['command'] ?? '');
+        $cmdPath = (string)($run['cmd_path'] ?? '');
+        $sub = '运行 ' . $runId . ' · attempt ' . $attempt . ' · 角色 ' . $role . ' · 开始 ' . $started . ' · 结束 ' . $ended . ' · 凭据已隐藏 · 只读';
+        $body = '';
+        if ($argvRecorded) {
+            $body .= '<pre class="log-box" id="run-output-command" style="max-height:220px">' . self::e($command) . '</pre>';
+            $body .= '<div class="config-actions" style="margin-top:8px">'
+                . self::copyBtn($command, '复制指令')
+                . ($cmdPath !== ''
+                    ? '<span class="hint">命令文本文件：<code class="mono">' . self::e($cmdPath) . '</code></span>' . self::copyBtn($cmdPath, '复制路径')
+                    : '<span class="hint">命令文本文件不可用（可能已随日志清理）</span>')
+                . '<span class="hint">凭据已隐藏；复制内容仅为当前显示文本。</span></div>';
+        } else {
+            $body .= '<div class="inline-note warn">该次运行未记录完整指令（历史运行或升级前数据）。</div>'
+                . '<div class="config-actions">'
+                . '<a class="btn btn-sm" href="' . self::e('/channels/' . rawurlencode($name) . '?tab=transcode#plan-diag') . '">查看当前计划指令</a>'
+                . '<span class="hint">当前计划指令为下一步启动使用，不是该次运行的指令。</span></div>';
+        }
+        return '<section class="card" id="run-output-command-card" style="margin-bottom:16px">'
+            . '<div class="card-hd"><div><h3 class="card-title">本次运行的完整指令</h3><div class="card-sub">' . self::e($sub) . '</div></div></div>'
+            . '<div class="card-bd">' . $body . '</div></section>';
+    }
+
+    /**
+     * @param array<string,mixed> $run
+     */
+    private static function runOutputLogCard(array $run, string $name): string
+    {
+        $runId = (string)($run['id'] ?? '');
+        $state = (string)($run['state'] ?? '');
+        $level = (string)($run['log_level'] ?? '');
+        $full = $run['log_full'] ?? null;
+        $logAvailable = !empty($run['log_available']);
+        $logBytes = (int)($run['log_bytes'] ?? 0);
+        $logLines = $run['log_lines'] ?? null;
+        $logPath = (string)($run['log_path'] ?? '');
+        $cmdPath = (string)($run['cmd_path'] ?? '');
+        $running = strtoupper($state) === 'RUNNING';
+        $started = self::runTime(isset($run['started_at']) ? (int)$run['started_at'] : null);
+        $ended = $running ? '运行中' : self::runTime(isset($run['ended_at']) ? (int)$run['ended_at'] : null);
+        $meta = '<div class="kv">'
+            . '<div class="k">运行状态</div><div class="v">' . self::e(self::runStateLabel($state))
+            . ($running ? '（日志持续写入，可点刷新查看新增）' : '') . '</div>'
+            . '<div class="k">本次日志级别</div><div class="v">' . self::e($level !== '' ? self::logLevelLabel($level) : '—') . '</div>'
+            . '<div class="k">是否完整记录</div><div class="v">' . self::e(self::logFullLabel($full)) . '</div>'
+            . '<div class="k">总大小 / 行数</div><div class="v">' . self::e(self::formatBytes($logBytes)) . ' / '
+            . ($logLines !== null ? (int)$logLines . ' 行' : '—') . '</div>'
+            . '<div class="k">时间范围</div><div class="v">' . self::e($started . ' ~ ' . $ended) . '</div>'
+            . '<div class="k">日志文件位置</div><div class="v mono">' . ($logPath !== '' ? self::e($logPath) : '—') . '</div>'
+            . '<div class="k">命令文本位置</div><div class="v mono">' . ($cmdPath !== '' ? self::e($cmdPath) : '—') . '</div>'
+            . '</div>';
+        $pathActions = '<div class="config-actions" style="margin-top:8px">'
+            . self::copyBtn($logPath, '复制日志路径')
+            . self::copyBtn($cmdPath, '复制命令文本路径')
+            . '<span class="hint">日志文件位置仅在「运行输出」诊断视图显示</span></div>';
+        $fullNote = '';
+        if ($full === false) {
+            $fullNote = '<div class="inline-note warn">本次未开启完整记录：普通实例日志允许裁剪，不保证完整。</div>';
+        } elseif ($full === null) {
+            $fullNote = '<div class="inline-note">该次运行未记录是否开启完整输出。</div>';
+        }
+        $viewer = '';
+        if (!$logAvailable) {
+            $viewer = '<div class="empty">日志文件不可用（已按保留策略清理或尚未生成）。</div>';
+        } else {
+            $viewer = '<div class="config-actions">'
+                . '<button class="btn btn-sm" type="button" data-action="run-output-log-head">跳到首部</button>'
+                . '<button class="btn btn-sm" type="button" data-action="run-output-log-more">加载更多</button>'
+                . '<button class="btn btn-sm" type="button" data-action="run-output-log-tail">跳到尾部</button>'
+                . '<button class="btn btn-sm" type="button" data-action="run-output-log-refresh">刷新</button>'
+                . '<a class="btn btn-sm" href="' . self::e('/api/v1/channels/' . rawurlencode($name) . '/runs/' . rawurlencode($runId) . '/log?download=1') . '">下载完整输出</a>'
+                . '<span class="hint" id="run-output-log-hint">正在加载完整输出…</span></div>'
+                . '<div id="run-output-log" data-channel="' . self::e($name) . '" data-run-id="' . self::e($runId) . '" data-log-available="1"'
+                . ' data-total-bytes="' . $logBytes . '" data-log-full="' . ($full === true ? '1' : ($full === false ? '0' : '')) . '">'
+                . '<div class="log-box" id="run-output-log-content" style="max-height:520px;min-height:80px"></div></div>';
+            if ($logBytes === 0) {
+                $viewer .= '<div class="inline-note" style="margin-top:8px">当前日志为空（运行刚开始或尚未产生输出）。</div>';
+            }
+        }
+        return '<section class="card" id="run-output-log-card">'
+            . '<div class="card-hd"><div><h3 class="card-title">完整输出</h3>'
+            . '<div class="card-sub">凭据已隐藏 · 只读 · 按字节分块加载；下载为脱敏全文</div></div></div>'
+            . '<div class="card-bd">' . $meta . $pathActions . $fullNote . $viewer . '</div></section>';
+    }
+
     /**
      * 运行实例：来自 task_runs 真实记录。
      *
@@ -2313,24 +2756,33 @@ final class View
     private static function detailRuns(array $data): string
     {
         $runs = $data['runs'] ?? [];
+        $name = (string)($data['name'] ?? '');
         $rows = '';
         foreach ($runs as $run) {
+            $runId = (string)($run['id'] ?? '');
+            $outHref = '/channels/' . rawurlencode($name) . '?tab=outputruns&run_id=' . rawurlencode($runId);
+            $exitText = ($run['exit_code'] ?? '-') . '/' . ($run['exit_signal'] ?? '-');
+            $hasExit = ($run['exit_code'] ?? null) !== null || ($run['exit_signal'] ?? null) !== null;
+            $exitCell = $hasExit
+                ? '<a href="' . self::e($outHref . '&reason=1#exit-summary') . '" title="查看退出原因">' . self::e($exitText) . '</a>'
+                : self::e($exitText);
             $rows .= '<tr>'
-                . '<td><span class="name">' . self::e($run['id'] ?? '') . '</span></td>'
+                . '<td><span class="name">' . self::e($runId) . '</span></td>'
                 . '<td class="num">' . (int)($run['attempt'] ?? 0) . '</td>'
                 . '<td>' . self::statePill((string)($run['state'] ?? '')) . '</td>'
                 . '<td class="num">' . self::e(($run['pid'] ?? '-') . ' / ' . ($run['pgid'] ?? '-')) . '</td>'
                 . '<td class="num">' . self::e(isset($run['started_at']) ? date('m-d H:i:s', (int)$run['started_at']) : '—') . '</td>'
                 . '<td class="num">' . self::e(!empty($run['ended_at']) ? date('m-d H:i:s', (int)$run['ended_at']) : '—') . '</td>'
-                . '<td class="num">' . self::e(($run['exit_code'] ?? '-') . '/' . ($run['exit_signal'] ?? '-')) . '</td>'
+                . '<td class="num">' . $exitCell . '</td>'
+                . '<td class="right"><a class="btn btn-sm" href="' . self::e($outHref) . '">指令</a></td>'
                 . '</tr>';
         }
         if ($rows === '') {
-            $rows = '<tr><td colspan="7"><div class="empty">还没有运行实例，启动频道后生成</div></td></tr>';
+            $rows = '<tr><td colspan="8"><div class="empty">还没有运行实例，启动频道后生成</div></td></tr>';
         }
-        return '<section class="card"><div class="card-hd"><div><h3 class="card-title">运行实例</h3><div class="card-sub">task_runs · 最新在前</div></div></div>'
+        return '<section class="card"><div class="card-hd"><div><h3 class="card-title">运行实例</h3><div class="card-sub">task_runs · 最新在前 · 每行「指令」打开运行输出</div></div></div>'
             . '<div class="table-wrap"><table><thead><tr><th>run_id</th><th class="right">attempt</th><th>状态</th>'
-            . '<th class="right">PID / PGID</th><th>开始</th><th>结束</th><th>退出</th></tr></thead><tbody>' . $rows . '</tbody></table></div></section>';
+            . '<th class="right">PID / PGID</th><th>开始</th><th>结束</th><th>退出</th><th class="right">操作</th></tr></thead><tbody>' . $rows . '</tbody></table></div></section>';
     }
 
     /**
@@ -2341,12 +2793,19 @@ final class View
     private static function detailLogs(array $data): string
     {
         $logs = $data['logs'] ?? [];
+        $name = (string)($data['name'] ?? '');
+        $runLogMap = is_array($data['run_log_map'] ?? null) ? $data['run_log_map'] : [];
         $blocks = '';
         foreach ($logs as $log) {
             $lines = is_array($log['lines'] ?? null) ? $log['lines'] : [];
             $text = implode("\n", array_map('strval', $lines));
-            $blocks .= '<div class="card-hd"><div><h3 class="card-title">' . self::e($log['file'] ?? '') . '</h3>'
-                . '<div class="card-sub">最近 ' . count($lines) . ' 行</div></div></div>'
+            $fileName = (string)($log['file'] ?? '');
+            $runId = (string)($runLogMap[$fileName] ?? '');
+            $fullHref = '/channels/' . rawurlencode($name) . '?tab=outputruns'
+                . ($runId !== '' ? '&run_id=' . rawurlencode($runId) : '') . '#run-output-log';
+            $blocks .= '<div class="card-hd"><div><h3 class="card-title">' . self::e($fileName) . '</h3>'
+                . '<div class="card-sub">最近 ' . count($lines) . ' 行</div></div>'
+                . '<a class="btn btn-sm" href="' . self::e($fullHref) . '">完整输出</a></div>'
                 . '<div class="card-bd"><div class="log-box">' . self::e($text) . '</div></div>';
         }
         if ($blocks === '') {
@@ -2378,7 +2837,7 @@ final class View
                 . '<div class="card-sub">最近 ' . count($incidents) . ' 条</div></div></div>'
                 . '<div class="card-bd">' . $incidentBlocks . '</div></section>'
             : '';
-        return $incidentCard . '<section class="card">' . $blocks . '</section>';
+        return self::exitSummaryCard($data) . $incidentCard . '<section class="card">' . $blocks . '</section>';
     }
 
     /**
@@ -2428,7 +2887,7 @@ final class View
     {
         return '<section class="card"><div class="card-hd"><div><h3 class="card-title">事件</h3>'
             . '<div class="card-sub">' . self::e((string)($data['name'] ?? '')) . '</div></div></div>'
-            . '<div class="card-bd" style="padding-top:4px">' . self::eventList($data['events'] ?? [], 50) . '</div></section>';
+            . '<div class="card-bd" style="padding-top:4px">' . self::eventList($data['events'] ?? [], 50, (string)($data['name'] ?? '')) . '</div></section>';
     }
 
     /**
@@ -2453,7 +2912,7 @@ final class View
     /**
      * @param list<array<string,mixed>> $events
      */
-    private static function eventList(array $events, int $limit): string
+    private static function eventList(array $events, int $limit, string $channel = ''): string
     {
         if ($events === []) {
             return '<div class="empty">暂无事件</div>';
@@ -2496,10 +2955,19 @@ final class View
                 $detail = '';
             }
             $desc = trim(self::e((string)($event['channel'] ?? '')) . ' · ' . self::e($detail), ' ·');
+            $reasonLink = '';
+            if ($channel !== '' && in_array($kind, [
+                'task.exited', 'task.backoff', 'task.quarantined', 'task.spawn_failed', 'task.start_blocked',
+                'task.restart', 'quality.failed', 'stream.stalled', 'source.exhausted',
+            ], true)) {
+                $reasonLink = '<div class="row-actions"><a class="btn btn-sm" href="'
+                    . self::e('/channels/' . rawurlencode($channel) . '?tab=outputruns&reason=1#exit-summary')
+                    . '">查看退出原因</a></div>';
+            }
             $html .= '<div class="event">'
                 . '<div class="event-time">' . self::e(date('m-d H:i', (int)($event['at'] ?? 0))) . '</div>'
                 . '<div class="event-body"><div class="event-title">' . self::e($labels[$kind] ?? '系统事件') . '</div>'
-                . '<div class="event-desc">' . $desc . '</div></div>'
+                . '<div class="event-desc">' . $desc . '</div>' . $reasonLink . '</div>'
                 . '<span class="pill ' . $level . '">' . $levelText . '</span>'
                 . '</div>';
         }

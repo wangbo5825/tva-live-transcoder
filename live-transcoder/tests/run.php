@@ -3601,6 +3601,286 @@ TV;
     $t477Cleaned2 = $t477Cleaner->cleanup($t477CleanRoot, 7, 524288000, $t477CleanStore);
     check(!is_file($t477OldLog) && !is_file($t477OldLog . '.cmd'), 't477 expired log and cmd deleted by keep days');
 
+    // T4-78：运行输出界面（运行输出 tab / 完整命令 / 完整输出 / 输出记录设置 / 退出摘要 / 快捷入口 / 系统页设置）。
+    $t478Now = time();
+    $t478RunId = 'run_abc123def4567890';
+    $t478Run = [
+        'id' => $t478RunId, 'task_id' => 'demo:main', 'attempt' => 2, 'state' => 'RUNNING',
+        'pid' => 4321, 'pgid' => 4321, 'started_at' => $t478Now - 120, 'ended_at' => null,
+        'exit_code' => null, 'exit_signal' => null, 'exit_reason' => 'unknown',
+        'log_level' => 'trace', 'log_full' => true, 'has_argv' => true, 'argv_recorded' => true,
+        'argv' => ['/usr/bin/ffmpeg', '-loglevel', 'trace', '-i', 'rtsp://***:***@host/x', 'token=***'],
+        'command' => "'/usr/bin/ffmpeg' '-loglevel' 'trace' '-i' 'rtsp://***:***@host/x' 'token=***'",
+        'role' => 'main', 'channel' => 'demo',
+        'log_path' => '/var/log/instances/demo/main.20261220.log',
+        'cmd_path' => '/var/log/instances/demo/main.20261220.log.cmd', 'cmd_available' => true,
+        'log_available' => true, 'log_bytes' => 2048, 'log_lines' => 12,
+        'log_updated_at' => $t478Now, 'log_running' => true,
+    ];
+    $t478SummaryRun = [
+        'id' => $t478RunId, 'task_id' => 'demo:main', 'attempt' => 2, 'state' => 'RUNNING',
+        'pid' => 4321, 'pgid' => 4321, 'started_at' => $t478Now - 120, 'ended_at' => null,
+        'exit_code' => null, 'exit_signal' => null, 'exit_reason' => 'unknown',
+        'log_level' => 'trace', 'log_full' => true, 'has_argv' => true, 'argv_recorded' => true,
+        'log_available' => true, 'log_bytes' => 2048, 'log_running' => true, 'log_updated_at' => $t478Now,
+    ];
+    $t478KillSummary = [
+        'id' => 'run_kill_0001', 'task_id' => 'demo:main', 'attempt' => 3, 'state' => 'EXITED',
+        'pid' => null, 'pgid' => null, 'started_at' => $t478Now - 300, 'ended_at' => $t478Now - 60,
+        'exit_code' => null, 'exit_signal' => 9, 'exit_reason' => 'signal',
+        'log_level' => 'warning', 'log_full' => false, 'has_argv' => true, 'argv_recorded' => true,
+        'log_available' => false, 'log_bytes' => 0, 'log_running' => false, 'log_updated_at' => null,
+    ];
+    $t478ExitSummary = ['channel' => 'demo', 'abnormal' => true, 'summary' => [
+        'run_id' => 'run_kill_0001', 'task_id' => 'demo:main', 'role' => 'main',
+        'started_at' => $t478Now - 300, 'ended_at' => $t478Now - 60,
+        'exit_code' => null, 'exit_signal' => 9, 'exit_reason' => 'signal',
+        'reason_text' => '进程被信号 9（SIGKILL）终止', 'reason_detail' => '',
+        'task_state' => 'BACKOFF', 'attempts' => 3, 'next_attempt_at' => $t478Now + 5, 'quarantined' => false,
+        'argv_recorded' => true, 'log_available' => true, 'log_level' => 'warning', 'log_full' => false,
+        'events' => [
+            ['id' => 11, 'kind' => 'task.exited', 'reason' => '', 'detail' => '{"exit_code":null,"exit_signal":9}', 'at' => $t478Now - 60],
+            ['id' => 10, 'kind' => 'task.backoff', 'reason' => 'exit', 'detail' => 'attempts=3 delay=5s', 'at' => $t478Now - 60],
+        ],
+        'incident' => ['id' => 7, 'reason' => 'task.exited', 'created_at' => $t478Now - 60, 'exit_code' => null, 'exit_signal' => 9,
+            'log_bytes' => 2048, 'snapshot_bytes' => 2000, 'head' => 'first-line', 'tail' => 'last-line'],
+    ]];
+    $t478Base = [
+        'name' => 'demo', 'tab' => 'outputruns',
+        'channel' => ['channel_id' => 'demo1', 'type' => 'transcode', 'desired_state' => 'on', 'observed_state' => 'BACKOFF'],
+        'config' => ['exists' => true, 'raw' => "#type transcode\n", 'digest' => 'd', 'inputs' => [], 'outputs' => []],
+        'description' => '', 'tasks' => [], 'events' => [], 'runs' => [$t478SummaryRun, $t478KillSummary],
+        'sources' => [], 'outputs' => [], 'logs' => [], 'previews' => [],
+        'playlist' => ['available' => false], 'plan' => null, 'plan_error' => '',
+        'service_summary' => ['slices' => ['available' => false], 'cache' => null, 'update' => ['state' => 'stopped']],
+        'update_history' => [],
+        'exit_summary' => $t478ExitSummary,
+    ];
+    $t478OutputData = $t478Base + [
+        'run_output' => [
+            'runs' => [$t478SummaryRun, $t478KillSummary],
+            'selected_run_id' => $t478RunId,
+            'run' => $t478Run,
+            'settings' => ['channel_level' => 'trace', 'channel_full' => 'false', 'global_level' => 'info', 'global_full' => true],
+            'retention' => ['keep_days' => 7, 'max_bytes_per_channel' => 524288000, 'used_bytes' => 2048, 'over_quota' => false, 'hint' => ''],
+        ],
+    ];
+    $t478Html = \Streaming\Http\View::channelDetail($t478OutputData, $viewCtx);
+    check(
+        str_contains($t478Html, '?tab=outputruns') && str_contains($t478Html, '运行输出')
+            && str_contains($t478Html, 'tab=outputruns&reason=1#exit-summary') && str_contains($t478Html, '查看退出原因'),
+        't478 outputruns tab and abnormal header link'
+    );
+    check(
+        str_contains($t478Html, '异常退出摘要') && str_contains($t478Html, '查看原因')
+            && str_contains($t478Html, '进程被信号 9（SIGKILL）终止') && str_contains($t478Html, 'data-action="retry"')
+            && str_contains($t478Html, '最近相关事件') && str_contains($t478Html, '查看日志首尾快照')
+            && str_contains($t478Html, '下载快照日志') && str_contains($t478Html, '查看本次指令')
+            && str_contains($t478Html, '查看完整输出'),
+        't478 exit summary and reason panel'
+    );
+    check(
+        str_contains($t478Html, '本次运行的完整指令') && str_contains($t478Html, 'id="run-output-command"')
+            && str_contains($t478Html, '-loglevel') && str_contains($t478Html, 'rtsp://***:***@host/x')
+            && str_contains($t478Html, 'token=***') && !str_contains($t478Html, 'user:pass')
+            && str_contains($t478Html, '凭据已隐藏') && str_contains($t478Html, 'data-action="copy-text"')
+            && str_contains($t478Html, '/var/log/instances/demo/main.20261220.log.cmd')
+            && str_contains($t478Html, '复制路径'),
+        't478 command sanitized and copyable'
+    );
+    check(
+        str_contains($t478Html, 'id="run-output-log-card"') && str_contains($t478Html, 'data-action="run-output-log-head"')
+            && str_contains($t478Html, 'data-action="run-output-log-more"') && str_contains($t478Html, 'data-action="run-output-log-tail"')
+            && str_contains($t478Html, 'data-action="run-output-log-refresh"')
+            && str_contains($t478Html, 'href="/api/v1/channels/demo/runs/' . $t478RunId . '/log?download=1"')
+            && str_contains($t478Html, 'id="run-output-log"')
+            && str_contains($t478Html, '/var/log/instances/demo/main.20261220.log')
+            && str_contains($t478Html, '完整记录（原始全量）')
+            && str_contains($t478Html, '复制日志路径') && str_contains($t478Html, '复制命令文本路径'),
+        't478 full output viewer and server paths'
+    );
+    check(
+        str_contains($t478Html, '输出记录设置') && str_contains($t478Html, 'data-action="run-output-save"')
+            && str_contains($t478Html, 'data-action="run-output-max"') && str_contains($t478Html, '最大程度记录')
+            && str_contains($t478Html, '<option value="trace" selected>') && str_contains($t478Html, '<option value="false" selected>')
+            && str_contains($t478Html, '继承全局') && str_contains($t478Html, '下次运行生效')
+            && str_contains($t478Html, '当前日志级别为“信息”') && str_contains($t478Html, '保存完整输出为“开”'),
+        't478 output record settings form'
+    );
+    check(
+        str_contains($t478Html, $t478RunId) && str_contains($t478Html, 'run_kill_0001')
+            && str_contains($t478Html, '当前查看') && str_contains($t478Html, '跟踪（最高程度） · 完整')
+            && str_contains($t478Html, '警告 · 普通'),
+        't478 run list default selection and history switching'
+    );
+    $t478OldRun = [
+        'id' => 'run_old_0001', 'task_id' => 'demo:main', 'attempt' => 1, 'state' => 'STOPPED',
+        'started_at' => $t478Now - 1000, 'ended_at' => $t478Now - 900,
+        'exit_code' => null, 'exit_signal' => 15, 'exit_reason' => 'planned_stop',
+        'log_level' => 'info', 'log_full' => null, 'has_argv' => false, 'argv_recorded' => false,
+        'argv' => null, 'command' => null, 'role' => 'main', 'channel' => 'demo',
+        'log_path' => null, 'cmd_path' => null, 'cmd_available' => false,
+        'log_available' => false, 'log_bytes' => 0, 'log_lines' => null, 'log_updated_at' => null, 'log_running' => false,
+    ];
+    $t478OldSummary = [
+        'id' => 'run_old_0001', 'task_id' => 'demo:main', 'attempt' => 1, 'state' => 'STOPPED',
+        'started_at' => $t478Now - 1000, 'ended_at' => $t478Now - 900,
+        'exit_code' => null, 'exit_signal' => 15, 'exit_reason' => 'planned_stop',
+        'log_level' => 'info', 'log_full' => null, 'has_argv' => false, 'argv_recorded' => false,
+        'log_available' => false, 'log_bytes' => 0, 'log_running' => false, 'log_updated_at' => null,
+    ];
+    $t478OldData = $t478Base;
+    $t478OldData['channel']['observed_state'] = 'RUNNING';
+    $t478OldData['exit_summary'] = ['channel' => 'demo', 'abnormal' => false, 'summary' => null];
+    $t478OldData['run_output'] = [
+        'runs' => [$t478OldSummary],
+        'selected_run_id' => 'run_old_0001',
+        'run' => $t478OldRun,
+        'settings' => ['channel_level' => 'inherit', 'channel_full' => 'inherit', 'global_level' => 'info', 'global_full' => true],
+    ];
+    $t478OldHtml = \Streaming\Http\View::channelDetail($t478OldData, $viewCtx);
+    check(
+        str_contains($t478OldHtml, '该次运行未记录完整指令')
+            && str_contains($t478OldHtml, '查看当前计划指令')
+            && str_contains($t478OldHtml, 'tab=transcode#plan-diag')
+            && str_contains($t478OldHtml, '当前计划指令为下一步启动使用，不是该次运行的指令')
+            && str_contains($t478OldHtml, '该次运行未记录是否开启完整输出。')
+            && str_contains($t478OldHtml, '日志文件不可用')
+            && !str_contains($t478OldHtml, 'id="run-output-command"')
+            && !str_contains($t478OldHtml, '异常退出摘要')
+            && !str_contains($t478OldHtml, '查看退出原因'),
+        't478 history run has no fake command and normal stop has no exit summary'
+    );
+    $t478FalseRun = array_merge($t478Run, ['id' => 'run_false_0001', 'log_full' => false, 'log_level' => 'warning']);
+    $t478FalseSummary = array_merge($t478SummaryRun, ['id' => 'run_false_0001', 'log_full' => false, 'log_level' => 'warning']);
+    $t478FalseData = $t478OutputData;
+    $t478FalseData['run_output']['runs'] = [$t478FalseSummary];
+    $t478FalseData['run_output']['selected_run_id'] = 'run_false_0001';
+    $t478FalseData['run_output']['run'] = $t478FalseRun;
+    $t478FalseHtml = \Streaming\Http\View::channelDetail($t478FalseData, $viewCtx);
+    check(
+        str_contains($t478FalseHtml, '本次未开启完整记录：普通实例日志允许裁剪，不保证完整。')
+            && str_contains($t478FalseHtml, '普通记录（不保证完整）')
+            && str_contains($t478FalseHtml, 'data-log-full="0"'),
+        't478 not-full run marker'
+    );
+    $t478LogsData = $t478OldData;
+    $t478LogsData['tab'] = 'logs';
+    $t478LogsData['logs'] = [['file' => 'main.20261220.log', 'lines' => ['line-a'], 'updated_at' => $t478Now]];
+    $t478LogsData['run_log_map'] = ['main.20261220.log' => 'run_kill_0001'];
+    $t478LogsData['exit_summary'] = $t478ExitSummary;
+    unset($t478LogsData['run_output']);
+    $t478LogsHtml = \Streaming\Http\View::channelDetail($t478LogsData, $viewCtx);
+    check(
+        str_contains($t478LogsHtml, '完整输出')
+            && str_contains($t478LogsHtml, '/channels/demo?tab=outputruns&amp;run_id=run_kill_0001#run-output-log')
+            && str_contains($t478LogsHtml, '异常退出摘要') && str_contains($t478LogsHtml, '查看原因')
+            && !str_contains($t478LogsHtml, '/var/log/instances'),
+        't478 logs tab exit summary and full output shortcut'
+    );
+    $t478RunsData = $t478OldData;
+    $t478RunsData['tab'] = 'runs';
+    $t478RunsData['runs'] = [$t478SummaryRun, $t478KillSummary, $t478OldSummary];
+    unset($t478RunsData['run_output']);
+    $t478RunsHtml = \Streaming\Http\View::channelDetail($t478RunsData, $viewCtx);
+    check(
+        str_contains($t478RunsHtml, '指令')
+            && str_contains($t478RunsHtml, '/channels/demo?tab=outputruns&amp;run_id=' . $t478RunId)
+            && str_contains($t478RunsHtml, '/channels/demo?tab=outputruns&amp;run_id=run_kill_0001&amp;reason=1#exit-summary'),
+        't478 runs tab command and exit links'
+    );
+    $t478EventsData = $t478OldData;
+    $t478EventsData['tab'] = 'events';
+    $t478EventsData['events'] = [
+        ['kind' => 'task.exited', 'at' => $t478Now, 'channel' => 'demo', 'detail' => '', 'reason' => ''],
+        ['kind' => 'config.saved', 'at' => $t478Now - 1, 'channel' => 'demo', 'detail' => '', 'reason' => ''],
+    ];
+    unset($t478EventsData['run_output']);
+    $t478EventsHtml = \Streaming\Http\View::channelDetail($t478EventsData, $viewCtx);
+    check(
+        substr_count($t478EventsHtml, '查看退出原因') === 1
+            && str_contains($t478EventsHtml, 'tab=outputruns&amp;reason=1#exit-summary'),
+        't478 events abnormal row jumps to exit reason'
+    );
+    $t478TransData = $t478OldData;
+    $t478TransData['tab'] = 'transcode';
+    $t478TransData['plan'] = ['kind' => 'service', 'digest' => 'x', 'processes' => [
+        ['role' => 'main', 'argv' => ['ffmpeg', '-i', 'x'], 'labels' => []],
+    ], 'warnings' => [], 'meta' => ['merge_units' => [['profile' => 'h264-360', 'outputs' => 1]]]];
+    unset($t478TransData['run_output']);
+    $t478TransHtml = \Streaming\Http\View::channelDetail($t478TransData, $viewCtx);
+    check(
+        str_contains($t478TransHtml, '当前计划指令') && str_contains($t478TransHtml, '下一步启动使用，不是已运行的指令')
+            && str_contains($t478TransHtml, 'id="plan-diag"') && str_contains($t478TransHtml, '转码单元'),
+        't478 transcode current plan instruction label'
+    );
+    $t478OverviewData = $t478OutputData;
+    $t478OverviewData['tab'] = 'overview';
+    $t478OverviewHtml = \Streaming\Http\View::channelDetail($t478OverviewData, $viewCtx);
+    check(
+        str_contains($t478OverviewHtml, '查看退出原因') && str_contains($t478OverviewHtml, '?tab=outputruns')
+            && !str_contains($t478OverviewHtml, '本次运行的完整指令')
+            && !str_contains($t478OverviewHtml, '/var/log/instances')
+            && !str_contains($t478OverviewHtml, 'run-output-command'),
+        't478 overview keeps exit link and hides command and log path'
+    );
+    $t478NormalData = $t478OutputData;
+    $t478NormalData['tab'] = 'overview';
+    $t478NormalData['channel']['observed_state'] = 'RUNNING';
+    $t478NormalHtml = \Streaming\Http\View::channelDetail($t478NormalData, $viewCtx);
+    check(!str_contains($t478NormalHtml, '查看退出原因'), 't478 normal state has no exit reason link');
+    $t478OpenData = $t478OutputData;
+    $t478OpenData['reason_open'] = true;
+    check(
+        str_contains(\Streaming\Http\View::channelDetail($t478OpenData, $viewCtx), 'id="exit-summary" open>'),
+        't478 reason panel opens with reason flag'
+    );
+    // 系统页运行设置：trace 选项、默认 info、保存完整输出开关（默认开）、旧文案清理。
+    $t478SysHtml = \Streaming\Http\View::system([
+        'state' => $store->healthCheck(), 'capabilities' => ['available' => false],
+        'listen' => 'tcp://127.0.0.1:18199', 'paths' => ['root' => '/x'],
+        'runtime' => ['tick_ms' => 1000, 'log_ffmpeg_level' => 'info', 'log_ffmpeg_full' => true],
+    ], $viewCtx);
+    check(
+        str_contains($t478SysHtml, '<option value="trace">跟踪（trace，最高程度）</option>')
+            && str_contains($t478SysHtml, '<option value="info" selected>')
+            && str_contains($t478SysHtml, 'data-runtime="log_full"')
+            && str_contains($t478SysHtml, 'data-runtime-type="bool"')
+            && str_contains($t478SysHtml, '<option value="true" selected>')
+            && str_contains($t478SysHtml, '保存完整输出')
+            && str_contains($t478SysHtml, '默认“信息”')
+            && !str_contains($t478SysHtml, '默认 warning')
+            && !str_contains($t478SysHtml, 'warning（警告，默认）')
+            && !str_contains($t478SysHtml, 'ffmpeg'),
+        't478 system page trace option and full output switch'
+    );
+    $t478SysTraceHtml = \Streaming\Http\View::system([
+        'state' => $store->healthCheck(), 'capabilities' => ['available' => false],
+        'listen' => 'tcp://127.0.0.1:18199', 'paths' => ['root' => '/x'],
+        'runtime' => ['tick_ms' => 1000, 'log_ffmpeg_level' => 'trace', 'log_ffmpeg_full' => false],
+    ], $viewCtx);
+    check(
+        str_contains($t478SysTraceHtml, '<option value="trace" selected>')
+            && str_contains($t478SysTraceHtml, '<option value="false" selected>')
+            && str_contains($t478SysTraceHtml, '日志级别决定记录多少'),
+        't478 system page reflects trace and full=false'
+    );
+    $t478Js = (string)file_get_contents($root . '/public/assets/app.js');
+    check(
+        str_contains($t478Js, 'RUNTIME_KEY_ALIASES = { log_level: "log_ffmpeg_level", log_full: "log_ffmpeg_full" }')
+            && str_contains($t478Js, 'runtimeType === "bool"')
+            && str_contains($t478Js, '"run-output-save"')
+            && str_contains($t478Js, '"run-output-max"')
+            && str_contains($t478Js, '"run-output-log-refresh"')
+            && str_contains($t478Js, '保存完整输出=开、日志级别=跟踪（最高程度）')
+            && str_contains($t478Js, '滚动重启')
+            && str_contains($t478Js, '磁盘')
+            && str_contains($t478Js, 'saveRunOutputSettings("trace", "true")')
+            && str_contains($t478Js, '/log?offset=')
+            && str_contains($t478Js, '#log\\.(ffmpegLevel|fullOutput)'),
+        't478 app.js settings, max confirm and chunk viewer wiring'
+    );
+
     // 阶段8：服务访问与 CIDR 访问控制。
     check(\Streaming\Kernel\AccessRule::inCidr('192.168.1.5', '192.168.1.0/24'), 'stage8 cidr match');
     check(!\Streaming\Kernel\AccessRule::inCidr('192.168.2.5', '192.168.1.0/24'), 'stage8 cidr no match');
@@ -5717,6 +5997,79 @@ TV;
             }
         }
         check($t477DetailChannel['status'] === 200 && !$t477ChannelRunLeaks, 't477 http channel detail runs hide log_path');
+
+        // T4-78 HTTP：真实请求「运行输出」页面与快捷入口，断言页面来自真实 run 数据且无警告/技术词泄漏。
+        $t478OutPage = httpRequest(
+            'GET',
+            $httpBase . '/admin/channels/runch?tab=outputruns&run_id=' . rawurlencode($t477PlainRun) . '&reason=1',
+            [],
+            null,
+            $jar
+        );
+        check(
+            $t478OutPage['status'] === 200 && !httpBodyLeaksInternal($t478OutPage['body'])
+                && str_contains($t478OutPage['body'], '运行输出')
+                && str_contains($t478OutPage['body'], '本次运行的完整指令')
+                && str_contains($t478OutPage['body'], 'id="run-output-command"')
+                && str_contains($t478OutPage['body'], 'rtsp://***:***@host/x')
+                && str_contains($t478OutPage['body'], 'token=***')
+                && !str_contains($t478OutPage['body'], 'user:pass')
+                && !str_contains($t478OutPage['body'], 'token=abc')
+                && str_contains($t478OutPage['body'], 'data-action="run-output-save"')
+                && str_contains($t478OutPage['body'], 'data-action="run-output-max"')
+                && str_contains($t478OutPage['body'], '<option value="trace">')
+                && str_contains($t478OutPage['body'], 'id="exit-summary" open>')
+                && str_contains($t478OutPage['body'], '异常退出摘要')
+                && str_contains($t478OutPage['body'], $t477PlainLog)
+                && str_contains($t478OutPage['body'], $t477PlainLog . '.cmd')
+                && str_contains($t478OutPage['body'], 'tab=outputruns&amp;run_id=' . $t477PlainRun),
+            't478 http outputruns page uses real run data',
+            'status=' . $t478OutPage['status'] . ' body=' . substr($t478OutPage['body'], 0, 240)
+        );
+        $t478OutDefault = httpRequest('GET', $httpBase . '/admin/channels/runch?tab=outputruns', [], null, $jar);
+        check(
+            $t478OutDefault['status'] === 200 && !httpBodyLeaksInternal($t478OutDefault['body'])
+                && str_contains($t478OutDefault['body'], '输出记录设置')
+                && str_contains($t478OutDefault['body'], '日志文件不可用'),
+            't478 http outputruns default selects latest run (missing log)',
+            'status=' . $t478OutDefault['status'] . ' body=' . substr($t478OutDefault['body'], 0, 200)
+        );
+        $t478LogsPage = httpRequest('GET', $httpBase . '/admin/channels/runch?tab=logs', [], null, $jar);
+        check(
+            $t478LogsPage['status'] === 200 && !httpBodyLeaksInternal($t478LogsPage['body'])
+                && str_contains($t478LogsPage['body'], '异常退出摘要')
+                && str_contains($t478LogsPage['body'], '完整输出')
+                && str_contains($t478LogsPage['body'], 'tab=outputruns&amp;run_id=')
+                && !str_contains($t478LogsPage['body'], 'user:pass')
+                && !str_contains($t478LogsPage['body'], 'token=tokenval'),
+            't478 http logs tab exit summary and full output shortcut',
+            'status=' . $t478LogsPage['status'] . ' body=' . substr($t478LogsPage['body'], 0, 240)
+        );
+        $t478OverviewPage = httpRequest('GET', $httpBase . '/admin/channels/runch?tab=overview', [], null, $jar);
+        check(
+            $t478OverviewPage['status'] === 200 && !httpBodyLeaksInternal($t478OverviewPage['body'])
+                && !str_contains($t478OverviewPage['body'], '本次运行的完整指令')
+                && !str_contains($t478OverviewPage['body'], 'run-output-command')
+                && !str_contains($t478OverviewPage['body'], $t477PlainLog)
+                && !str_contains($t478OverviewPage['body'], 'run-output-log'),
+            't478 http overview hides command and log path',
+            'status=' . $t478OverviewPage['status'] . ' body=' . substr($t478OverviewPage['body'], 0, 200)
+        );
+        $t478RunsPage = httpRequest('GET', $httpBase . '/admin/channels/runch?tab=runs', [], null, $jar);
+        check(
+            $t478RunsPage['status'] === 200 && !httpBodyLeaksInternal($t478RunsPage['body'])
+                && str_contains($t478RunsPage['body'], '指令')
+                && str_contains($t478RunsPage['body'], 'tab=outputruns&amp;run_id='),
+            't478 http runs tab instruction shortcut',
+            'status=' . $t478RunsPage['status'] . ' body=' . substr($t478RunsPage['body'], 0, 200)
+        );
+        $t478BadRunPage = httpRequest('GET', $httpBase . '/admin/channels/runch?tab=outputruns&run_id=run_nope', [], null, $jar);
+        check(
+            $t478BadRunPage['status'] === 200 && !httpBodyLeaksInternal($t478BadRunPage['body'])
+                && str_contains($t478BadRunPage['body'], '运行输出'),
+            't478 http invalid run_id falls back to latest',
+            'status=' . $t478BadRunPage['status']
+        );
 
         // T4-50：错误页与响应头不回显技术栈/版本。
         $missingPage = httpRequest('GET', $httpBase . '/no-such-page');

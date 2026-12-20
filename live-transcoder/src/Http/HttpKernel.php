@@ -296,12 +296,19 @@ final class HttpKernel
         if (preg_match('#^/channels/([^/]+)$#', $path, $m) === 1) {
             $name = $this->safeName(rawurldecode($m[1]));
             $tab = (string)($_GET['tab'] ?? 'overview');
-            if (!in_array($tab, ['overview', 'health', 'quality', 'config', 'sources', 'transcode', 'outputs', 'runs', 'logs', 'preview', 'events'], true)) {
+            if (!in_array($tab, ['overview', 'health', 'quality', 'config', 'sources', 'transcode', 'outputs', 'outputruns', 'runs', 'logs', 'preview', 'events'], true)) {
                 $tab = 'overview';
             }
             $data = $this->channelPayload($name);
             $data['name'] = $name;
             $data['tab'] = $tab;
+            // T4-78：页面级数据（仅 HTML 诊断视图使用；API channelPayload 不返回日志绝对路径）。
+            $data['exit_summary'] = $this->buildExitSummary($name);
+            $data['run_log_map'] = $this->runLogMap($name);
+            $data['reason_open'] = in_array(strtolower((string)($_GET['reason'] ?? '')), ['1', 'true', 'yes'], true);
+            if ($tab === 'outputruns') {
+                $data['run_output'] = $this->runOutputPageData($name, trim((string)($_GET['run_id'] ?? '')));
+            }
             $publishMap = $this->publishMappingData($this->channelIdForName($name));
             $data['publishExposure'] = $publishMap['exposure'][$name] ?? null;
             $data['publishSettings'] = ['settings' => $publishMap['settings'], 'hasSettings' => $publishMap['hasSettings'], 'published' => (bool)($publishMap['published'] ?? false)];
@@ -3183,6 +3190,98 @@ final class HttpKernel
             'log_bytes' => $real !== null ? (int)(@filesize($real) ?: 0) : 0,
             'log_running' => $state === 'RUNNING',
             'log_updated_at' => $real !== null ? (int)(@filemtime($real) ?: 0) : null,
+        ];
+    }
+
+    /**
+     * T4-78：实例日志文件名 → run_id 映射（仅 HTML 页面数据用，供「日志」tab 的「完整输出」入口定位同一运行）。
+     *
+     * @return array<string,string>
+     */
+    private function runLogMap(string $name): array
+    {
+        $map = [];
+        foreach ($this->store->listRuns($name, 100) as $run) {
+            $path = trim((string)($run['log_path'] ?? ''));
+            if ($path !== '') {
+                $map[basename($path)] = (string)($run['id'] ?? '');
+            }
+        }
+        return $map;
+    }
+
+    /**
+     * T4-78：「运行输出」页数据——运行摘要列表、选中运行详情（含脱敏命令/日志位置/级别/完整标记）、
+     * 当前频道与全局输出记录设置。仅 HTML 页面使用；API 仍走 runs/{id} 等既有诊断接口。
+     *
+     * @return array<string,mixed>
+     */
+    private function runOutputPageData(string $name, string $requestedRunId): array
+    {
+        $rawRuns = $this->store->listRuns($name, 50);
+        $runs = array_map(
+            fn (array $run): array => $this->runSummaryFor($run),
+            $rawRuns
+        );
+        $selectedId = '';
+        $detail = null;
+        $candidates = [];
+        if ($requestedRunId !== '') {
+            $candidates[] = $requestedRunId;
+        }
+        if ($rawRuns !== []) {
+            $candidates[] = (string)($rawRuns[0]['id'] ?? '');
+        }
+        foreach ($candidates as $candidate) {
+            if ($candidate === '') {
+                continue;
+            }
+            $run = $this->store->getRunForChannel($name, $candidate);
+            if ($run !== null) {
+                $selectedId = $candidate;
+                $detail = $this->runDetailFor($run);
+                break;
+            }
+        }
+
+        $channelLevel = 'inherit';
+        $channelFull = 'inherit';
+        $raw = (string)($this->configInfo($name)['raw'] ?? '');
+        if ($raw !== '') {
+            try {
+                $cfg = (new \Streaming\Kernel\ConfigLoader())->loadString($raw, $name);
+                $lv = $cfg->get('log.ffmpegLevel', 'inherit');
+                if (is_string($lv) && $lv !== '') {
+                    $channelLevel = $lv;
+                }
+                $fl = $cfg->get('log.fullOutput', 'inherit');
+                if (is_string($fl) && $fl !== '') {
+                    $channelFull = $fl;
+                }
+            } catch (\Throwable $e) {
+                // 配置解析失败时按继承全局展示；错误由页面其它位置说明。
+            }
+        }
+        $globalLevel = (string)($this->config['runtime']['log_ffmpeg_level'] ?? \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL);
+        if (!in_array($globalLevel, \Streaming\Contract\RuntimeContext::FFMPEG_LOG_LEVELS, true)) {
+            $globalLevel = \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL;
+        }
+        $globalFull = $this->config['runtime']['log_ffmpeg_full'] ?? \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_FULL;
+        if (!is_bool($globalFull)) {
+            $globalFull = \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_FULL;
+        }
+
+        return [
+            'runs' => $runs,
+            'selected_run_id' => $selectedId,
+            'run' => $detail,
+            'settings' => [
+                'channel_level' => $channelLevel,
+                'channel_full' => $channelFull,
+                'global_level' => $globalLevel,
+                'global_full' => $globalFull,
+            ],
+            'retention' => $this->logRetentionInfo($name),
         ];
     }
 

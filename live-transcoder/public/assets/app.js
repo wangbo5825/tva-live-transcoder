@@ -1674,13 +1674,16 @@
       if (!btn) return;
       const runtime = {};
       // 页面用中性标识（T4-50 不允许出现技术栈字样），提交前映射回真实配置键。
-      const RUNTIME_KEY_ALIASES = { log_level: "log_ffmpeg_level" };
+      const RUNTIME_KEY_ALIASES = { log_level: "log_ffmpeg_level", log_full: "log_ffmpeg_full" };
       document.querySelectorAll("[data-runtime]").forEach((input) => {
         const attr = input.getAttribute("data-runtime");
         if (!attr) return;
         const key = RUNTIME_KEY_ALIASES[attr] || attr;
-        // 枚举类设置（如下拉）直接提交字符串；数值类仍转成数字。
-        if (input.getAttribute("data-runtime-type") === "string" || input.tagName === "SELECT") {
+        // 枚举类设置（如下拉）直接提交字符串；T4-78 布尔开关提交 JSON 布尔；数值类仍转成数字。
+        const runtimeType = input.getAttribute("data-runtime-type");
+        if (runtimeType === "bool") {
+          runtime[key] = String(input.value) === "true" || String(input.value) === "1";
+        } else if (runtimeType === "string" || input.tagName === "SELECT") {
           runtime[key] = String(input.value);
         } else {
           runtime[key] = Number(input.value);
@@ -2359,6 +2362,153 @@
     setInterval(() => { if (!document.hidden) svcRefresh(); }, 5000);
     document.addEventListener("visibilitychange", () => { if (!document.hidden) svcRefresh(); });
   }
+
+  // T4-78：运行输出（完整输出分块查看、输出记录设置、最大程度记录）。
+  const runOutputSettings = document.getElementById("run-output-settings");
+  const runOutputChannel = runOutputSettings ? (runOutputSettings.getAttribute("data-channel") || "") : "";
+  const runOutputLog = document.getElementById("run-output-log");
+  const runOutputLogBox = document.getElementById("run-output-log-content");
+  const runOutputLogHint = document.getElementById("run-output-log-hint");
+  const runLogChannel = runOutputLog ? (runOutputLog.getAttribute("data-channel") || runOutputChannel) : runOutputChannel;
+  const runLogId = runOutputLog ? (runOutputLog.getAttribute("data-run-id") || "") : "";
+  let runLogOffset = 0;
+  let runLogTotal = runOutputLog ? Number(runOutputLog.getAttribute("data-total-bytes") || 0) : 0;
+  let runLogMode = "head";
+  let runLogEof = false;
+  let runLogLoading = false;
+  const runLogSetHint = (text) => { if (runOutputLogHint) runOutputLogHint.textContent = text; };
+  const runLogFetch = async (offset, mode) => {
+    if (!runOutputLog || !runOutputLogBox || !runLogId || runLogLoading) return;
+    runLogLoading = true;
+    try {
+      const { response, data } = await api(channelUrl(runLogChannel) + "/runs/" + encodeURIComponent(runLogId)
+        + "/log?offset=" + Math.max(0, Number(offset) || 0) + "&limit=65536");
+      const d = data && data.data ? data.data : {};
+      if (!(response.ok && data && data.ok)) {
+        runLogSetHint((data && data.message) || "加载完整输出失败");
+        return;
+      }
+      if (!d.available) {
+        runOutputLogBox.textContent = "";
+        runLogSetHint(d.message || "日志文件不可用（已按保留策略清理或尚未生成）");
+        return;
+      }
+      const text = String(d.content || "");
+      if (mode === "head" || mode === "tail") {
+        runOutputLogBox.textContent = text;
+      } else if (text !== "") {
+        runOutputLogBox.textContent += text;
+      }
+      runLogMode = mode;
+      runLogOffset = Number(d.next_offset || 0);
+      runLogTotal = Number(d.total_bytes || 0);
+      runLogEof = d.eof === true;
+      const totalLines = d.total_lines != null ? " · 共 " + Number(d.total_lines) + " 行" : "";
+      const lacking = runOutputLog.getAttribute("data-log-full") === "0" ? " · 本次未开启完整记录（不保证完整）" : "";
+      if (text === "" && runLogTotal === 0) {
+        runLogSetHint("暂无输出" + lacking);
+      } else {
+        runLogSetHint((mode === "tail" ? "已跳到尾部附近 · " : "") + "已显示至第 " + runLogOffset
+          + " / " + runLogTotal + " 字节" + totalLines + lacking);
+      }
+    } catch (e) {
+      runLogSetHint("请求失败：" + e.message);
+    } finally {
+      runLogLoading = false;
+    }
+  };
+  if (runOutputLog && runOutputLogBox && runLogId) {
+    runLogFetch(0, "head");
+  }
+  async function saveRunOutputSettings(levelOverride, fullOverride) {
+    const box = document.getElementById("run-output-settings-hint");
+    const channel = runOutputChannel;
+    if (!channel) return;
+    const levelEl = document.getElementById("run-output-level");
+    const fullEl = document.getElementById("run-output-full");
+    const level = levelOverride != null ? String(levelOverride) : (levelEl ? String(levelEl.value || "inherit") : "inherit");
+    const full = fullOverride != null ? String(fullOverride) : (fullEl ? String(fullEl.value || "inherit") : "inherit");
+    if (levelOverride != null && levelEl) levelEl.value = level;
+    if (fullOverride != null && fullEl) fullEl.value = full;
+    const buttons = document.querySelectorAll('[data-action="run-output-save"],[data-action="run-output-max"]');
+    buttons.forEach((b) => { b.disabled = true; });
+    try {
+      const cfgRes = await api(channelUrl(channel) + "/config");
+      const cfg = cfgRes.data && cfgRes.data.ok && cfgRes.data.data && cfgRes.data.data.config ? cfgRes.data.data.config : null;
+      if (!cfg) {
+        feedback(box, "bad", (cfgRes.data && cfgRes.data.message) || "无法读取当前配置");
+        return;
+      }
+      const lines = String(cfg.raw || "").split(/\r?\n/).filter((line) => !/^\s*#log\.(ffmpegLevel|fullOutput)(\s|$)/.test(line));
+      while (lines.length && lines[lines.length - 1] === "") lines.pop();
+      if (level && level !== "inherit") lines.push("#log.ffmpegLevel " + level);
+      if (full && full !== "inherit") lines.push("#log.fullOutput " + full);
+      const raw = lines.join("\n") + "\n";
+      const { response, data } = await api(channelUrl(channel) + "/config", {
+        method: "PUT",
+        body: JSON.stringify({ raw: raw, if_digest: String(cfg.digest || "") }),
+      });
+      if (response.ok && data && data.ok) {
+        feedback(box, "ok", "记录设置已保存，频道正在滚动重启，下次运行生效");
+        toast("记录设置已保存，下次运行生效", "ok");
+        setTimeout(() => window.location.reload(), 1000);
+        return;
+      }
+      if (response.status === 409) {
+        feedback(box, "warn", "配置已被修改，请刷新页面后重试");
+        return;
+      }
+      const errors = errorText(data);
+      const message = ((data && data.message) || "保存失败") + (errors ? " — " + errors : "");
+      feedback(box, "bad", message);
+      toast((data && data.message) || "保存失败", "error");
+    } catch (e) {
+      feedback(box, "bad", "请求失败：" + e.message);
+    } finally {
+      buttons.forEach((b) => { b.disabled = false; });
+    }
+  }
+  document.addEventListener("click", (event) => {
+    const target = event.target.closest("[data-action]");
+    if (!target) return;
+    const action = target.getAttribute("data-action");
+    if (action === "run-output-save") {
+      saveRunOutputSettings(null, null);
+      return;
+    }
+    if (action === "run-output-max") {
+      if (!window.confirm("将本频道设为：保存完整输出=开、日志级别=跟踪（最高程度）。\n保存后频道会滚动重启，下次运行生效；跟踪级别日志量很大，可能迅速占用磁盘（仍按保留天数与每频道上限清理）。\n确认继续？")) {
+        return;
+      }
+      saveRunOutputSettings("trace", "true");
+      return;
+    }
+    if (!runOutputLog) return;
+    if (action === "run-output-log-head") {
+      runLogOffset = 0;
+      runLogFetch(0, "head");
+      return;
+    }
+    if (action === "run-output-log-more") {
+      if (runLogEof) {
+        runLogSetHint("已到文件末尾");
+        return;
+      }
+      runLogFetch(runLogOffset, "more");
+      return;
+    }
+    if (action === "run-output-log-tail") {
+      runLogFetch(Math.max(0, runLogTotal - 65536), "tail");
+      return;
+    }
+    if (action === "run-output-log-refresh") {
+      if (runLogMode === "tail") {
+        runLogFetch(Math.max(0, runLogTotal - 65536), "tail");
+      } else {
+        runLogFetch(runLogOffset, "more");
+      }
+    }
+  });
 
   // 监控页 10 秒自动刷新；页面隐藏时不刷新。总览/频道页保留手动刷新，避免打断筛选与输入。
   const page = document.body.dataset.page || "";
