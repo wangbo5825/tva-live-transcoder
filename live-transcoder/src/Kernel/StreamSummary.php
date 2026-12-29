@@ -104,10 +104,10 @@ final class StreamSummary
             if (!in_array(strtolower((string)($output['type'] ?? '')), ['hls', 'dash'], true)) {
                 continue;
             }
-            $segment = (float)($output['segment'] ?? 2);
-            return $segment > 0 ? $segment : 2.0;
+            $segment = (float)($output['segment'] ?? 10);
+            return $segment > 0 ? $segment : 10.0;
         }
-        return 2.0;
+        return 10.0;
     }
 
     /**

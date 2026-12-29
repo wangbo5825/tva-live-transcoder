@@ -312,6 +312,8 @@ final class HttpKernel
             $publishMap = $this->publishMappingData($this->channelIdForName($name));
             $data['publishExposure'] = $publishMap['exposure'][$name] ?? null;
             $data['publishSettings'] = ['settings' => $publishMap['settings'], 'hasSettings' => $publishMap['hasSettings'], 'published' => (bool)($publishMap['published'] ?? false)];
+            $data['publish_state'] = $this->publishStateFor($name, is_array($data['publishExposure']) ? $data['publishExposure'] : null, (string)($data['config']['publish_policy'] ?? 'auto'));
+            $data['publish'] = $data['publish_state'];
             $this->htmlResponse(View::channelDetail($data, $ctx));
             return;
         }
@@ -368,7 +370,7 @@ final class HttpKernel
                 // W65：新建模板的默认输出目录跟随配置的媒体根目录（paths.media）。
                 $media = rtrim((string)($this->config['paths']['media'] ?? ''), '/\\');
                 $defaultTarget = $media !== '' ? $media . '/hls/new-channel' : '';
-                $template = "#type transcode\n#enabled false\n#inputs.0.url rtsp://127.0.0.1/live/new-channel\n"
+                $template = "#type transcode\n#enabled true\n#inputs.0.url rtsp://127.0.0.1/live/new-channel\n"
                     . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
                     . ($defaultTarget !== '' ? "#outputs.0.path {$defaultTarget}\n" : '');
                 $this->htmlResponse(LegacyView::addForm('', '', $template, $ctx));
@@ -700,6 +702,29 @@ final class HttpKernel
             return;
         }
 
+        if ($method === 'GET' && ($path === '/api/v1/host/metrics' || $path === '/api/v1/system/host-series')) {
+            // 2026-12-28：总览主机资源历史序列（只读；鉴权与其它 API 一致；旧路径保留兼容别名）。
+            $rangeRaw = $_GET['range'] ?? \Streaming\Kernel\HostSeries::DEFAULT_RANGE;
+            if (!is_string($rangeRaw)) {
+                $this->json(['ok' => false, 'code' => 'host_series.invalid_range', 'message' => 'range 必须是字符串'], 422);
+                return;
+            }
+            $range = trim($rangeRaw) !== '' ? trim($rangeRaw) : \Streaming\Kernel\HostSeries::DEFAULT_RANGE;
+            try {
+                $series = \Streaming\Kernel\HostSeries::build(
+                    $this->store,
+                    $range,
+                    time(),
+                    \Streaming\Kernel\HostSeries::sampleSeconds($this->config)
+                );
+            } catch (\InvalidArgumentException $e) {
+                $this->json(['ok' => false, 'code' => 'host_series.invalid_range', 'message' => $e->getMessage()], 422);
+                return;
+            }
+            $this->json(['ok' => true, 'data' => $series]);
+            return;
+        }
+
         // T4-80：系统 tmpfs 探测与初始化（幂等；仅已认证管理员）。
         if ($method === 'GET' && $path === '/api/v1/system/tmpfs') {
             $detect = \Streaming\Infrastructure\TmpfsManager::detect($this->config);
@@ -750,7 +775,7 @@ final class HttpKernel
                     $activeIds[] = $cid;
                 }
             }
-            foreach (glob(rtrim($this->tvlistDir(), '/\\') . '/*.tvlist') ?: [] as $tvFile) {
+            foreach (\Streaming\Kernel\ChannelName::tvlistFiles($this->tvlistDir()) as $tvFile) {
                 $activeIds[] = \Streaming\Kernel\ChannelId::derive(basename($tvFile, '.tvlist'), static fn (string $c): bool => false);
             }
             $res = \Streaming\Infrastructure\TmpfsManager::cleanupUnreferenced($this->config, array_values(array_unique($activeIds)), $mount);
@@ -976,6 +1001,16 @@ final class HttpKernel
             return;
         }
 
+        // 2026-12-25：频道详情/快速创建失败后的自动发布重试入口。
+        if (preg_match('#^/api/v1/channels/([^/]+)/publish$#', $path, $m) === 1) {
+            if ($method !== 'POST') {
+                throw new HttpError(405, '请使用 POST');
+            }
+            $name = $this->safeName(rawurldecode($m[1]));
+            $this->respondControl($this->forward('publish.channel', ['channel' => $name]));
+            return;
+        }
+
         if (preg_match('#^/api/v1/channels/([^/]+)/config$#', $path, $m) === 1) {
             $name = $this->safeName(rawurldecode($m[1]));
             $this->handleConfigApi($method, $name);
@@ -1048,6 +1083,8 @@ final class HttpKernel
             $publishMap = $this->publishMappingData($this->channelIdForName($name));
             $payload['publishExposure'] = $publishMap['exposure'][$name] ?? null;
             $payload['publish_settings'] = ['settings' => $publishMap['settings'], 'hasSettings' => $publishMap['hasSettings']];
+            $payload['publish_state'] = $this->publishStateFor($name, is_array($payload['publishExposure']) ? $payload['publishExposure'] : null, (string)($payload['config']['publish_policy'] ?? 'auto'));
+            $payload['publish'] = $payload['publish_state'];
             $this->json(['ok' => true, 'data' => $payload]);
             return;
         }
@@ -1497,6 +1534,7 @@ final class HttpKernel
             $exp = $publishMapping['exposure'][$name] ?? null;
             $summary['publish_custom'] = is_array($exp) ? (bool)($exp['custom'] ?? false) : false;
             $summary['publish_urls'] = is_array($exp) ? (array)($exp['urls'] ?? []) : [];
+            $summary['publish'] = $this->publishStateFor($name, is_array($exp) ? $exp : null, (string)($info['publish_policy'] ?? 'auto'));
             $channels[] = $summary;
         }
         return ['channels' => $channels, 'publishMapping' => $publishMapping];
@@ -1638,7 +1676,7 @@ final class HttpKernel
                 }
             }
         }
-        $lines = ['#type transcode', '#enabled false'];
+        $lines = ['#type transcode', '#enabled true'];
         if ($description !== '') {
             $lines[] = '#description ' . $description;
         }
@@ -1673,12 +1711,12 @@ final class HttpKernel
                 $lines[] = '#outputs.0.deleteThreshold 3';
             }
         }
-        $lines[] = '#outputs.0.segment 2';
+        $lines[] = '#outputs.0.segment 10';
         $lines[] = '#outputs.0.list 6';
         $lines[] = '#hls.initTime 1s';
         $raw = implode("\n", $lines) . "\n";
         try {
-            $this->engine->planRaw($name, $raw, true);
+            $this->engine->planRaw($name, $raw, true, $pathId);
         } catch (ConfigException $e) {
             $errors = [];
             foreach ($e->errors as $error) {
@@ -1905,10 +1943,23 @@ final class HttpKernel
             }
         }
 
+        $hostSeries = null;
+        try {
+            $hostSeries = \Streaming\Kernel\HostSeries::build(
+                $this->store,
+                \Streaming\Kernel\HostSeries::DEFAULT_RANGE,
+                time(),
+                \Streaming\Kernel\HostSeries::sampleSeconds($this->config)
+            );
+        } catch (\Throwable $e) {
+            $hostSeries = null;
+        }
+
         return [
             'stats' => $stats,
             'channels' => $channels,
             'events' => $this->store->listEvents(null, 20),
+            'hostSeries' => $hostSeries,
         ];
     }
 
@@ -1994,7 +2045,7 @@ final class HttpKernel
     {
         $mounts = [];
         $loader = new \Streaming\Kernel\ConfigLoader();
-        $files = glob(rtrim($this->tvlistDir(), '/\\') . '/*.tvlist') ?: [];
+        $files = \Streaming\Kernel\ChannelName::tvlistFiles($this->tvlistDir());
         sort($files);
         foreach ($files as $file) {
             try {
@@ -2340,13 +2391,16 @@ final class HttpKernel
         $byName = [];
         foreach ($this->store->listChannels() as $row) {
             $name = (string)$row['name'];
+            if (!\Streaming\Kernel\ChannelName::isValid($name)) {
+                continue; // 历史/手工非法频道名不进入列表与路径。
+            }
             // 配置已删除/尚未同步的残留状态不在频道列表展示，历史仍保留在状态库。
             if (!is_file($this->tvlistPath($name))) {
                 continue;
             }
             $byName[$name] = $row;
         }
-        foreach (glob(rtrim($this->tvlistDir(), '/\\') . '/*.tvlist') ?: [] as $file) {
+        foreach (\Streaming\Kernel\ChannelName::tvlistFiles($this->tvlistDir()) as $file) {
             $name = basename($file, '.tvlist');
             if (isset($byName[$name])) {
                 continue;
@@ -2450,6 +2504,7 @@ final class HttpKernel
                 'outputs' => [],
                 'lifecycle' => ['on_demand' => false, 'idle_timeout' => \Streaming\Kernel\Lifecycle::DEFAULT_IDLE_TIMEOUT],
                 'description' => '',
+                'publish_policy' => 'auto',
                 'error' => null,
             ];
         }
@@ -2472,6 +2527,7 @@ final class HttpKernel
                     'idle_timeout' => \Streaming\Kernel\Lifecycle::idleTimeoutSeconds($config),
                 ],
                 'description' => (string)$config->get('description', ''),
+                'publish_policy' => strtolower(trim((string)$config->get('publish.policy', 'auto'))) === 'none' ? 'none' : 'auto',
                 'error' => null,
             ];
         } catch (\Throwable $e) {
@@ -2485,9 +2541,251 @@ final class HttpKernel
                 'outputs' => [],
                 'lifecycle' => ['on_demand' => false, 'idle_timeout' => \Streaming\Kernel\Lifecycle::DEFAULT_IDLE_TIMEOUT],
                 'description' => '',
+                'publish_policy' => 'auto',
                 'error' => $e->getMessage(),
             ];
         }
+    }
+
+    /**
+     * 2026-12-25：频道发布状态（列表/详情/API 共用）。
+     *
+     * state: published / process_only / failed / applying / no_output / unpublished。
+     *
+     * @param array<string,mixed>|null $exposure
+     * @return array<string,mixed>
+     */
+    private function publishStateFor(string $name, ?array $exposure, string $policy = 'auto'): array
+    {
+        $exposure = is_array($exposure) ? $exposure : [];
+        $urls = array_values(array_filter((array)($exposure['urls'] ?? []), 'is_string'));
+        $registry = new \Streaming\Kernel\PublishRegistry(
+            rtrim((string)($this->config['paths']['config'] ?? ''), '/\\') . '/publish.json'
+        );
+        $mapping = $registry->mappingState();
+        $mappingPending = ($mapping['pending'] ?? false) === true;
+        $mappingError = trim((string)($mapping['error'] ?? ''));
+        // finalizer 被 kill/致命错误时不会回写状态：超过 120s 仍 pending 视为失败，提示重试。
+        $pendingAt = (int)($mapping['at'] ?? 0);
+        if ($mappingPending && $pendingAt > 0 && time() - $pendingAt > 120) {
+            $mappingPending = false;
+            if ($mappingError === '') {
+                $mappingError = '发布生效任务超时（可能已异常退出），请重试发布';
+            }
+        }
+        $suppressed = !empty($registry->suppressedChannels()[$name]);
+        $mappingApplied = ($mapping['applied'] ?? false) === true && !$mappingPending && $mappingError === '';
+        $autoEntry = null;
+        $manualEntries = [];
+        foreach ($registry->all() as $candidate) {
+            if ((string)($candidate['channel'] ?? '') !== $name) {
+                continue;
+            }
+            if ((string)($candidate['mode'] ?? '') !== '' && (string)($candidate['mode'] ?? '') !== 'frampp-subpath') {
+                continue;
+            }
+            if (!empty($candidate['auto_publish'])) {
+                if ($autoEntry === null) {
+                    $autoEntry = $candidate;
+                }
+            } else {
+                $manualEntries[] = $candidate;
+            }
+        }
+        $entry = $autoEntry ?? ($manualEntries[0] ?? null);
+        if ($urls === [] && is_array($entry) && trim((string)($entry['url'] ?? '')) !== '') {
+            $urls = [trim((string)$entry['url'])];
+        }
+        // 2026-12-25（QA）：以最近一次 apply/mapping 状态为准，失败原因是 mapping_state.error、
+        // 入口 apply_state 或更新的失败事件；成功事件/应用成功会覆盖较早的失败事件。
+        $failureId = 0;
+        $failureReason = '';
+        $successId = 0;
+        foreach ($this->store->listEvents($name, 100) as $event) {
+            $kind = (string)($event['kind'] ?? '');
+            $id = (int)($event['id'] ?? 0);
+            if ($kind === 'publish.auto_failed' || $kind === 'publish.apply_failed') {
+                if ($id > $failureId) {
+                    $failureId = $id;
+                    $detail = trim((string)($event['detail'] ?? ''));
+                    $reason = trim((string)($event['reason'] ?? ''));
+                    $failureReason = preg_replace('/^code=[^\s]+\s*/', '', $detail !== '' ? $detail : $reason) ?? ($detail !== '' ? $detail : $reason);
+                }
+            } elseif ($kind === 'publish.auto_published' || $kind === 'publish.applied') {
+                $successId = max($successId, $id);
+            }
+        }
+        foreach ($this->store->listEvents('', 100) as $event) {
+            $kind = (string)($event['kind'] ?? '');
+            $id = (int)($event['id'] ?? 0);
+            if ($kind === 'publish.apply_failed' || $kind === 'publish.mapping_failed') {
+                if ($id > $failureId) {
+                    $failureId = $id;
+                    $detail = trim((string)($event['detail'] ?? ''));
+                    $failureReason = preg_replace('/^code=[^\s]+\s*/', '', $detail) ?? $detail;
+                }
+            } elseif ($kind === 'publish.mapping_applied') {
+                $successId = max($successId, $id);
+            }
+        }
+        $entryFailed = is_array($entry) && (string)($entry['apply_state'] ?? '') === 'failed';
+        $entryError = $entryFailed ? trim((string)($entry['apply_error'] ?? '')) : '';
+        $eventFailed = $failureId > 0 && $failureId > $successId;
+        // 入口失败状态若已被后续成功的全局 apply 覆盖（映射已应用、无更新失败），视为历史失败。
+        if ($entryFailed && $mappingApplied && $failureId <= $successId) {
+            $entryFailed = false;
+        }
+        $failure = $mappingError;
+        if ($failure === '' && $entryFailed) {
+            $failure = $entryError !== '' ? $entryError : '发布入口应用失败';
+        }
+        if ($failure === '' && $eventFailed) {
+            $failure = $failureReason !== '' ? $failureReason : '发布失败';
+        }
+        $entryHints = is_array($entry) ? trim((string)($entry['apply_state'] ?? '')) : '';
+        $base = [
+            'policy' => $policy === 'none' ? 'none' : 'auto',
+            'status' => 'unpublished',
+            'reason' => '',
+            'urls' => $urls,
+            'url' => $urls[0] ?? '',
+            'entryId' => is_array($entry) ? (string)($entry['id'] ?? '') : '',
+            'entry_id' => is_array($entry) ? (string)($entry['id'] ?? '') : '',
+            'mapping_applied' => $mappingApplied,
+            'suppressed' => $suppressed,
+        ];
+        $failedState = static function (array $base, string $failure): array {
+            return array_merge($base, [
+                'status' => 'error',
+                'reason' => $failure,
+                'published' => false,
+                'state' => 'failed',
+                'label' => '未发布 · 发布失败',
+                'hint' => '点击“重试发布”；若输出目录未暴露，请在高级配置改为跟随服务访问或映射根内目录',
+                'error' => $failure,
+                'retryable' => true,
+            ]);
+        };
+        if ($policy === 'none' && $manualEntries === []) {
+            // 2026-12-25（QA）：清理自动入口失败时不能隐藏失败状态（旧映射可能仍在）。
+            $noneFailure = $mappingError;
+            if ($noneFailure === '' && $entryFailed) {
+                $noneFailure = $entryError !== '' ? $entryError : '发布入口清理失败';
+            }
+            if ($noneFailure !== '') {
+                $result = $failedState($base, $noneFailure);
+                $result['hint'] = '发布入口清理失败，旧映射可能仍在；请在服务访问页重试发布/清理或检查原因';
+                return $result;
+            }
+            return $base + [
+                'published' => false,
+                'state' => 'process_only',
+                'label' => '未发布（只处理，不发布）',
+                'hint' => '仅处理，不发布；高级配置将发布策略改为自动发布后保存即可发布；也可在服务访问页手动发布',
+                'error' => '',
+                'retryable' => false,
+            ];
+        }
+        if ($failure !== '') {
+            $result = $failedState($base, $failure);
+            if ($policy === 'none') {
+                $result['hint'] = '手动发布入口应用失败；请在服务访问页重试发布或检查原因';
+            }
+            return $result;
+        }
+        if ($mappingPending || $entryHints === 'applying') {
+            return array_merge($base, [
+                'status' => 'publishing',
+                'reason' => '',
+                'published' => false,
+                'state' => 'applying',
+                'label' => '发布中',
+                'hint' => '站点映射正在应用，稍后刷新查看；如长时间未生效可重试发布',
+                'error' => '',
+                'retryable' => true,
+            ]);
+        }
+        if ($suppressed && $manualEntries === []) {
+            // 2026-12-25（QA）：手动删除自动入口后不再把频道显示为已发布，提供重试/重建入口。
+            return array_merge($base, [
+                'status' => 'unpublished',
+                'reason' => '',
+                'published' => false,
+                'state' => 'unpublished',
+                'label' => '未发布',
+                'hint' => '自动发布入口已删除；点击“重试发布”或重新保存频道即可重建入口',
+                'error' => '',
+                'retryable' => true,
+            ]);
+        }
+        if ($policy === 'none') {
+            if ($mappingApplied) {
+                return array_merge($base, [
+                    'status' => 'published',
+                    'reason' => '',
+                    'published' => true,
+                    'state' => 'published',
+                    'label' => '已发布（手动入口）',
+                    'hint' => '频道发布策略为只处理，不发布；当前由服务访问页的手动发布入口对外提供',
+                    'error' => '',
+                    'retryable' => false,
+                ]);
+            }
+            return $base + [
+                'published' => false,
+                'state' => 'process_only',
+                'label' => '未发布（只处理，不发布）',
+                'hint' => '仅处理，不发布；高级配置将发布策略改为自动发布后保存即可发布；也可在服务访问页手动发布',
+                'error' => '',
+                'retryable' => false,
+            ];
+        }
+        if ($urls === []) {
+            return array_merge($base, [
+                'status' => 'unpublished',
+                'reason' => '输出目录未通过服务访问暴露',
+                'published' => false,
+                'state' => 'no_output',
+                'label' => '未发布',
+                'hint' => '输出目录未通过服务访问暴露；高级配置改为跟随服务访问或映射根内目录后保存即可发布',
+                'error' => '',
+                'retryable' => false,
+            ]);
+        }
+        if ($mappingApplied) {
+            return array_merge($base, [
+                'status' => 'published',
+                'reason' => '',
+                'published' => true,
+                'state' => 'published',
+                'label' => '已发布',
+                'hint' => '',
+                'error' => '',
+                'retryable' => false,
+            ]);
+        }
+        if (is_array($entry) || ($successId > 0 && $successId > $failureId)) {
+            return array_merge($base, [
+                'status' => 'publishing',
+                'reason' => '',
+                'published' => false,
+                'state' => 'applying',
+                'label' => '发布中',
+                'hint' => '站点映射正在应用，稍后刷新查看；如长时间未生效可重试发布',
+                'error' => '',
+                'retryable' => true,
+            ]);
+        }
+        return array_merge($base, [
+            'status' => 'unpublished',
+            'reason' => '',
+            'published' => false,
+            'state' => 'unpublished',
+            'label' => '未发布',
+            'hint' => '保存后自动发布；也可点击“发布”重试',
+            'error' => '',
+            'retryable' => true,
+        ]);
     }
 
     /**
@@ -2609,8 +2907,18 @@ final class HttpKernel
         );
         $settings = \Streaming\Kernel\PublishSettings::resolve($registry->settings());
         $loader = new ConfigLoader();
+        $suppressedChannels = $registry->suppressedChannels();
+        // 手动入口：抑制自动入口时仍应保留手动覆盖的曝光，不能把整个频道清空。
+        $manualByChannel = [];
+        foreach ($registry->all() as $entry) {
+            if (!is_array($entry) || !empty($entry['auto_publish']) || (string)($entry['mode'] ?? '') !== 'frampp-subpath') {
+                continue;
+            }
+            $manualByChannel[(string)($entry['channel'] ?? '')][] = $entry;
+        }
         $exposure = [];
-        foreach (glob(rtrim((string)($this->config['paths']['tvlist'] ?? ''), '/\\') . '/*.tvlist') ?: [] as $file) {
+        $planChannels = [];
+        foreach (\Streaming\Kernel\ChannelName::tvlistFiles((string)($this->config['paths']['tvlist'] ?? '')) as $file) {
             $name = basename($file, '.tvlist');
             try {
                 $cfg = $loader->loadFile($file);
@@ -2618,14 +2926,78 @@ final class HttpKernel
                 continue;
             }
             $cid = $this->publishChannelId($name);
+            $planChannels[] = ['channel' => $name, 'channel_id' => $cid, 'data' => $cfg->data];
             $exposure[$name] = \Streaming\Kernel\PublishMapping::exposureForChannel($this->config, $settings, $cid, $cfg->data);
+            // 2026-12-25（QA）：手动删除自动入口后该频道不再暴露，直到保存/重试重建。
+            if (!empty($suppressedChannels[$name])
+                && strtolower(trim((string)($cfg->data['publish']['policy'] ?? 'auto'))) !== 'none') {
+                $exposure[$name]['suppressed'] = true;
+                $manuals = $manualByChannel[$name] ?? [];
+                if ($manuals === []) {
+                    $exposure[$name]['urls'] = [];
+                    $exposure[$name]['note'] = '自动发布入口已手动删除；保存频道或重试发布后重建';
+                    foreach ((array)($exposure[$name]['outputs'] ?? []) as $oi => $expOut) {
+                        if (is_array($expOut)) {
+                            $exposure[$name]['outputs'][$oi]['urls'] = [];
+                            $exposure[$name]['outputs'][$oi]['exposed'] = false;
+                        }
+                    }
+                } else {
+                    // 有手动入口：曝光改用/保留手动入口 URL，仅清理未被手动覆盖的输出。
+                    $manualUrls = [];
+                    $manualTargets = [];
+                    foreach ($manuals as $m) {
+                        $u = trim((string)($m['url'] ?? ''));
+                        $tKey = rtrim((string)($m['target'] ?? ''), '/\\');
+                        if ($u !== '') {
+                            $manualUrls[] = $u;
+                            $manualTargets[$tKey][] = $u;
+                        }
+                    }
+                    $exposure[$name]['urls'] = array_values(array_unique($manualUrls));
+                    $exposure[$name]['note'] = '自动发布入口已手动删除；当前由手动发布入口提供';
+                    foreach ((array)($exposure[$name]['outputs'] ?? []) as $oi => $expOut) {
+                        if (!is_array($expOut)) {
+                            continue;
+                        }
+                        $t = rtrim((string)($expOut['target'] ?? ''), '/\\');
+                        if (empty($manualTargets[$t])) {
+                            $exposure[$name]['outputs'][$oi]['urls'] = [];
+                            $exposure[$name]['outputs'][$oi]['exposed'] = false;
+                        } else {
+                            // 该输出由手动入口覆盖：per-output 与 service_access 都替换为手动 URL，避免显示未生效的自动 URL。
+                            $manualOutputUrls = array_values(array_unique($manualTargets[$t]));
+                            $exposure[$name]['outputs'][$oi]['urls'] = $manualOutputUrls;
+                            $exposure[$name]['outputs'][$oi]['exposed'] = true;
+                            if (is_array($exposure[$name]['outputs'][$oi]['service_access'] ?? null)) {
+                                $exposure[$name]['outputs'][$oi]['service_access']['url'] = $manualOutputUrls[0];
+                                $exposure[$name]['outputs'][$oi]['service_access']['exposed'] = true;
+                            }
+                        }
+                    }
+                }
+            }
         }
         $mappingState = $registry->mappingState();
+        $staticViews = ['enabled' => false, 'policy' => \Streaming\Kernel\PublishStaticViews::DEFAULT_POLICY, 'prefix' => $settings['defaultPath'], 'view_root' => \Streaming\Kernel\PublishStaticViews::viewRoot($this->config), 'views' => [], 'count' => 0, 'exceptions' => 0];
+        try {
+            $manualEntries = array_values(array_filter($registry->all(), static fn ($e): bool => is_array($e) && empty($e['auto_publish'])));
+            $mappingEntries = \Streaming\Kernel\PublishMapping::mappingEntries($this->config, $settings, $planChannels, $registry->all(), $suppressedChannels);
+            $staticSiteFile = (string)(\Streaming\Kernel\PublishLayout::effectivePublish($this->config)['site_fragment'] ?? '');
+            $staticPlan = \Streaming\Kernel\PublishStaticViews::plan($this->config, $settings, array_merge($manualEntries, $mappingEntries), $staticSiteFile);
+            $staticViews['enabled'] = ($staticPlan['view_root'] ?? '') !== '';
+            $staticViews['views'] = array_keys($staticPlan['views']);
+            $staticViews['count'] = count($staticPlan['views']);
+            $staticViews['exceptions'] = count($staticPlan['exceptions']);
+        } catch (\Throwable $e) {
+            $staticViews['error'] = $e->getMessage();
+        }
         return [
+            'static' => $staticViews,
             'settings' => $settings,
             'digest' => \Streaming\Kernel\PublishSettings::digest($settings),
             'hasSettings' => $registry->hasSettings(),
-            'published' => ($mappingState['applied'] ?? false) === true && ($mappingState['pending'] ?? false) !== true,
+            'published' => ($mappingState['applied'] ?? false) === true && ($mappingState['pending'] ?? false) !== true && trim((string)($mappingState['error'] ?? '')) === '',
             'mappingState' => $mappingState,
             'exposure' => $exposure,
             'tmpfs' => ['default' => \Streaming\Infrastructure\TmpfsManager::detect(['storage' => (array)($this->config['storage'] ?? [])])['default'] ?? null,
@@ -2661,8 +3033,9 @@ final class HttpKernel
                 $entry['segment'] = $targetInfo['segment'];
             }
         }
-        // T4-45：探针地址必须与真实映射一致，一律用 /live/<channel_id>/<file>，不用可读名裸拼。
+        // T4-45：探针地址必须与真实映射一致，URL 一律用 channel_id，不用可读名裸拼。
         // P1-5：旧 root-compat（/<id>/…）与 live-path（/live/<id>.m3u8）按兼容映射探针。
+        // 2026-12-25：自动发布入口使用服务访问缺省路径（如 /afc1/playlist.m3u8），已有 path/url 时按存储值探测。
         $entryMode = (string)($entry['mode'] ?? '');
         if (in_array($entryMode, ['frampp-subpath', 'root-compat', 'live-path'], true)) {
             $channelId = $this->publishChannelId($channel, (string)($entry['channel_id'] ?? ''));
@@ -2670,11 +3043,18 @@ final class HttpKernel
                 $entry['channel_id'] = $channelId;
                 $dash = strtoupper((string)($entry['kind'] ?? 'HLS')) === 'DASH';
                 $suffix = $dash ? 'manifest.mpd' : 'playlist.m3u8';
-                $base = $entryMode === 'root-compat' ? '/' . $channelId : '/live/' . $channelId;
-                $entry['path'] = $base;
-                $entry['url'] = $entryMode === 'live-path'
-                    ? '/live/' . $channelId . ($dash ? '.mpd' : '.m3u8')
-                    : $base . '/' . $suffix;
+                $storedPath = trim((string)($entry['path'] ?? ''));
+                $storedUrl = trim((string)($entry['url'] ?? ''));
+                if ($entryMode === 'frampp-subpath' && $storedPath !== '' && str_starts_with($storedPath, '/') && !str_contains($storedPath, '..')) {
+                    $entry['path'] = rtrim($storedPath, '/');
+                    $entry['url'] = $storedUrl !== '' ? $storedUrl : $entry['path'] . '/' . $suffix;
+                } else {
+                    $base = $entryMode === 'root-compat' ? '/' . $channelId : '/live/' . $channelId;
+                    $entry['path'] = $base;
+                    $entry['url'] = $entryMode === 'live-path'
+                        ? '/live/' . $channelId . ($dash ? '.mpd' : '.m3u8')
+                        : $base . '/' . $suffix;
+                }
             }
         }
         $result = $probe->probe($entry);
@@ -2684,6 +3064,19 @@ final class HttpKernel
             'invalid' => 'error',
             default => 'disabled',
         };
+        // 2026-12-25（QA）：已发布但频道默认停用尚未出流时，404 属预期（启动并产出切片后可访问），
+        // 不计为发布失败/站点异常，避免自动发布成功后服务访问页立刻报 error。
+        if ($entry['status'] === 'error'
+            && (int)($result['http_status'] ?? 0) === 404
+            && $channel !== '') {
+            $row = $this->store->getChannel($channel);
+            $desired = (string)($row['desired_state'] ?? '');
+            $observed = (string)($row['observed_state'] ?? '');
+            if ($row !== null && ($desired !== 'on' || !in_array($observed, ['RUNNING', 'DEGRADED'], true))) {
+                $entry['status'] = 'disabled';
+                $entry['note'] = '频道未启动；启动并产出切片后 URL 才可访问（非发布失败）';
+            }
+        }
         $entry['checked'] = (int)($result['probed_at'] ?? 0);
         return $entry;
     }
@@ -2911,7 +3304,7 @@ final class HttpKernel
     private function profileReferences(): array
     {
         $refs = [];
-        foreach (glob(rtrim($this->tvlistDir(), '/\\') . '/*.tvlist') ?: [] as $file) {
+        foreach (\Streaming\Kernel\ChannelName::tvlistFiles($this->tvlistDir()) as $file) {
             $channel = basename($file, '.tvlist');
             $lines = file($file, FILE_IGNORE_NEW_LINES) ?: [];
             $outputs = [];
@@ -4106,7 +4499,7 @@ final class HttpKernel
     private function safeName(string $name): string
     {
         $name = trim($name);
-        if ($name === '' || preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/', $name) !== 1) {
+        if (!\Streaming\Kernel\ChannelName::isValid($name)) {
             throw new HttpError(422, '频道名不合法');
         }
         return $name;
@@ -4119,6 +4512,9 @@ final class HttpKernel
 
     private function tvlistPath(string $name): string
     {
+        if (!\Streaming\Kernel\ChannelName::isValid($name)) {
+            throw new HttpError(422, '频道名不合法');
+        }
         return rtrim($this->tvlistDir(), '/\\') . DIRECTORY_SEPARATOR . $name . '.tvlist';
     }
 

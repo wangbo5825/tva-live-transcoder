@@ -181,7 +181,28 @@ final class RuntimeContext
         public readonly array $storage = [],
         /** T4-77：全局是否保存完整输出（log_ffmpeg_full，默认 true）。 */
         public readonly bool $logFfmpegFull = self::DEFAULT_FFMPEG_LOG_FULL,
+        /** 2026-12-28：本次规划的频道最终持久化 channel_id（follow 输出目录/URL 以此为准；空则回退名称派生）。 */
+        public readonly ?string $channelId = null,
     ) {}
+
+    /**
+     * 2026-12-28：为单频道规划设置最终 channel_id（follow 目录必须与入库 ID 一致）。
+     */
+    public function withChannelId(?string $channelId): self
+    {
+        return new self(
+            root: $this->root,
+            paths: $this->paths,
+            ffmpeg: $this->ffmpeg,
+            ffprobe: $this->ffprobe,
+            capabilities: $this->capabilities,
+            logFfmpegLevel: $this->logFfmpegLevel,
+            php: $this->php,
+            storage: $this->storage,
+            logFfmpegFull: $this->logFfmpegFull,
+            channelId: $channelId,
+        );
+    }
 
     /**
      * T4-77：按当前全局运行设置复制一份上下文（用于运行设置变更后下次运行生效）。
@@ -198,6 +219,7 @@ final class RuntimeContext
             php: $this->php,
             storage: $this->storage,
             logFfmpegFull: $full,
+            channelId: $this->channelId,
         );
     }
 }

@@ -190,7 +190,7 @@ INSTALL_DIR=/opt/streaming2026/$SUBSYSTEM
 sudo ./install/install.sh --subsystem $SUBSYSTEM --port 18100 \\
   --runtime-package /path/frampp-*.run --runtime-sha256 <hex>
 # 已装 FRAMPP 可加 --skip-runtime；只配服务不改站点加 --no-site；
-# 预演加 --dry-run（只打印命令）；只读检查加 --check（允许非 root）。
+# 预演加 --dry-run（只打印命令，不执行检查、不写入文件，也不代表安装成功）；只读检查加 --check（允许非 root）。
 # 非 root 前缀安装：--run-as <用户> --no-site（站点交管理员）。
 
 # 默认**不安装 systemd 服务**（--supervisor none）。安装结束后自己启动：

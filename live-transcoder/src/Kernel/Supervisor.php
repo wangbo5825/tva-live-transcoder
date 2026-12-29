@@ -7,6 +7,7 @@ namespace Streaming\Kernel;
 use Streaming\Contract\ChannelConfig;
 use Streaming\Contract\ProcessSpec;
 use Streaming\Contract\RestartPolicy;
+use Streaming\Contract\StopPolicy;
 use Streaming\Contract\TaskPlan;
 use Streaming\Infrastructure\ProcessBackend;
 use Streaming\Infrastructure\ProcessHandle;
@@ -22,6 +23,11 @@ final class Supervisor
         private readonly StateStore $store,
         private readonly ProcessBackend $backend,
         private readonly ?HookRunner $hooks = null,
+        /**
+         * 频道级停止（无 ProcessSpec，例如删除频道）使用的停止策略；默认 TERM 15s → KILL 5s。
+         * 测试可注入短/非致命策略验证“未停稳”分支。
+         */
+        private readonly ?StopPolicy $defaultStopPolicy = null,
     ) {}
 
     /**
@@ -404,10 +410,17 @@ final class Supervisor
                 $stopped++;
             }
         }
+        // 2026-12-24：返回仍未停止的实例（终止超时/EPERM），供删除等操作中止并提示重试。
+        $stuck = [];
+        foreach ($this->store->listTasks($name) as $task) {
+            if ($this->isTaskAlive($task)) {
+                $stuck[] = (string)($task['role'] ?? 'task') . ':' . (int)($task['pid'] ?? 0);
+            }
+        }
         if ($hooks !== []) {
             $this->runHooks($hooks, 'post_stop', $name);
         }
-        return ['spawned' => 0, 'stopped' => $stopped, 'status' => 'STOPPED'];
+        return ['spawned' => 0, 'stopped' => $stopped, 'stuck' => $stuck, 'status' => 'STOPPED'];
     }
 
     /**
@@ -633,8 +646,12 @@ final class Supervisor
         }
 
         if ($handle !== null) {
-            $policy = $spec?->stop ?? new \Streaming\Contract\StopPolicy();
-            $this->backend->stop($handle, $policy);
+            $policy = $spec?->stop ?? $this->defaultStopPolicy ?? new StopPolicy();
+            // 2026-12-24：终止超时/无权限时进程仍存活，不能标记 STOPPED 并清掉 PID；
+            // 保留句柄与任务行供重试/核对（频道删除据此提示“仍有实例未停止，配置已保留”）。
+            if (!$this->backend->stop($handle, $policy)) {
+                return false;
+            }
             unset($this->handles[$taskId]);
         }
 

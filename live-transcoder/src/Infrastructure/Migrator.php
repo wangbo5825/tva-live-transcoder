@@ -196,6 +196,25 @@ CREATE TABLE IF NOT EXISTS incident_logs (
     created_at      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_incident_channel ON incident_logs(channel, created_at);
+CREATE TABLE IF NOT EXISTS host_metrics_samples (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    at              INTEGER NOT NULL,
+    cpu_pct         REAL,
+    mem_pct         REAL,
+    mem_used_bytes  INTEGER,
+    mem_total_bytes INTEGER,
+    disk_pct        REAL,
+    net_rx_bps      REAL,
+    net_tx_bps      REAL,
+    net_link_pct    REAL,
+    net_link_available INTEGER,
+    gpu_pct         REAL,
+    gpu_mem_used_mb REAL,
+    gpu_mem_total_mb REAL,
+    gpu_available   INTEGER,
+    extra           TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_host_metrics_samples_at ON host_metrics_samples(at);
 SQL);
         $this->ensureTaskColumns($pdo);
         $this->ensureTaskRunColumns($pdo);

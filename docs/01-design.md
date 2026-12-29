@@ -470,7 +470,7 @@ legacy 别名 `hls/timeshift/streampush` 映射到 `transcode` 的不同默认�
 #### 2.6.2 极简模式（插件类型 `hls`）
 
 - 第一步选 `hls`（legacy）时进入极简向导：**一路输入、一种编码参数、一个 HLS 输出**。
-- 输出目标按「服务访问」路径自动生成（`/live/<id>` 或独立端口根目录）；切片时长/列表长度用默认（2s / 6），不要求用户填。
+- 输出目标按「服务访问」路径自动生成（`/live/<id>` 或独立端口根目录）；切片时长/列表长度用默认（10s / 6），不要求用户填；**已有频道/用户显式设置的 segment 保持不变、优先生效，默认值仅用于未显式设置时**（2026-12-24 默认切片改为 10s：已实现（代码+单测）；真实运行/浏览器未验证）。
 - 输入只保留 URL/协议与必要参数；多输入、多输出、ABR、协议高级参数隐藏。
 - 极简模式生成的仍是标准 tvlist（`#type hls`，映射到 transcode）；切到“高级模式”可继续用完整向导编辑，不丢配置。
 - 极简模式不是新插件，只是同一插件的字段裁剪；计划、预检、运行时行为与完整模式一致。
@@ -479,7 +479,7 @@ legacy 别名 `hls/timeshift/streampush` 映射到 `transcode` 的不同默认�
 
 **1. 界面模式**：提供 **简单模式（默认）** 与 **高级模式**，只影响界面呈现，不改变后端、配置、校验与运行行为；可随时切换、不丢配置；切换偏好由浏览器记住（可设默认）。
 
-- 简单模式：列表只显示基础列（频道名/ID、状态、质量徽标、输入摘要、最近更新、缓存大小、操作）；新建/编辑只暴露 5 项（2.6.4）；详情只显示「服务基本视图」（下表）与常用操作。
+- 简单模式：列表只显示基础列（频道名/ID、状态、质量徽标、输入摘要、最近更新、缓存大小、操作）；新建/编辑只暴露 5 项（2.6.4）；详情只显示「服务基本视图」（下表）与常用操作。列表行操作最多 3 个可见按钮（运行中/期望启用：停止、重启、详情；出现「重试」且覆盖重启时：停止、重试、详情，不显示重启；已停止：启动、详情；「详情」始终可见）；**编辑只在详情页**，**删除只在详情头部且简单/高级模式均显示**，列表行不放编辑/删除（2026-12-24 已实现（代码+单测）；真实运行/浏览器未验证；删除确认流程见 03 §5.4）。
 - 高级模式：原完整列（类型/输出协议/码率/CPU/内存/重启次数/运行时长/最近事件/批量操作）、完整步骤式表单与原 11 个标签页全部可见（规划新增「进程」「运行输出」tab 后为 13 个，见 §3.7/§3.17）；详情「概览」= 服务基本视图 + 原概览内容。
 - 简单模式不删除高级/诊断能力：原标签页收进「高级信息（运行输出 / 配置 / 输入源 / 转码 / 输出 / 运行实例 / 日志 / 预览 / 事件 / 健康 / 质量）」；**运行输出 T4-77/T4-78/T4-79 已实现并经真实站点验收（T4-79 已验证（真实站点，W109，2026-12-20，`b47f17d`））**，简单模式经「高级信息」/异常状态链接进入「运行输出」与原日志/运行实例页。
 
@@ -505,13 +505,15 @@ legacy 别名 `hls/timeshift/streampush` 映射到 `transcode` 的不同默认�
 
 #### 2.6.4 快速配置与高级配置（重新设计，已发布（0.7.0），`a245f77`；T4-85~T4-86）
 
-- 新建频道默认走**快速配置**：仅 5 项——**频道名**、**频道 ID**（自动生成/手填/重新生成，创建后不可变）、**输入地址**（一个主源 URL，自动识别协议）、**编码配置**（默认单码率 CPU HLS 或已有编码参数）、**描述**（可选，≤200 字）。其余字段由服务端补默认值生成完整配置，仍落标准 tvlist。
-- **快速配置补全的默认值**：插件 `transcode`；1 个 HLS 主输出（编码参数=所选/默认；**输出存储按 T4-81 内存盘优先，B 批已实现（`2fef0f9`）：有推荐 tmpfs 时 memory，配额 `min(1GiB, 可用×50%)`（下限 `min(16MiB, 可用×80%)`）、`storage.maxAge 10m`、`deleteThreshold 1`；无 tmpfs 或 `storageMode:"disk"` 时磁盘 `<media>/hls/<channelId>`、`deleteThreshold 3`；**C 批 T4-87 起默认输出目录跟随服务访问缺省根（`publish.root=auto` 时即上述内存优先/磁盘默认；`publish.root` 显式内存盘或其他目录时输出落在该根下 `<channelId>/`），以服务访问设置优先**；切片 2s、列表 6、`hls.initTime` 1s）；`enabled=false`（默认停用）；不自动发布（未发布，发布后生效）；预览图/质量检查/定期重启/钩子/源池/多输入/访问策略均默认关/空。
-- **同一校验链路**：快速创建与高级配置共用 Schema 校验、plan dry-run、预检与原子保存（不绕过校验、不直写 tvlist）；预检 fatal 不创建并提示进入高级配置；成功返回频道摘要（`channel_id`、`description`、`digest`）。
+- 新建频道默认走**快速配置**：仅 5 项——**频道名**、**描述**（置于频道名下方）、**频道 ID**（自动生成/手填/重新生成，创建后不可变）、**输入地址**（一个主源 URL，自动识别协议）、**编码配置**（默认单码率 CPU HLS 或已有编码参数）。其余字段由服务端补默认值生成完整配置，仍落标准 tvlist。
+- **快速配置补全的默认值**：插件 `transcode`；1 个 HLS 主输出（编码参数=所选/默认；**输出存储按 T4-81 内存盘优先，B 批已实现（`2fef0f9`）：有推荐 tmpfs 时 memory，配额 `min(1GiB, 可用×50%)`（下限 `min(16MiB, 可用×80%)`）、`storage.maxAge 10m`、`deleteThreshold 1`；无 tmpfs 或 `storageMode:"disk"` 时磁盘 `<media>/hls/<channelId>`、`deleteThreshold 3`；**C 批 T4-87 起默认输出目录跟随服务访问缺省根（`publish.root=auto` 时即上述内存优先/磁盘默认；`publish.root` 显式内存盘或其他目录时输出落在该根下 `<channelId>/`），以服务访问设置优先**；切片 10s、列表 6、`hls.initTime` 1s；**2026-12-24 默认切片改为 10s：已实现（代码+单测）；真实运行/浏览器未验证；已有频道/用户显式配置保持不变，默认值仅用于未显式设置时**）；`enabled=true`（**新建频道默认启用并自动启动**；2026-12-28 用户要求；实现中/未验证；高级配置可显式停用，显式停用则不自动启动）；**默认自动发布**（`publish.policy=auto`：保存成功后自动创建该频道的发布入口并应用映射；简单/快速创建不显示发布路径与策略，默认跟随服务访问缺省设置；高级模式可改为「仅处理，不发布」；2026-12-25 用户要求；实现中/未验证）；预览图/质量检查/定期重启/钩子/源池/多输入/访问策略均默认关/空。
+- **新建频道默认启用并自动启动（2026-12-28 用户要求；实现中/未验证）**：简单/快速配置与高级配置新建默认 `#enabled true`；保存成功后自动将 `desired_state` 置为 `on` 并经 reconcile 拉起任务，无需用户再手动点「启动」或「重启」。**例外**：高级配置中用户显式选择「停用」（或原始 tvlist 显式 `#enabled false`）时仅创建、不自动启动；简单模式不提供启用/停用选项，创建即启用并自动启动。**已有频道不被默认值覆盖**：编辑/保存已有频道不改变其 `#enabled`/`desired_state`，管理员手工「停止」后的停用意图不能被后续编辑、保存或自动 reconcile 改回运行；自动启动仅在新建保存成功时触发一次，之后由用户启停操作控制。**失败与顺序**：保存成功后「自动发布」与「自动启动」作为两个独立步骤（建议先自动发布映射，再触发启动/reconcile），两者互不阻塞；任一失败**不回滚已保存配置**，创建成功页/接口分别显示发布状态与启动状态（启动中/运行中/启动失败及原因+「重试启动」），不静默失败；预检 fatal 仍按既有规则不创建。Legacy 兼容页新增模板同步默认启用并自动启动；频道生成工具草稿仍默认停用（非新建频道自动启动流程）。
+- **默认流程（2026-12-28 用户确认；实现中/未验证）**：简单模式新建频道 = **自动启用并启动 + 自动发布 + 默认流访问放行**（全局流访问控制 allow 为空=全部允许、屏蔽优先）+ 默认静态根即时生效；创建后无需手动启动、发布或点「应用发布」。**取消发布（`publish.policy=none`/只处理不发布）与按频道访问限制属于高级模式/高级配置例外**，简单模式不显示这些高级项。
+- **同一校验链路**：快速创建与高级配置共用 Schema 校验、plan dry-run、预检与原子保存（不绕过校验、不直写 tvlist）；预检 fatal 不创建并提示进入高级配置；成功返回频道摘要（`channel_id`、`description`、`digest`）。**2026-12-28**：创建响应同时带启动结果（`start: {state, reason}`）与发布结果。
 - **高级配置**：原完整步骤式表单保留为高级配置；从快速配置「展开高级配置」带入已填 5 项。编辑时详情顶部快速修改只作用于基础字段（输入地址/编码配置/描述；频道名与 ID 不可改），**不重置高级配置**；改地址/编码配置触发滚动重启，改描述不触发。
-- **描述字段**：新增 `#description`（可选，≤200 字，仅展示与备注），不参与计划与配置摘要判定（变更不触发重启）；随频道详情/列表返回，不进入其它正式页面文案。
+- **描述字段**：新增 `#description`（可选，≤200 字，仅展示与备注），不参与计划与配置摘要判定（变更不触发重启）；随频道详情/列表返回；**新建/编辑表单与频道详情头部均显示在频道名正下方**（详情中不在元信息行重复），不进入其它正式页面文案（2026-12-24 用户要求调整位置：已实现（代码+单测）；真实运行/浏览器未验证）。
 - **兼容**：原「插件类型 `hls` 的极简模式」仅作高级配置内的兼容入口；已有频道/旧 tvlist 不改动；新建默认入口改为快速配置。
-- **API（已发布（0.7.0），`a245f77`）**：`POST /api/v1/channels` 支持快速载荷（`name` 必填；`channel_id?`、`inputs[0].url`、`profile?`、`description?`，其余省略取默认）；`PATCH /api/v1/channels/{name}/basic`（`inputUrl`/`profile`/`description` + `if_digest`，只更新基础字段、其余原样保留，返回新 `digest`）；`GET /api/v1/channels/{name}`、`/api/v1/channels` 返回 `description`。
+- **API（已发布（0.7.0），`a245f77`）**：`POST /api/v1/channels` 支持快速载荷（`name` 必填；`channel_id?`、`inputs[0].url`、`profile?`、`description?`，其余省略取默认）；`PATCH /api/v1/channels/{name}/basic`（`inputUrl`/`profile`/`description` + `if_digest`，只更新基础字段、其余原样保留，返回新 `digest`）；`GET /api/v1/channels/{name}`、`/api/v1/channels` 返回 `description`。**2026-12-25（实现中/未验证）**：新建/编辑保存响应附 `publish: {policy, status, url, reason}` 发布结果，发布失败不回滚频道配置；重试发布复用服务访问 apply/发布接口。
 
 ### 2.7 ffmpeg 能力模型与多输出
 
@@ -1031,15 +1033,60 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 | `publish.defaultPath`（缺省路径） | `/` | 缺省前缀：`/` 时频道 `abc` → `/abc/playlist.m3u8`（根目录 URL）；设为 `/live` → `/live/abc/playlist.m3u8`。以 `/` 开头，段仅 `[a-z0-9_-]`（可多段），不含 `..`，首段不得为保留名（`admin/api/assets/legacy`）；空视为 `/`；规范化去尾斜杠 |
 | `publish.root` / `publish.storage`（缺省路径的存储根） | `auto`（跟随各频道/输出存储默认根：**内存盘优先** `<挂载点>/<serviceRoot>/`，否则磁盘 `<paths.media>/hls`；T4-80/81 已实现（B 批 `2fef0f9`）） | `auto`：按频道目录生成站点映射，同前缀下各频道可来自不同根；或显式设为内存文件系统目录（如 `/dev/shm/streaming2026/live-transcoder`）、磁盘目录或自定义绝对目录作为该前缀下所有频道的根。须绝对路径、可写、无 `..`/symlink 逃逸；内存盘目录须经 T4-80 探测校验并按内存输出规则保护/清理（1s 热检查、15s 兜底清理、配额与 `PAUSED`） |
 | `publish.aliases[]`（额外前缀） | `[]` | 为缺省根或另一个根（`auto`/内存盘目录/磁盘目录）增加前缀，如 `{prefix:"/live", root:auto}` → `/abc/playlist.m3u8` 与 `/live/abc/playlist.m3u8` 同时可访问（按频道输出目录所属 root 生成映射）；前缀规则同缺省路径；重复/重叠/保留名冲突/不安全路径保存 422 |
-| `publish.port`（可选专用流端口） | `0`（不启用） | 非 0（1024–65535，不得与管理端口 18100 冲突，也不得与旧 `dedicated-port` entry 端口冲突）时生成/管理只提供流的独立站点片段，拒绝 `/admin*`；`publish.stream_site_fragment` 可覆盖片段路径；0 时移除片段；沿用 validate→restart→selftest→rollback。旧 `publish.mode=dedicated-port` 旧 entry 保留、**不自动转成新 `publish.port`** |
+| 固定服务端口（缺省，服务访问不配置） | **18100（HTTP）/ 18443（HTTPS）** | 两个端口均作为管理端口，提供同一套站点（管理界面、API、静态资源、流发布路径）；**取消独立流端口配置（原 `publish.port` 废弃）**；端口变更属部署配置，不在服务访问页管理 |
 
 - **URL 规则**：HLS 单码率 `<前缀>/<id>/playlist.m3u8`；HLS ABR `<前缀>/<id>/master.m3u8`；DASH `<前缀>/<id>/manifest.mpd`；一律使用 `channel_id`（不得用频道名）。每个前缀生成同样形态的 URL。示例（id=`abc`）：缺省 `/` → `/abc/playlist.m3u8`；再加 `/live` 前缀 → `/live/abc/playlist.m3u8`。
 - **频道输出目录与高级覆盖（2026-12-18 补充）**：**新频道（快速配置/默认高级配置）的 HLS/DASH 输出目录默认跟随服务访问的缺省路径存储根**，即 `<缺省根>/<channel_id>/`；`publish.root=auto` 时按 B 批存储默认根（内存盘优先 `<mount>/<serviceRoot>/`，否则磁盘 `<paths.media>/hls`）；**`publish.root` 显式为内存文件系统目录或其他目录时，默认输出也跟随该根**（类型由根决定：tmpfs=内存盘，其他目录=磁盘/自定义目录；快速配置不询问路径，在高级配置/详情显示“跟随服务访问”和解析后的目录类型）。默认输出不是写死的 `media/hls`；服务访问缺省根调整时，跟随默认的频道随之解析（受影响列表列出），自定义目录保持不变。
 - **高级配置/编辑的目录归属与类型提示**：频道高级配置可选择「跟随服务访问（默认）」或指定其他输出目录（`outputs[].target`/`outputs[].storage.root`）。服务端对每个输出解析并返回：`followsServiceAccess`（是否跟随默认）、是否落在某个服务访问根下、匹配的前缀/根（缺省路径或额外前缀）、根类型（`memory` 内存盘 / `disk` 磁盘 / `custom` 其他自定义目录）、是否暴露及访问 URL。UI 在路径下方显示状态标签：**「服务访问子目录 · 缺省路径 /（内存盘）」/「服务访问子目录 · 额外前缀 /live（磁盘）」**，或**「自定义目录（用户管理）：不在服务访问根下，不通过服务访问提供」**；修改路径时实时校验（非法/保留/符号链接逃逸 422）。不在任何映射根下的自定义目录由用户自行管理（不生成 URL、不暴露；不随服务访问默认根调整而移动）。落在映射根下的自定义目录按对应前缀暴露；若服务访问根调整导致其落入/离开映射范围，保存前受影响列表会列出。
-- **修改影响**：修改缺省路径、存储根或额外前缀会改变受影响频道的 URL 与映射；保存前二次确认并列出受影响频道/输出与新旧 URL；应用走 validate → apply → 探针，失败回滚。未发布入口仍返回 404（属未发布预期，0.6.1 语义不变）。
+- **修改影响**：修改缺省路径、存储根或额外前缀会改变受影响频道的 URL 与映射；保存前二次确认并列出受影响频道/输出与新旧 URL；应用走 validate → apply → 探针，失败回滚。仍处于未发布状态的入口返回 404（策略为「仅处理，不发布」或尚未发布，属未发布预期、不计异常；自动发布成功的入口应用后应可访问，URL 实际可访问还要求频道已启动并产出切片）。
 - **兼容（0.6.2 及更早）**：旧 `publish.mode`：`root-compat` ≡ 缺省路径 `/`；`dedicated-port` ≡ 同一映射 + 独立流端口；`none` ≡ 不设映射；旧 `live-path` 的 `/live/<id>.m3u8` 与 `/live/<id>/` 保留兼容别名，新配置统一 `<前缀>/<id>/playlist.m3u8`（`/live/<id>/playlist.m3u8` 按新规则）；旧 `outputs[].publish.storage.*` 仅兼容读取；旧配置升级不改写，默认按 `/` 映射读；旧 `publish.mode=dedicated-port` 只保留旧 entry，**不自动转成新 `publish.port`**。
-- **API（已验证（真实站点，W105，2026-12-20，`bd4481e`））**：`GET /api/v1/publish/settings`（返回 `defaultPath`、`root`、`storage`、`aliases[]`、`port`，可带 `?channelId=abc` 返回各前缀示例 URL）、`PUT /api/v1/publish/settings`（校验/规范化；`preview:true` 预演；带 `if_digest`；返回受影响频道与新旧 URL）、`POST /api/v1/publish/apply`（应用并发布映射）、`POST /api/v1/publish/path-check`（follow/custom 目录实时校验与归属解析）；发布/应用/探针接口覆盖多前缀。频道详情/输出接口（`GET /api/v1/channels/{name}`）返回每个输出的目录归属解析：`service_access: {followsDefault, inServiceRoot, prefix, root, rootType: memory|disk|custom, exposed, url?, effectiveMaxBytes, derivedMaxBytes}`，供高级配置/详情显示“是否服务访问子目录及类型”；`PUT publish/settings` 受影响列表带 `changeKind: follow|custom` 区分“跟随默认（随根变化）”与“自定义目录（仅重新判定是否落在映射根下）”。
+- **API（已验证（真实站点，W105，2026-12-20，`bd4481e`））**：`GET /api/v1/publish/settings`（返回 `defaultPath`、`root`、`storage`、`aliases[]`、`port`，可带 `?channelId=abc` 返回各前缀示例 URL）、`PUT /api/v1/publish/settings`（校验/规范化；`preview:true` 预演；带 `if_digest`；返回受影响频道与新旧 URL）、`POST /api/v1/publish/apply`（应用并发布映射）、`POST /api/v1/publish/path-check`（follow/custom 目录实时校验与归属解析）；发布/应用/探针接口覆盖多前缀。频道详情/输出接口（`GET /api/v1/channels/{name}`）返回每个输出的目录归属解析：`service_access: {followsDefault, inServiceRoot, prefix, root, rootType: memory|disk|custom, exposed, url?, effectiveMaxBytes, derivedMaxBytes}`，供高级配置/详情显示“是否服务访问子目录及类型”；**2026-12-25 追加（实现中/未验证）**：频道详情/列表返回 `publish: {policy, status, url?, reason?, entryId?}`（`policy=auto|none`、`status=published|unpublished|error|publishing`）；新建/编辑保存响应带发布结果，重试发布复用服务访问已有 apply/发布接口。`PUT publish/settings` 受影响列表带 `changeKind: follow|custom` 区分“跟随默认（随根变化）”与“自定义目录（仅重新判定是否落在映射根下）”。
 - **实现补充（已验证（真实站点，W105，2026-12-20，`bd4481e`）；提交 `b373412`/`6726dbf`/`d6814de`/`a67586a`/`bd4481e`）**：输出 `pathMode=follow|custom`（follow 时由服务端按 publish 设置推导目录，快速创建写 follow 不写死 path/storage；旧频道无 pathMode 不迁移）；快速配置/默认高级配置的输出默认跟随服务访问缺省根；follow 输出解析为内存盘且未显式配置 `storage.maxBytes` 时按 `min(1GiB, 挂载可用×50%)`（下限 `min(16MiB, 可用×80%)`）**运行时派生默认配额**（不写回 tvlist；显式配额优先；显式 0 或非法仍 422；custom 内存输出仍要求显式配额）；`service_access` 增加 `effectiveMaxBytes/derivedMaxBytes`；`storageMode:"disk"` 回退为 custom 目录；旧频道 `/live` 兼容不变。发布状态通过 `mapping_state` 区分已保存未应用/已应用未发布/已发布；未发布 404 不计 error；新映射入口访问策略默认 `intranet`，同频道/同目录的旧 entry 沿用其 access/allow/deny（本轮不新增访问策略编辑 UI）；旧 per-entry 发布不更新 `mapping_state`；`service_access` 只覆盖 HLS/DASH 输出。**W105（2026-12-20，干净 worktree `bd4481e` + 独立真实 FrankenPHP 站点 18791/18792）已通过真实站点验收（含 R1/R2/R3/P1-4a/P1-4b/P1-5/P2-6 复测与页面走查），T4-88/T4-98 可标已验证（真实站点，W105）；T4-79 浏览器点击走查 W109 已通过（`b47f17d`）。**
+
+**频道级发布策略与自动发布（2026-12-25 用户要求；实现中/未验证）**
+
+- **频道级字段**：`publish.policy`（`auto` 默认 / `none` 仅处理，不发布）。`auto`：频道保存后自动创建/更新该频道的发布入口并应用站点映射；`none`：不自动创建/应用发布映射（此前由自动发布创建的入口在切换为 `none` 时移除/停用并应用；显式在服务访问页手动发布仍可）。缺省值（字段缺失）按 `auto` 解析。
+- **单一管理面**：发布入口仍统一存放在服务访问（`config/publish.json` 的 entries）并由「服务访问」页管理，不另建频道级映射存储；自动发布只是由频道新增/编辑/删除触发的自动创建、更新、移除与 apply。自动创建的入口在服务访问页可见，标「自动发布」来源（手动创建的标「手动」），可查看、重新发布或手动删除（手动删除后，若策略仍为 `auto`，下次保存涉及发布路径/输出时会按策略重建）。
+- **默认发布路径**：取服务访问缺省设置（`publish.defaultPath`、`publish.root`，默认 `/` + `auto`）；新建频道输出目录默认 `pathMode=follow`，URL 为 `<前缀>/<channel_id>/playlist.m3u8`（ABR `master.m3u8`、DASH `manifest.mpd`）。简单/快速创建不显示发布路径、输出目录、发布策略等高级项。
+- **新建频道（两种模式）**：先按原流程保存频道配置（原子写盘；新建默认启用并按 §2.6.4 自动启动，高级配置显式停用除外），保存成功后若策略为 `auto` 且输出为可发布的 HLS/DASH 且位于服务访问根内，自动创建/更新发布入口；**默认组（默认前缀/根/访问策略）只更新视图链接（不 reload）**，例外组走 validate→apply→探针（见「默认发布静态根映射」）。**发布与启动均为独立步骤**：建议先自动发布映射、再触发启动/reconcile，任一失败不回滚配置、不阻塞另一项；**发布失败**时频道保留、发布状态标未发布/发布失败并给原因与「重试发布」，不得静默失败或自动改成 `none`；**启动失败**时保留已保存的启用配置并显示启动失败原因与「重试启动」（见 §2.6.4）。成功页/接口返回发布结果（`policy/status/url/reason`）与启动结果（`state/reason`）。简单模式不显示发布路径/策略，默认 `auto`+`follow`；高级模式可改输出路径（`follow`/`custom`）与策略（默认 `auto`，可显式选「仅处理，不发布」）。
+- **「仅处理，不发布」（`policy=none`）**：不创建/不应用发布映射；页面（详情头部、基本视图、创建成功页）明确显示「未发布（仅处理，不发布）」，并给后续路径：在高级配置把策略改为「自动发布」并保存，或到服务访问页手动发布。未发布 404 属预期、不计运行异常。
+- **编辑已有频道**：策略为 `auto` 且本次改动涉及发布输入（输出目录 `follow`/`custom`、输出启用状态、HLS/DASH 输出增删/类型、映射缺省路径/存储根变更）时，自动重新创建/更新入口：默认组只更新视图（不 reload），涉及例外/全局设置时 apply/reload；仅改描述/日志等不影响发布则不动作。策略为 `none` 时不自动动映射（切换为 `none` 时移除此前自动创建的入口并应用）。存量频道升级不批量补发布；缺省按 `auto` 解析，首次保存涉及发布路径/输出或切换为 `auto` 时按 `auto` 处理。
+- **删除频道**：移除该频道发布入口；**默认组立即移除视图链接（不 reload，旧地址即时不可访问）**，例外组移除入口并重新应用；删除确认对话框列明「将移除该频道的发布入口/访问地址」。清理/应用失败时配置仍归档，服务访问页显示残留入口/视图并给原因与重试；磁盘/自定义输出目录仍不自动删除（2026-12-25 变更，相对 2026-12-24 行为）。
+- **状态语义**：`published` 已发布（默认组视图链接已更新/例外入口已应用，探针通过；URL 可访问还要求频道已启动并产出切片）；`unpublished` 未发布（策略 `none` 或尚未发布，404 属预期，不计运行异常）；`error` 发布失败（给原因与重试，不冒充已发布）；`publishing` 发布中（短暂状态）。详情/列表/服务访问页均按真实状态展示；**默认组入口发布/取消/删除即时生效，不进入待应用；例外/全局设置变更仍显示保存→应用状态**（见「默认发布静态根映射」）。
+- **接口**：频道详情/列表返回 `publish: {policy, status, url?, reason?, entryId?}`；新建/编辑保存响应带发布结果；**2026-12-28**：新建响应同时带 `start: {state, reason}` 启动结果（见 §2.6.4）；「重试发布」复用服务访问已有 apply/发布接口（不新增独立映射存储）。
+
+**访问协议与访问控制（2026-12-28 用户要求；实现中/未验证）**
+
+- **固定双管理端口**：缺省固定 **18100（HTTP）** 与 **18443（HTTPS）**，两端口均作为管理端口，提供同一套站点：管理界面、API、静态资源、流发布路径（18443 的 `/admin`、`/admin/api`、`/assets` 不再 404，受管理访问控制与登录鉴权）。**取消独立流端口配置**（原 `publish.port` 废弃；旧专用流端口片段升级时移除）；端口变更属部署配置，不在服务访问页管理。服务器仅管理员自行维护证书：默认随安装提供一份本地自签证书保证 18443 可用，管理员可在主机/站点配置替换为正式证书并重启站点。
+- **协议选择 `publish.protocol`**（仅作用于流访问路径；管理界面/API/静态资源在两个端口都可用，不受流协议限制）：
+  - `both`（默认）：HTTP（18100）与 HTTPS（18443）上的流路径都可访问。
+  - `http`：仅 HTTP 流可访问；HTTPS 端口上的流路径返回 **403**（不跳转；管理界面/API/静态资源仍可用）。
+  - `https`：仅 HTTPS 流可访问；HTTP 端口上的流路径返回 **403**（不跳转；管理界面/API/静态资源仍可用）。
+  - 旧值移除/兼容：原 `allow/redirect/https_only` 不再作为有效配置；读取旧配置时映射 `allow→both`、`https_only→https`、`redirect→https`（旧 HTTP→HTTPS 308 跳转语义取消），PUT/UI 只接受 `http|https|both`；错误码 `publish.protocol.invalid`。内容展示按协议给出 HTTP/HTTPS URL（`both` 两者都展示）。
+- **访问控制（两类全局 IP 列表）**：服务访问设置新增 `publish.access.stream`（流访问控制）与 `publish.access.admin`（管理访问控制），结构均为 `{allow:[], deny:[]}`，元素为单个 IP 或 CIDR（IPv4/IPv6 规范化校验）：
+  - **流访问控制**：作用于流发布路径（默认静态根与例外入口；18100/18443 两个端口的流路径）；**不作用于**管理界面/API/静态资源。
+  - **管理访问控制**：作用于管理界面、管理 API、静态资源（`/admin*`、`/admin/api*`、`/assets*` 等，18100/18443 两个端口）；**不作用于**流路径。
+  - **默认语义（按用户口径，标注待确认）**：允许列表为空 = 全部允许，只受屏蔽列表限制；允许列表非空 = 仅允许列表内来源；**屏蔽列表优先**（同时命中 allow 与 deny 时拒绝）。两类列表相互独立：管理被拒不影响流策略判断，流被拒不影响管理访问。页面显示当前生效条目、来源判断与命中策略。
+  - **首期粒度**：流访问控制默认**全局一套**，不新增每频道编辑入口；历史入口的 `intranet/custom` 等非 public 访问策略作为兼容例外保留（走受管片段/既有策略），升级时**不得因全局允许列表为空而放宽为公开访问**；是否把例外统一并入全局列表待用户确认。管理访问控制同样全局一套；升级前已生效的管理访问策略保留为例外/迁移项，不因默认 allow 空=全部允许而意外放宽（新装按默认规则）。
+- **健康/本机与自测**：`/health` 探活接口及**本机回环来源（127.0.0.1/::1）**的管理/自测请求不受两类访问列表拦截（始终允许，供本机健康检查、自测与救援）；管理 API 其它接口仍要求登录/Token。外部 spug 等探活需按管理/流访问列表放行（或使用不受限的 `/health`）；访问控制使用直连来源 IP，不信任未配置的 `X-Forwarded-For`（如未来经上游反代需显式可信代理配置，当前不实现）。
+- **规则应用/回滚/审计**：协议、访问列表、缺省路径/根/别名、默认静态根等全局设置保存后走 validate→reload/规则生效→自测（HTTP/HTTPS 两个端口）→失败回滚旧片段/旧规则；`caddy-access` 不可用时用受管片段生成等价 `remote_ip` allow/deny，仍不可用则拒绝应用并明确报错，不假装生效。默认发布频道增删/发布/取消只更新静态视图，不改配置、不 reload（见「默认发布静态根映射」）。审计记录策略域、列表变更摘要、操作者与时间。
+- **证书边界**：服务访问**不管理证书**——移除 `publish.tls`、证书模式（内部/公网自动/已有）、域名/邮箱/证书私钥路径/HSTS/`tls-check` 等配置与界面；管理员自行管理证书（替换默认自签证书或站点 TLS 配置），页面/API/日志/诊断不回显私钥，不提供证书申请/校验操作。证书问题由部署运维处理。
+- **接口/错误码**：`GET/PUT /api/v1/publish/settings` 返回/接受 `protocol` 与 `access.stream`/`access.admin`（`allow/deny`）；入口返回 `serving`（view/exception）与访问策略来源（global/exception）；`POST /api/v1/publish/apply` 应用全局设置/规则/例外；默认频道视图更新不调用 apply。校验错误：`publish.protocol.invalid`、`publish.access.invalid`/`publish.access.cidr_invalid`；应用失败 `publish.access.apply_failed`（回滚旧片段/规则）；**不再有 tls/acme/cert 相关接口、字段与错误码**。
+- **兼容/部署**：旧 `publish.tls`、`publish.tls-check`、`publish.port`、旧协议值、证书三模式及其 UI/错误码统一移除/忽略；18100/18443 固定站点与静态根由安装/升级一次性生成；8080/8081 站点不受影响。证书替换、端口修改、firewalld/云安全组由运维负责。
+
+**默认发布静态根映射（2026-12-28 用户要求；实现中/未验证）**
+
+- **目标与背景**：当前每个默认频道发布入口都会生成一条 `handle_path /<channel_id>/*` 映射及访问策略块；每新增/删除/修改一个频道都要重写站点片段并 reload FrankenPHP，影响全站。改为：**默认路径/默认发布根的频道由 Caddy 固定静态映射一个稳定「发布视图根」**，URL `<defaultPrefix>/<channel_id>/<file>` 按路径自动命中，增删频道、启停、发布/取消发布只更新视图（符号链接）和状态，**不重写站点片段、不 reload**。仅全局设置与例外入口仍走受管片段。
+- **视图根（推荐机制）**：`publish.viewRoot`（可选，默认 `<prefix>/var/state/publish-view`）为运行用户维护的目录；每个符合默认条件的频道在目录内存在一个指向实际输出目录的符号链接：`<viewRoot>/<channel_id> -> <实际默认输出目录>`（follow 内存输出如 `/dev/shm/streaming2026/live-transcoder/<channel_id>`，磁盘默认根同理）。Caddy 站点固定用 `handle_path <defaultPrefix>/* { root * <viewRoot>; file_server }`（关闭目录浏览）提供文件。**不直接把 root 指向 `/dev/shm/...` 物理根**：物理根会暴露所有存在目录的频道（含 `publish.policy=none`、手动抑制、未发布频道）；视图根是发布白名单，只有生效发布且符合默认条件的频道才有链接；目录清空/停止时链接可保持，文件缺失自然 404，启动重新生成后自动可访问。
+- **视图管理频道条件（默认根组）**：发布入口使用默认 `publish.defaultPath`、默认发布根/`pathMode=follow`（不含自定义输出目录）、无额外别名/旧 `live-path` 兼容地址、**使用全局流访问控制（无 per-entry 例外）**，且发布状态为生效发布（非 `publish.policy=none`、非 `auto_suppressed`/手动抑制、非错误/未发布）。满足者标记 `serving=view`：不生成每入口 `handle_path`/访问块，只建视图链接与元数据；其余一律为**例外**（自定义输出路径/根、额外前缀/别名、旧 live-path、历史 per-entry intranet/custom 等），仍走受管片段并需应用/重载。旧 `publish.port` 已取消，不再有专用流端口；18100/18443 两端口共用同一视图根。
+- **固定配置与访问控制**：默认静态根的路由/访问控制只在全局设置变更时生成一次并重载：
+  - 路由顺序：管理面显式路由（`/admin`、`/admin/api`、`/assets` 等）与例外入口块放在静态根 **之前**；静态根仅匹配 `<defaultPrefix>/<channel_id>/<file>`（`channel_id` 为合法 ID、排除保留名），禁止吞掉管理/API/静态资源路径；`defaultPrefix=/` 时同样适用。
+  - 访问控制：静态根应用**全局流访问控制** `publish.access.stream`（allow/deny，默认 allow 空=全部允许，待确认）；例外入口在自身受管块内使用历史/例外访问策略并置于静态根之前；不得因全局允许列表为空把历史 intranet/custom 例外放宽为公开；默认策略与例外策略由同一访问策略评估逻辑生成，不得绕过；管理访问控制 `publish.access.admin` 作用于管理界面/API/静态资源，不影响流访问；HTTP 18100 与 HTTPS 18443 两端口使用同一视图根和相同流访问策略（协议只决定流是否在对应端口提供，管理/API 两端口均可用）；`/health` 与本机回环按上述豁免。
+  - 例外入口若与默认组同路径冲突，例外优先且该频道不创建视图链接；改为默认组或从默认组改为例外时需一次性更新例外片段并应用/重载（此后默认频道常规变更不再重载）。
+- **视图更新/清理（无 reload）**：发布、取消发布、策略 `auto↔none`、手动抑制、删除频道时，原子创建/替换/删除 `<viewRoot>/<channel_id>` 符号链接（临时链接+rename 或 unlink）；目标目录必须在允许的默认发布根内、只使用最终 `channel_id`、校验符号链接/路径穿越、禁止跨频道/根外目标。删除/取消发布/`none`/抑制后立即移除视图，旧 URL 立即不可访问；启动/停止不重写片段（视图指向稳定输出目录，停止清空/启动重建由文件自然反映）。视图写失败只记该频道发布状态 `error` 与原因可重试，不改 Caddy 片段、不影响其他频道；启动/reconcile/doctor 重建并清理孤儿视图链接。目录浏览关闭，仅静态文件读取。
+- **全局设置与例外仍应用**：缺省路径、存储根、协议、访问控制列表（`publish.access.stream`/`publish.access.admin`）、额外前缀/别名、视图根或例外入口变更仍需保存→应用（validate→reload→selftest→rollback，失败回滚旧片段与旧视图/状态）。默认根频道的发布/取消/删除/启停**不需要**「应用发布」按钮，状态即时为已生效（无待应用阶段）；服务访问页仍保留「应用」用于全局设置/例外，并提供「重建静态视图」（只管视图、不 reload）。访问控制默认语义按用户口径：allow 为空=全部允许、deny 优先（管理/流各自独立）；历史 per-entry 非 public 例外保留，是否统一并入全局列表待用户确认。
+- **迁移与兼容**：首次升级后的一次 apply 计算默认组、创建视图链接，并把默认组原有 `handle_path`/访问块从片段移除（一次性重写+reload）；例外组（如 public/custom、额外前缀、旧 live-path、自定义输出根）原样保留；全部校验/自测失败则回滚旧片段与旧生效状态。回滚/降级时旧版仍按每入口片段工作。`publish.policy=none`/手动抑制/未发布/探针失败的频道不得有视图链接；视图存在不等于文件存在（频道未出流时 404 属预期）。 
+- **接口字段（实现中/未验证）**：`GET/PUT /api/v1/publish/settings` 增 `access.stream`/`access.admin`（allow/deny）与 `viewRoot`（可为内部默认值；对外仅返回摘要/非敏感状态）；入口返回 `serving: view|exception`、`applyState`（默认组视图更新后即 `applied`；例外/全局设置仍按 apply）；视图重建/检查可复用 apply/doctor（不新增写映射存储）。默认频道发布/取消/删除的响应直接给即时状态；全局/例外变更返回 apply/回滚结果。
 
 **发布模式（仅 HLS/DASH 文件型输出；0.6.2 现状）**
 
@@ -1051,7 +1098,7 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 | `none` | 无 | 仅本地/其他子系统消费 |
 
 - 命名规则：单码率统一 `playlist.m3u8`；只有 HLS ABR 才用 `master.m3u8`；DASH 用 `manifest.mpd`。这是兼容旧平台的关键，不能一律用 master。
-- 发布路径必须用 `channel_id`（见 4.5），不得直接使用含中文/符号的频道名。
+- 发布路径必须用 `channel_id`（见 4.5），不得直接使用频道名；频道名受 ASCII 安全字符约束。
 - 推送类输出（FLV/RTMP/SRT/UDP）不走此入口。
 
 **发布根路径与存储**
@@ -1069,32 +1116,32 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 - 发布根目录可位于磁盘或 tmpfs；支持 `/dev/shm/live` 或 `/dev/shm` 下其他子目录（允许用符号链接指向内存盘）。**已发布（0.7.0，`2fef0f9`；T4-80~T4-84，见 2.7.12）**：存储选择归输出级/服务根映射（内存盘为 HLS/DASH 推荐默认，自动探测系统 tmpfs + 初始化服务子目录）；本处 `publish.storage.*` 示例仅兼容读取，不再作为新配置入口；内存输出的清理间隔更严（默认 sweep 15s、热检查 1s、`deleteThreshold` 默认 1）。
 - **内存盘容量与频道数**：按 `storage.hotInterval`（默认 5s；**规划：内存输出 1s**）检查使用率（**不检查 inode**）；80% 预警、90% 热清理、95% 拒绝新发布并暂停低优先级频道。按 `quota / 单频道预留` 估算可用频道数上限，在创建/启动时做准入，不允许写满内存盘。
 - 输出目标默认引用发布根；自定义其他目录需提示“可能无法通过发布入口访问”。**已验证（真实站点，W105，2026-12-20，`bd4481e`；T4-87/T4-98）**：默认输出目录 = 缺省路径存储根下 `<channel_id>/`（follow 可随根解析）；高级配置自定义到任何映射根之外时不生成 URL、不对外暴露（见上文）。
-- 映射由 reconcile 创建/清理；禁止目录列表；修改根/前缀/端口必须提示 URL 变化。
-- **发布是独立步骤（0.6.1，`9af1a53`，已发布）**：站点片段里的发布映射由管理员在「服务访问」**显式发布**后动态插入，**默认不自动发布**（对外暴露应是显式动作）。发布前 `/live/<id>/` 的 **404 属「未发布」预期行为，不是 `install-site` 缺块，也不是故障**；推导出的入口标 `published=false`、`status=unpublished`，**不计入异常**（`errors=0`），行内显示「发布后生效」并提供一键发布。实测：发布后 3 秒 200、删除入口 4 秒后 404、重新发布 3 秒后 200。
+- 默认组映射由视图根即时创建/清理（不 reload；启动/reconcile/doctor 兜底重建与清理孤儿链接）；例外映射与全局设置由 apply/reconcile 维护；禁止目录列表；修改根/前缀/别名、协议或流/管理访问控制必须提示 URL/暴露变化并走应用。
+- **默认自动发布；「仅处理，不发布」为显式选项（2026-12-25 用户要求；实现中/未验证；原「发布是独立步骤/默认不自动发布」口径作废）**：新建频道保存成功后，策略为 `publish.policy=auto`（默认）的频道自动创建/更新发布入口并应用站点映射；选择「仅处理，不发布」（`none`）时不创建/不应用映射。仍处于未发布状态的入口 `published=false`、`status=unpublished`，**不计入异常**（`errors=0`），页面明确标「未发布」并给原因/后续操作。发布失败时频道仍保留，状态标未发布/发布失败并给原因与「重试发布」。「发布」不再要求用户手动点击；服务访问页仍可查看、手动发布、重新应用与删除入口，自动入口标来源「自动发布」。实测基准仍在：发布应用后约 3 秒入口可达（频道启动并产出切片后 URL 可访问），删除入口约 4 秒后 404，重新发布约 3 秒后 200。
 
-**端口与服务边界（2026-12-08 补充）**
+**端口与服务边界（2026-12-28 更新）**
 
-- **管理端口**（默认 18100）：提供 `/admin` 与 `/admin/api`；根路径可同时提供流（root-compat），但 `/admin` 路径不得被流占用。
-- **专用流端口**（默认 18101，可配）：只提供流，不提供任何管理界面/API；访问 `/admin*` 一律 404/403，且不加载管理会话。
-- 根目录尽量留给真实流服务；管理入口统一在 `/admin`。
+- **固定双管理端口**：18100（HTTP）与 18443（HTTPS）均提供同一套站点：`/admin`、`/admin/api`、静态资源、流发布路径；两端口都受管理访问控制与登录鉴权保护；18443 不再只提供发布，`/admin` 不再 404；取消独立流端口（`publish.port` 废弃）；端口变更属部署配置，服务访问页不管理。**证书由管理员自行维护**（默认自签证书保证 18443 可用，可在主机/站点配置替换）；服务访问不管理证书。
+- 根目录流路径与管理路径（`/admin`、`/admin/api`、`/assets` 等）由路由顺序与保留名校验隔离，静态根不得吞掉管理路径；8080/8081 站点由 frampp 管理，不受本子系统发布配置影响。
 
-**两层访问策略（流 / 管理）**
+**访问控制（流 / 管理两类）**
 
-- `access.stream`（流访问策略）：作用于**管理端口上的流路径 + 专用流端口**；取值 `public` / `intranet` / `custom`。
-- `access.admin`（管理访问策略）：只作用于管理端口的 `/admin` 与 API；默认 `intranet`，可设 `public`（依赖用户名密码）或 `custom` allow/deny。
-- 两者独立：管理端口被管理策略拒绝时，流路径仍按流策略提供；专用端口永远不提供管理。
-- `intranet` 内网网段可编辑；`custom` 维护 allow/deny IP/CIDR，deny 优先；策略可新建、编辑、复用、查看引用。
-- 规则应用：优先用 frampp `caddy-access`；若插件缺失，由本子系统在**自有站点片段**生成等价的 Caddy `remote_ip` allow/deny 规则（apply → `caddy validate` → reload → 失败回滚），效果与审计口径一致。两者都不可用才视为发布阻断，且 apply 明确失败，不写“已生效”。
-- 站点片段由控制面生成与管理（管理端口、专用流端口各一段），不手改 frampp 主配置；reload 失败必须回滚旧片段。
-- **测试功能**：先选策略域（流/管理），只输入 IP，按该策略返回 allowed/denied 与命中规则；测试不需要用户填 allow/deny，也不修改规则。
-- 规则变更审计：操作者、时间、路径/端口、策略域与摘要。
+- `publish.access.stream`：流访问控制，作用于 18100 与 18443 的流发布路径（默认静态根与例外入口），格式 `{allow:[], deny:[]}`（IP 或 CIDR）；不影响管理界面/API/静态资源。
+- `publish.access.admin`：管理访问控制，作用于 18100 与 18443 的 `/admin`、`/admin/api`、静态资源等管理路径；不影响流路径。
+- 默认语义（按用户口径，待确认）：**allow 为空=全部允许，只受 deny 限制；allow 非空=仅允许 allow 内来源；deny 优先**；两类列表独立。IP/CIDR 规范化校验，非法 422 拒绝保存。
+- 首期流访问控制全局一套，不新增每频道编辑；历史入口 `intranet/custom` 等非 public 例外保留，升级不得因全局 allow 为空而放宽为公开；管理访问控制同样全局；是否统一并入全局列表待用户确认。
+- `/health` 与本机回环（127.0.0.1/::1）不受两类列表拦截（本机健康检查/自测/救援）；管理 API 其它接口仍需登录/Token；外部 spug 等探活需按列表放行或使用 `/health`；访问控制使用直连来源 IP，不信任未配置的 `X-Forwarded-For`。
+- 规则应用：优先 frampp `caddy-access`；不可用时由受管片段生成等价 `remote_ip` allow/deny；应用走 validate→reload→自测→失败回滚；两者都不可用则拒绝应用，不写已生效。
+- 站点片段由控制面管理（18100/18443 固定站点与静态根）；不手改 frampp 主配置；reload 失败回滚旧片段。
+- **测试功能**：按流/管理域输入 IP 返回 allowed/denied 与命中规则，不修改列表。
+- 规则变更审计：操作者、时间、域、列表变更摘要。
 
 **发布生命周期**
 
 1. 输出启用 → 生成产物 → 按模式创建映射/站点。
 2. 探针检查入口（HEAD/GET `playlist.m3u8`/`manifest.mpd`）+ 规则生效。
 3. 配置变更 → 校验新 URL/根路径/策略 → 应用 → 清理旧映射。
-4. 频道删除 → 停止输出 → 删除映射/站点 → 保留审计。
+4. 频道删除 → 停止输出 → 配置归档 → 保留审计。**2026-12-25 口径**：删除频道时自动移除该频道的发布入口并重新应用，旧地址随映射移除失效；清理/应用失败时配置仍归档，服务访问页显示残留入口并可重试；磁盘/自定义输出目录仍不自动删除。**2026-12-28 静态根口径（实现中/未验证）**：默认组删除只移除视图链接即时生效（不 reload）；例外组移除入口并重新应用。
 
 ### 2.10 增强能力与落地状态（0.6.0）
 
@@ -1112,7 +1159,7 @@ HLS 是迁移最常用的场景：**`lagFactor = 最后切片更新时间差 / �
 | **加密流（HLS AES-128 / CENC / DRM）** | **P2 · 待讨论** | 未实现 | 先登记需求：密钥管理、密钥轮换、播放器兼容与授权方式后续单独讨论；本版不实现，不阻塞主链路 |
 | SCTE-35 / 多租户 / 分布式 / NLE | 不做 | 不做 | 超出转码模块边界，由其他子系统或专业组件承担 |
 
-> **0.6.1（已发布，2026-12-13，tag `v0.6.1`）**：上表三条限制已修复并真机验证（`1189f4c`，core 812），另修两处发版验证问题（`9af1a53`，core **832**）——隔离任务人工恢复（`task.retry`，`restart` 不清隔离）与发布入口「未发布」语义（默认不自动发布，未发布时 `/live` 404 属预期）。**0.6.1 已发布**；对外口径以 `CHANGELOG.md` 与发布说明为准（multi-pass 仍默认关闭、仅文件型单输出，不得声称默认可用）。
+> **0.6.1（已发布，2026-12-13，tag `v0.6.1`）**：上表三条限制已修复并真机验证（`1189f4c`，core 812），另修两处发版验证问题（`9af1a53`，core **832**）——隔离任务人工恢复（`task.retry`，`restart` 不清隔离）与发布入口「未发布」语义（默认不自动发布，未发布时 `/live` 404 属预期；**历史口径，2026-12-25 起新建频道默认自动发布，见 §2.9**）。**0.6.1 已发布**；对外口径以 `CHANGELOG.md` 与发布说明为准（multi-pass 仍默认关闭、仅文件型单输出，不得声称默认可用）。
 
 P2 能力必须保持开关化、默认关闭、不阻塞主链路，不改变默认 HLS 行为。
 
@@ -1139,7 +1186,7 @@ P2 能力必须保持开关化、默认关闭、不阻塞主链路，不改变�
 
 **C. 一键草稿**
 
-- 选会话/节目后生成 tvlist 草稿（输入 URL、PID 选择、建议频道名/ID），默认停用；必须通过预检后才能启用。
+- 选会话/节目后生成 tvlist 草稿（输入 URL、PID 选择、建议频道名/ID），默认停用；必须通过预检后才能启用（**频道生成工具草稿，非新建频道保存即启动流程；新建频道默认启用并自动启动见 §2.6.4**）。
 - 工具输出与原始抓包放临时目录，用户确认后清理；不自动写入 tvlist。
 
 ### 2.12 运行期钩子（每次启动/停止执行的外挂脚本）
@@ -1218,13 +1265,13 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 
 - 路径：`var/log/instances/<channel>/<role>.<instanceId>.log`。
 - 捕获：ffmpeg 的 stdout/stderr 全部重定向到实例日志（`ProcessBackend` 已实现），不遗漏错误输出。
-- **ffmpeg 日志级别与完整输出记录**：0.6.3 默认 `-loglevel warning`、运行设置 `log_ffmpeg_level` 五档（`error/warning/info/verbose/debug`）只全局可改（T4-76，`3dc8296`，已验证）；`info` 及以上保留 `Input #0` 输入流分析与每秒统计；预览图进程固定 `error`。**实现（T4-77 后端已发布（0.7.0），`e1b1411`；T4-78 UI `b4aa621`；T4-79 已验证（真实站点，W109，2026-12-20，`b47f17d`）；D1 只读展示凭据脱敏修复 `b47f17d`）**：①级别扩展为 `error/warning/info/verbose/debug/trace`（`trace` 为最高程度），默认由 `warning` 调为 `info`；②新增全局 `log_ffmpeg_full`（默认 `true`）与频道级覆盖 `#log.ffmpegLevel`（`inherit` 或具体级别）、`#log.fullOutput`（`inherit`/`true`/`false`）；③`fullOutput=true` 时每个运行把 stdout/stderr **原始全量**写入独立日志文件，**不截断、不抽样**，不传 `-hide_banner`/`-nostats` 等抑制输出的参数（进度统计保留），`-loglevel` 按所选级别；④每次运行记录最终执行的完整命令（`task_runs.argv`）与日志文件路径（`task_runs.log_path`），日志同目录写脱敏后的 `<日志文件>.cmd` 命令文本（0600）；⑤系统设置/高级模式可修改这些设置，按频道改动触发现有滚动重启、重启后生效。
+- **ffmpeg 日志级别与完整输出记录**：0.6.3 默认 `-loglevel warning`、运行设置 `log_ffmpeg_level` 五档（`error/warning/info/verbose/debug`）只全局可改（T4-76，`3dc8296`，已验证）；`info` 及以上保留 `Input #0` 输入流分析与每秒统计；预览图进程固定 `error`。**实现（T4-77 后端已发布（0.7.0），`e1b1411`；T4-78 UI `b4aa621`；T4-79 已验证（真实站点，W109，2026-12-20，`b47f17d`）；D1 只读展示凭据脱敏修复 `b47f17d`）**：①级别扩展为 `error/warning/info/verbose/debug/trace`（`trace` 为最高程度），默认由 `warning` 调为 `info`；②新增全局 `log_ffmpeg_full`（默认 `true`）与频道级覆盖 `#log.ffmpegLevel`（`inherit` 或具体级别）、`#log.fullOutput`（`inherit`/`true`/`false`）；③`fullOutput=true` 时每个运行把 stdout/stderr **原始全量**写入独立日志文件，**不截断、不抽样**，不传 `-hide_banner`/`-nostats` 等抑制输出的参数（进度统计保留），`-loglevel` 按所选级别（**2026-12-24 补充（已实现（代码+单测）；真实运行未验证）**：`fullOutput=true` 时有效级别下限为 `info`，`error`/`warning` 自动提升为 `info`；仅关闭完整输出才允许更低级别；旧运行已生成的小日志不追溯变大，新运行/重启后生效；预览图等辅助任务固定 `error` 级）；④每次运行记录最终执行的完整命令（`task_runs.argv`）与日志文件路径（`task_runs.log_path`），日志同目录写脱敏后的 `<日志文件>.cmd` 命令文本（0600）；⑤系统设置/高级模式可修改这些设置，按频道改动触发现有滚动重启、重启后生效。
 - 轮转：大小 + 保留数 + 压缩；写入与轮转命名一致；默认保留 7 天、单频道 ≤500MB。
 - 日志元数据（实例、起止、退出码）写入 `task_runs`，UI 可按频道/实例检索。
 - **运行诊断数据与完整输出（T4-77/T4-78/T4-79 已实现并经真实站点验收（T4-79 W109，`b47f17d`）；2026-12-18 需求调整）**：高级模式的常用功能，用于分析流异常，用户需能获得**实际执行的完整命令**与**完整输出日志**，并能在服务器上找到对应文件；W105 真实页面冒烟通过；W109 真实站点与无头 Edge 真实点击通过（含 D1 凭据脱敏修复）：
   - **完整指令**：`task_runs.argv` 记录启动实例前由运行时渲染后的最终 argv（JSON 数组；**不是** `argv_digest` 也不是模板），包含最终 `-loglevel` 与其他已解析参数、实际执行路径；同时在该次日志同目录写脱敏后的 `<日志文件>.cmd`（0600，清理时随日志一起删）。升级前的历史运行该列为空 → 接口标 `argv_recorded=false`，页面说明未记录，**不得用 `plan_snapshots` 当前计划冒充历史指令**。
   - **完整输出**：`fullOutput=true` 的实例日志文件即 stdout/stderr **原始全量**（`ProcessBackend` 直接重定向写入，不截断/不抽样）；`fullOutput=false` 时仍写普通实例日志，但不保证完整。新增只读分块读取（`offset`/`limit` 的 `next_offset`/`total_bytes`、总行数、时间范围）；大日志不整文件载入；运行中可读已写入部分；日志按保留策略清理后返回明确标记，不返回旧内容或假数据。
-  - **输出记录设置**：全局 `log_ffmpeg_level`（`error/warning/info/verbose/debug/trace`，默认 `info`）与 `log_ffmpeg_full`（默认 `true`）；频道级 `#log.ffmpegLevel`（`inherit` 或具体级别）、`#log.fullOutput`（`inherit`/`true`/`false`）。按频道设置改动使配置摘要变化，触发既有滚动重启，下次运行生效；`trace` 输出量很大，界面明确提示磁盘占用。
+  - **输出记录设置**：全局 `log_ffmpeg_level`（`error/warning/info/verbose/debug/trace`，默认 `info`）与 `log_ffmpeg_full`（默认 `true`）；频道级 `#log.ffmpegLevel`（`inherit` 或具体级别）、`#log.fullOutput`（`inherit`/`true`/`false`）。按频道设置改动使配置摘要变化，触发既有滚动重启，下次运行生效；`trace` 输出量很大，界面明确提示磁盘占用。**2026-12-24 补充（已实现（代码+单测）；真实运行未验证）**：完整输出开启时最终生效级别若为 `error`/`warning` 自动提升为 `info`（解析与 argv 生成两处）；关闭完整输出才保留低级别；「下载完整日志」接口按原文件全文返回、不截断（158,890 字节原日志用例），内容少多因历史运行级别低。
   - **文件位置**：每次运行的 `task_runs.log_path` 记录实际日志文件位置；`runs/{run_id}` 返回日志文件路径（服务器上的位置）、级别、是否完整输出。该绝对路径**仅在高级模式「运行输出」诊断视图及其接口中提供**，其他页面/概览/列表/健康/监控不显示。
   - **退出原因**：组合 `task_runs.exit_code/exit_signal/state` + `exit_reason`（或用最近 `task_events` 的 `reason` 兜底）+ 任务级 `attempts/next_attempt_at/quarantined` + `incident_logs` 首尾快照；无原因记录时显式「无具体原因记录」；正常计划内停止不算异常退出。退出码/信号/原因码只在该诊断视图内呈现。
   - **脱敏与保留**：argv、`<日志文件>.cmd`、完整输出、下载与错误详情共用现有脱敏规则（URL 口令、`token=`/`password=` 等）；掩码后保留参数结构；磁盘上的原始实例日志不改写（供本机分析），接口与页面输出统一脱敏。**D1（`b47f17d`）**：带凭据输入源 URL 的**全部只读展示**统一脱敏（`RunOutput::sanitizeText` 复用 `IncidentRecorder::sanitize`；覆盖频道列表文本/title/data-search、总览紧凑行、详情头部、输入源 tab、服务访问页与内嵌 `publish-init` JSON、事件/计划错误/告警、转码与配置诊断 argv、源池 URL、兼容模式列表）；可编辑表单（新建/编辑页、配置 tab 快速修改与原始配置文本域、legacy 编辑表单）与后端 API 语义不变、仍回显/返回原始值（编辑能力所需，属有意设计）。日志保留沿用 `log_keep_days`（默认 7 天）与 `log_max_bytes_per_channel`（默认 500MB）；清理按最旧优先，**不删运行中的日志**，最新一次完成运行与最近一次异常运行的完整日志在保留天数内优先保留（容量上限过小时页面提示调大，不静默截断当前文件）；argv 与侧写命令随运行/日志一同清理，清理后条目仍可显示历史元数据但标 `log_available=false`。
@@ -1243,7 +1290,7 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 
 - 清理由 `CleanupPlan` 或定时任务执行：过期切片、临时文件、旧日志。
 - 支持磁盘配额；超限时按最旧优先清理并告警。
-- 删除频道：置 `REMOVED` → 等实例停止 → 归档 tvlist → 清理产物 → 清源池。
+- 删除频道：停全部实例 → 确认无存活 → 归档到 `config/tvlist/.archive/` → 清理内存盘输出目录 → 清除源池记录；仍有实例未停止时返回 409 `config.delete_busy`，配置与产物保留、可重试；磁盘/自定义输出目录不自动删除；**2026-12-25 变更（实现中/未验证）**：删除频道时自动移除该频道的发布入口并重新应用，旧地址随映射移除失效；此前 2026-12-24「不逐条删除发布入口」口径作废。
 
 ### 3.9 数据库租约与 fencing
 
@@ -1611,19 +1658,21 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 
 ### 4.5 频道 ID（用于 URL，与频道名解耦）
 
-频道名可含中文、空格、符号，不适合直接进 URL；因此每个频道有独立、稳定、短小的 `channel_id`。
+**频道名规则（2026-12-24 用户要求；已实现（代码+单测）：服务端校验、表单规则提示与提交前校验、tvlist 文件名加载校验；真实运行/浏览器未验证）**：`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`——以字母或数字开头，仅允许字母、数字、点、下划线、短横线，最长 128 字符；**不支持中文、空格及其他符号**。新建、编辑、快速配置、高级配置、legacy 与 API 创建/保存统一校验，非法返回 422 `channel.invalid`；表单输入框下方提示允许字符，并在提交前校验。频道名会用作 tvlist 文件名与归档名、实例日志目录 `var/log/instances/<name>/`、管理路由 `/channels/<name>` 等路径；**凡以频道名生成路径、文件名或路由，都必须先通过同一校验**。**读取 `config/tvlist/*.tvlist` 时文件名同样受此规则约束**——不合规的手工/存量文件不得自动加载为频道或用于路径/路由，应给出明确错误并跳过（2026-12-24 已实现（代码+单测）；真实运行未验证）。对外发布 URL、输出目录仍一律使用 `channel_id`，不使用频道名。
+
+每个频道保留独立、稳定、短小的 `channel_id`，用于 URL 与存储路径（频道名与 URL 解耦；频道名本身已受上述 ASCII 安全字符约束，不再允许中文/空格/符号）。
 
 **格式**：`^[a-z0-9]{4,12}$`；目标长度约 8 位，**名称本身可读且唯一时允许短到 4 位**（如 `cctv1`、`demo`），最长 12 位；只允许小写字母与数字，禁止 `_`、`-`、点与中文。
 
 **生成算法**（创建时在守护进程内执行，单写者保证唯一；实现见 `src/Kernel/ChannelId.php`）：
 
-1. 取频道名，转小写；保留其中的 ASCII 字母与数字，截断到 12 位（如 `CCTV1 综合` → `cctv1`，`News-HD` → `newshd`）。
-2. 若为空（纯中文/符号）：用 `ch`。
+1. 取频道名，转小写；保留其中的 ASCII 字母与数字，截断到 12 位（如 `CCTV1-HD` → `cctv1hd`，`News-HD` → `newshd`）。
+2. 若为空（历史遗留或异常来源）：用 `ch`。
 3. 不足 4 位时补 `sha1(name)` 前几位，补到 4 位。
 4. 冲突检查所有**在用与已归档**频道 ID；冲突时截短基串并追加 2 位 `sha1(name:i)` 摘要，重试直到唯一（最多 1000 次）。
 5. 保留名 `admin/api/assets/legacy/live` 跳过；显式 `#id` 校验格式与保留名。
 
-示例：`cctv1` → `cctv1`；`demo` → `demo`；`新闻综合` → `ch` + 摘要补到 4 位；`admin` → 追加摘要避让保留名。
+示例：`cctv1` → `cctv1`；`demo` → `demo`；`CCTV1-HD` → `cctv1hd`；历史遗留异常名派生为空时 `ch` + 摘要补到 4 位；`admin` → 追加摘要避让保留名。
 
 **语义**：
 
@@ -1643,7 +1692,7 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 - **不可变**：状态库写入用 `COALESCE(NULLIF(channels.channel_id,''), excluded.channel_id)`，已有非空 ID 永不被覆盖；编辑时提交不同 ID → **422 `channel_id.immutable`**。
 - **`#id` 仅作备注**：写入 tvlist 的 `#id` 供人工阅读，**解析器不回读**；频道 ID 的权威来源始终是状态库。创建时在计算 digest 之前注入 ID，保证响应 digest 与落盘一致。
 - **错误码**（均 422 字段级、不静默回退）：`channel_id.invalid`（格式/为空）、`channel_id.reserved`（保留名）、`channel_id.taken`（重复）、`channel_id.immutable`（编辑改 ID）。
-- **UI**：频道列表在频道名下方显示 `#<id> · 类型`；详情头部显示「频道 ID」与「发布地址 `/live/<id>/`」并各带复制；新建向导提供「频道 ID」输入 + 「重新生成」（`GET /api/v1/channels/id/suggest`，生成规则只在服务端），编辑态只读。
+- **UI**：频道列表在频道名下方显示 `#<id> · 类型`；详情头部显示「频道 ID」与「发布地址 `/live/<id>/`」并各带复制；新建/编辑的频道名输入框下方提示「仅字母、数字、点、下划线、短横线，不支持中文和空格」，提交前校验；新建向导提供「频道 ID」输入 + 「重新生成」（`GET /api/v1/channels/id/suggest`，生成规则只在服务端），编辑态只读。
 - **C 档未实现**：改名（`channel.rename`）、旧 ID 保留历史（不复用），留到 0.6.0 之后；在补齐前，「重新生成」入口不提供。
 
 ### 4.6 运行期钩子配置（hooks）
@@ -1903,7 +1952,7 @@ tvatask start <channel>
 tvatask stop <channel>
 tvatask restart <channel>
 tvatask status [channel] [--json]
-tvatask channel:create|update|delete|duplicate
+tvatask channel:create|update|delete|duplicate   # duplicate 未实现，仅规划
 tvatask source:switch|disable|recover <channel> <source_id>
 tvatask profile:list|show|create|switch
 tvatask watermark:list|upload|delete
@@ -1925,6 +1974,7 @@ transcoderd run [--interval=1000]
 |---|---|---|
 | GET | `/api/v1/health` | supervisor/租约/schema 版本/任务计数 |
 | GET | `/api/v1/overview` | 总览聚合：状态分布、进程数、异常频道、最近事件、GPU 摘要 |
+| GET | `/api/v1/host/metrics?range=5m\|30m\|1h\|6h\|24h` | **2026-12-28 用户要求；实现中/未验证**：总览主机资源历史序列（CPU/内存/网络/GPU），只读、沿用登录/Token 鉴权；服务端降采样每序列 ≤720 点，返回 `sampling`/`series`/`stats`，见 §7.8 |
 | GET | `/api/v1/schema/{driver}` | Schema 元数据（分组/类型/枚举/默认/advanced） |
 | GET | `/api/v1/drivers` | 可用驱动列表 |
 | GET | `/api/v1/channels` | 频道与任务状态（**已发布（0.7.0），`a245f77`**：含 `description`，T4-85） |
@@ -1940,11 +1990,11 @@ transcoderd run [--interval=1000]
 | GET | `/api/v1/channels/{name}/runs/{run_id}` | 单次运行详情（**已发布（0.7.0），`e1b1411`，T4-77**）：脱敏后完整 argv、退出原因、日志元数据（总字节/行数/可用性/运行中、级别、是否完整输出、服务器日志文件路径与 `.cmd` 位置） |
 | GET | `/api/v1/channels/{name}/runs/{run_id}/log?offset=&limit=` | 完整输出分块读取（**已发布（0.7.0），`e1b1411`，T4-77**）；`download=1` 下载，均走脱敏 |
 | GET | `/api/v1/channels/{name}/exit-summary` | 最近一次异常退出摘要（**已发布（0.7.0），`e1b1411`，T4-77**）；正常停止返回空 |
-| POST | `/api/v1/channels` | 新建（默认停用）；**已发布（0.7.0），`a245f77`（T4-85）**：支持快速载荷（`name` 必填；`channel_id?`、`inputs[0].url`、`profile?`、`description?`，其余取默认） |
+| POST | `/api/v1/channels` | 新建（**2026-12-28 起默认启用并自动启动；显式停用不自动启动**）；**已发布（0.7.0），`a245f77`（T4-85）**：支持快速载荷（`name` 必填；`channel_id?`、`inputs[0].url`、`profile?`、`description?`，其余取默认） |
 | PATCH | `/api/v1/channels/{name}/basic` | **已发布（0.7.0），`a245f77`（T4-85）**：快速编辑基础字段（`inputUrl`/`profile`/`description`，带 `if_digest`）；只改基础字段、其余配置原样保留，返回新 `digest` |
 | PUT | `/api/v1/channels/{name}` | 编辑；必须带 `if_digest`，冲突返回 409 |
-| DELETE | `/api/v1/channels/{name}` | REMOVED → 等待停止 → 归档 → 清源池 |
-| POST | `/api/v1/channels/{name}/actions/enable\|disable\|restart\|duplicate` | 控制动作 |
+| DELETE | `/api/v1/channels/{name}` | 停全部实例 → 确认无存活 → 归档 tvlist → 清内存盘输出目录与源池；有实例未停稳返回 409 `config.delete_busy`（2026-12-24 已实现（代码+单测）） |
+| POST | `/api/v1/channels/{name}/actions/enable\|disable\|restart\|duplicate` | 控制动作（**`duplicate` 未实现，仅规划**） |
 | GET | `/api/v1/channels/{name}/logs` | 日志尾部（完整输出见 `runs/{run_id}/log` 与高级模式「运行输出」，规划未实现） |
 | GET | `/api/v1/channels/{name}/processes` | **规划（未实现，T4-92）**：频道当前外部进程与应有/实际对照（`expected/running/missing/unexpected/transient`、PID/PGID/启动时间/脱敏命令/原因/run_id、按计划不运行原因）；见 §3.17 |
 | GET | `/api/v1/events` | 全局事件（支持 type/channel/since） |
@@ -1952,7 +2002,7 @@ transcoderd run [--interval=1000]
 | GET/POST | `/api/v1/profiles/{name}/versions` | 版本列表/新增版本 |
 | DELETE | `/api/v1/profiles/{name}/versions/{n}` | 被引用则 409 |
 | GET/POST | `/api/v1/publish` | 服务访问入口 |
-| GET/PUT | `/api/v1/publish/settings` | **已验证（真实站点，W105，2026-12-20，`bd4481e`；提交 `b373412`/`d6814de`）**：服务访问缺省路径/存储根/额外前缀/专用端口映射（`defaultPath`、`root`、`storage`、`aliases[]`、`port`）；GET 带 `channelId` 返回各前缀示例 URL；PUT 校验/规范化，`preview:true` 预演，返回受影响频道新旧 URL（`changeKind: follow|custom`），带 `if_digest` |
+| GET/PUT | `/api/v1/publish/settings` | **已验证（真实站点，W105，2026-12-20，`bd4481e`；提交 `b373412`/`d6814de`）**：服务访问缺省路径/存储根/额外前缀（`defaultPath`、`root`、`storage`、`aliases[]`）；GET 带 `channelId` 返回各前缀示例 URL；PUT 校验/规范化，`preview:true` 预演，返回受影响频道新旧 URL（`changeKind: follow|custom`），带 `if_digest`；**2026-12-28 用户要求；实现中/未验证**：字段改为 `protocol`（http\|https\|both，默认 both；旧 allow/redirect/https_only 读取映射兼容）、`access.stream`/`access.admin`（`{allow:[],deny:[]}` IP/CIDR）与 `viewRoot`；**移除 `tls`、`port`/专用流端口配置**；返回视图/访问控制摘要与生效状态 |
 | POST | `/api/v1/publish/apply` | **已验证（真实站点，W105，2026-12-20，`bd4481e`）**：应用并发布当前映射（专用端口片段同步/移除；validate→restart→selftest→rollback）；含 W104 修复（R1/R2/R3/P1-4a/P1-4b/P1-5/P2-6） |
 | POST | `/api/v1/publish/path-check` | **已验证（真实站点，W105，2026-12-20，`bd4481e`；提交 `6726dbf`/`d6814de`）**：输出目录实时校验：follow 返回推导目录；custom 校验绝对路径/`..`/保留名/符号链接链，422 `publish.invalid`，返回归属/类型/URL 与派生配额 |
 | GET | `/api/v1/system/capabilities` | 编码器/GPU 三态与探测时间 |
@@ -2008,7 +2058,7 @@ HTTP/CLI 不直接 kill/spawn/写状态库/改 tvlist，统一通过 `ControlCli
 | action | payload 要点 | 说明 |
 |---|---|---|
 | `config.save` | `channel`、`tvlist` 或表单值、`force` | 校验/预检/写盘/digest/reconcile |
-| `channel.enable` / `channel.disable` / `channel.restart` / `channel.duplicate` / `channel.delete` | `channel` | 删除需等待实例停止 |
+| `channel.enable` / `channel.disable` / `channel.restart` / `channel.duplicate` / `channel.delete` | `channel` | 删除需先停实例，有实例未停稳返回 409 `config.delete_busy`；`channel.duplicate` **未实现，仅规划** |
 | `source.switch` / `source.disable` / `source.recover` | `channel`、`source_id` | 写事件并触发重启 |
 | `profile.switch_version` | `channel`、`output`、`profile`、`version` | 只影响该频道 |
 | `publish.apply` / `publish.remove` | `id` 或 `channel/output/mode` | 应用/回滚 Caddy 规则 |
@@ -2033,8 +2083,8 @@ HTTP/CLI 不直接 kill/spawn/写状态库/改 tvlist，统一通过 `ControlCli
 
 ## 7. 监控与告警
 
-> **落地状态（2026-12-06）**：本章为设计目标。当前实现为 `AlertEvaluator` **实时计算**（daemon 离线、频道失败/降级、stall 超阈、质量失败）＋三个只读接口（`/metrics`、`/alerts`、`/alert/check`）＋`/monitor` 最小页。
-> **〔未落地〕**：`metrics_samples`/`alerts` 采样存储与清理、`shared/monitor` 采集器/规则引擎、host/网络/CPU/GPU 实际采集、阈值持续时间判定与去重、监控自检、历史曲线。第 7.3 表结构、第 7.4 规则表、第 7.5 JSON 示例均为目标，不代表已落库或已采集。
+> **落地状态（2026-12-06；2026-12-28 补充）**：当前实现为 `AlertEvaluator` **实时计算**（daemon 离线、频道失败/降级、stall 超阈、质量失败）＋只读接口（`/metrics`、`/alerts`、`/alert/check`）＋`/monitor` 页面；`HostSampler` 已实现 host CPU/内存/网络/GPU/磁盘实时采集并用于监控页主机卡片。
+> **2026-12-28 新设计（用户要求；实现中/未验证）**：总览页 Netdata 风格主机资源历史曲线——daemon 每 2 秒采样写入 `host_metrics_samples`、只读接口 `GET /api/v1/host/metrics`、服务端降采样到每序列 ≤720 点（见 §7.8）。**〔仍未落地〕**：`metrics_samples`/`alerts` 持久化与清理、`shared/monitor` 采集器/规则引擎、阈值持续时间判定与去重、监控自检；第 7.3 表结构、第 7.4 规则表、第 7.5 JSON 示例中未在 §7.8 列出的部分仍为设计目标。
 
 ### 7.1 目标与边界
 
@@ -2042,20 +2092,20 @@ HTTP/CLI 不直接 kill/spawn/写状态库/改 tvlist，统一通过 `ControlCli
 - 规模较大或需要专业分析时，可选用外部监控；优先选择单二进制、低开销、易部署的方案，且必须可关闭。
 - 采集、存储、规则判定、接口默认内置于子系统；采集器、规则引擎、接口处理器复用 `shared/monitor/` 的共享实现。
 - 通知交给 spug。
-- 采集开销目标：单机空闲时 < 1% CPU；默认 10–30 秒一次。
+- 采集开销目标：单机空闲时 < 1% CPU；任务/规则采样默认 10–30 秒一次；**总览主机资源历史曲线单独按 2 秒采样**（轻量单条 `INSERT` + WAL，见 §7.8），不得阻塞频道调度。
 
 ### 7.2 采集内容
 
 | 范围 | 指标 | 来源 |
 |---|---|---|
 | host | CPU 使用率、load1/5/15、内存、磁盘容量、inode | `/proc/stat`、`/proc/loadavg`、`/proc/meminfo`、`statvfs` |
-| network | 接口 rx/tx 速率与累计字节、错误/丢包、接口状态 | `/proc/net/dev`、`/sys/class/net/*/statistics` |
+| network | 接口 rx/tx 速率与累计字节、错误/丢包、接口状态、链路速率 | `/proc/net/dev`、`/sys/class/net/*/statistics`、`/sys/class/net/*/speed` |
 | GPU | 利用率、显存、温度（可选） | `nvidia-smi`；AMD 可选 `rocm-smi`；不可用则标记 `unavailable` |
 | task | 进程组 CPU、内存、IO、重启次数、状态、输出新鲜度 | `/proc/<pid>/{stat,status,io}`、状态库 |
 | 输出 | HLS playlist mtime、切片增长率 | 文件 stat |
 | stream | stall 秒数、码率、状态、重启次数、质量检查结果 | `stream_health_samples`、`quality_samples` |
 
-采样由 `transcoderd` 内置的 `MetricsCollector` 执行，不启动额外进程（GPU 查询除外）。
+采样由 `transcoderd` 内置的 `MetricsCollector` 执行，不启动额外进程（GPU 查询除外）。**总览主机资源历史采样（2026-12-28；实现中/未验证）**：单独按默认 2 秒采样 CPU/内存/网络/GPU；网络按非 `lo` 且 UP 的接口聚合 rx/tx，可从 `/sys/class/net/<iface>/speed` 读取时同时计算占链路百分比，否则只记速率、百分比为 `null`；GPU 无 `nvidia-smi` 时明确记 `available=false` 与原因，不写 0。表结构与 API 见 §7.8。
 
 ### 7.3 存储
 
@@ -2085,6 +2135,7 @@ CREATE TABLE alerts (
 
 - 默认保留 72 小时；每小时清理一次过期样本。
 - 频道健康另存 `stream_health_samples`：10s 原始样本保留 72h，1 分钟聚合保留 7 天；`quality_samples` 保留 7 天。
+- **总览主机资源历史另存 `host_metrics_samples`（2026-12-28；实现中/未验证）**：每 2 秒一行宽表，保留 **24h**，按时间清理；不复用 `metrics_samples` 的长表结构（见 §7.8）。
 - 告警状态持久化，服务重启后不重复通知（状态从 `alerts` 恢复）。
 
 ### 7.4 默认规则
@@ -2194,6 +2245,66 @@ CREATE TABLE alerts (
 - GPU 不可用不算故障，只标记 `unavailable`。
 - SQLite 写入失败 → 记内核日志，`/health` 返回 degraded，避免“监控静默失效”。
 
+### 7.8 主机资源历史与总览曲线数据源（2026-12-28 用户要求；实现中/未验证）
+
+**目标**：总览页展示 Netdata 风格的主机资源历史曲线（CPU、内存、网络、GPU），由本服务自采、自存、自绘；不依赖外部 Netdata/Prometheus，不引入 CDN/新框架。磁盘可沿用监控页现有数据，不属于本项必需。
+
+- **采样**：`transcoderd` 独立周期任务默认 **每 2 秒**采样一次，读 `/proc/stat`、`/proc/meminfo`、`/proc/net/dev`、`/sys/class/net/*/speed`；GPU 仅在检测到 `nvidia-smi` 时查询（带超时）。CPU 使用率与网络速率为相邻两次累计值差分（首个样本无差分 → 记 `null`，不伪造 0）；内存使用率 = `1 - MemAvailable/MemTotal`。网络按**非 `lo` 且 UP 的接口聚合** rx/tx 字节速率；占链路百分比仅在参与聚合的接口链路速率全部可读且 >0 时计算（`速率 ÷ 合计链路速率 × 100`），否则记 `null`。采样任务独立调度、不进入 reconcile/控制面请求路径，不阻塞频道启停与调度；SQLite 每条样本单条 `INSERT`（WAL），不写事件表；GPU 查询失败只记录不可用原因，不拖慢主循环。
+- **存储**（`host_metrics_samples`，宽表，一采样一行）：
+
+```sql
+CREATE TABLE host_metrics_samples (
+    id                          INTEGER PRIMARY KEY AUTOINCREMENT,
+    at                          INTEGER NOT NULL,       -- Unix 秒（2s 粒度）
+    cpu_percent                 REAL,                 -- null=首个样本/不可用
+    mem_used_percent            REAL,
+    mem_total_bytes             INTEGER,
+    mem_available_bytes         INTEGER,
+    net_rx_bytes_per_sec        REAL,                 -- 非 lo 接口聚合；null=不可用
+    net_tx_bytes_per_sec        REAL,
+    net_link_speed_bytes_per_sec INTEGER,             -- 参与接口合计；null=链路速率不可用
+    gpu_available               INTEGER NOT NULL DEFAULT 0,
+    gpu_util_percent            REAL,
+    gpu_mem_used_mb             REAL,
+    gpu_mem_total_mb            REAL,
+    gpu_reason                  TEXT
+);
+CREATE INDEX idx_host_metrics_at ON host_metrics_samples(at);
+```
+
+- **保留与存储量**：保留 **24 小时**；清理任务（每小时或随 `cleanup.*` 调度）删除 `at < now-86400` 的行；另设行数安全上限（默认 50,000 行）防采样过密/时钟异常，超限从最旧行裁剪。按 2 秒采样 24h 约 **43,200 行**，单行约 100–200 字节量级，约 **5–10 MB/天**（SQLite 页面与 WAL 另计，以实际库文件为准）。
+- **查询与降采样**：只读接口 `GET /api/v1/host/metrics?range=5m|30m|1h|6h|24h`（默认 `30m`，沿用现有登录会话/API Token 鉴权，不新增任何写接口）。服务端仅查询所选范围，按固定桶降采样：`bucket = max(2, ceil(range_seconds / 720))`，每序列最多 **≤720 点**；桶内取均值，无样本的桶输出 `null`（断档 > 3×采样间隔即断开，不跨停机连线）。`stats {current, avg, max}` 按所选范围内的原始样本计算（无样本为 `null`）。
+- **响应结构**：
+
+```json
+{
+  "ok": true,
+  "data": {
+    "range": "30m",
+    "sample_interval": 2,
+    "retention_hours": 24,
+    "sampling": { "state": "running", "last_sample_at": 1790000000, "stale": false },
+    "series": {
+      "cpu":     { "available": true, "unit": "%", "points": [[1790000000, 12.4], [1790000002, null]], "stats": { "current": 12.4, "avg": 18.2, "max": 64.0 } },
+      "memory":  { "available": true, "unit": "%", "points": [], "stats": { "current": 41.0, "avg": 40.5, "max": 43.1 } },
+      "network": { "available": true, "unit": "B/s", "rx": { "points": [], "stats": { "current": 1024.0, "avg": 900.0, "max": 4096.0 } }, "tx": { "points": [], "stats": { "current": 512.0, "avg": 480.0, "max": 2048.0 } }, "link_speed_bps": null, "rx_link_percent": null, "tx_link_percent": null },
+      "gpu":     { "available": false, "reason": "未检测到 GPU（nvidia-smi 不可用）", "util": null, "memory": null }
+    }
+  }
+}
+```
+
+  - `sampling.state`：`running|stopped`；daemon 未运行或 `now - last_sample_at > max(3×sample_interval, 10s)` 时标 `stopped`/`stale=true`，页面显示「采样停止 · 最近采样时间」并断开曲线；无任何历史样本时返回空数组与原因，页面显示「暂无历史数据，采样将在数秒后开始」。
+  - `network` 的 `rx/tx` 各为独立序列（各 ≤720 点）；`link_speed_bps` 或任一链路速率不可读时，`*_link_percent` 为 `null`，只显示速率并注明「链路速率不可用」。
+  - `gpu.available=false` 时 `util/memory` 为 `null` 并带 `reason`（如未检测到 `nvidia-smi`/无 GPU/查询失败）；页面明确显示不可用，不画 0 曲线。
+- **权限与性能**：只读接口与 `/api/v1/metrics` 使用相同鉴权（登录会话或 API Token），不新增写接口；查询仅走 `at` 索引与 24h 范围，不重载整个历史；页面自动刷新 2–5 秒只更新图表区块（推荐 3 秒），页面隐藏时暂停；自绘 SVG/Canvas，无外部 CDN。采样与写入不得阻塞频道调度，单次采样/写入失败只记不可用/保留上次值，不导致频道异常。
+
+### 7.8.1 页面展示与阈值（UI 口径见 03 §5.1）
+
+- 图表卡：CPU 使用率、内存使用率、网络 rx/tx、GPU 使用率与显存；**默认 2 列（2×2 两行，宽屏同样 2 列）、窄屏（<760px）1 列**（2026-12-28 用户反馈调整，取消宽屏 4 列）；图表高度约 96–110px（当前约 100px），卡片保持紧凑；每卡显示指标名、当前值/单位、所选范围峰值/均值、最近采样时间、状态色（正常/高负载/不可用/采样停止）。
+- 状态色（**展示阈值，非新增告警规则**）：CPU、内存、GPU 使用率/显存、网络占链路 ≥ **80%** 标「高负载」；低于为「正常」；链路速率不可用时不判网络高负载；不可用/采样停止单独标识，不显示 0 值。范围默认 **30 分钟**，可选 5 分钟/30 分钟/1 小时/6 小时/24 小时；图表 hover/tooltip 显示时间与数值，支持时间轴与网格。
+- 无数据/采集器不可用（如非 Linux、无 `/proc`、无 GPU）显示空态与原因，不伪造曲线；daemon 停止显示「采样停止 · 最近采样 HH:MM:SS」并断开曲线。
+
 ## 8. 目录布局
 
 ```
@@ -2247,9 +2358,9 @@ live-transcoder/
 
 | 端口 | 用途 |
 |---|---|
-| 18100 | **管理端口**：`/admin` UI + `/admin/api/v1/*`；根路径可选提供流（root-compat） |
-| 18101 | **专用流端口**：只提供流，不提供管理界面/API；拒绝 `/admin*` |
-| 18102 | 可选：仅管理 API（若与管理端口拆分；默认合入 18100） |
+| 18100 | **固定管理端口（HTTP）**：管理界面、`/admin/api/v1/*`、静态资源、流发布路径（两端口同一站点） |
+| 18443 | **固定管理端口（HTTPS）**：与 18100 同一站点（管理界面、API、静态资源、流发布路径）；默认自签证书保证可用，证书由管理员维护；不再只提供流 |
+| 独立流端口 | **已取消**（原 `publish.port`/18101 废弃，服务访问不再配置）；旧专用流端口片段升级时移除 |
 
 - 共享环境：调用 `shared/install/*` 完成 PHP/ffmpeg/SQLite/目录/服务安装。
 
@@ -2291,7 +2402,7 @@ live-transcoder/
   - `0.5.2`（2026-12-10）：FIX-3 `install-site.sh` 可选 `--manage-allow`/`--access-rules-file` 注入 `/admin*` 访问控制（非白名单 403）、FIX-4 `verify.sh` 非 root 降级 WARN、FIX-5 注释统一 `/api/v1/health`、FIX-6 favicon data URI、`upgrade.sh` 升级/回滚同步替换 `install/`（**已装机器升级后 install/ 同步刷新**）；已发布，tag `v0.5.2` → `71a4323`——标准版 `live-transcoder-0.5.2-linux-x86_64.tar.gz`（224,230 字节 / 118 条目，sha256 `d4397eb7…59e136`）；测试 core 538（商用插件测试不在公开仓）。0.5.1 及更早包/tag 冻结。
   - `0.5.3`（早于 0.6.0）：FIX-4 收口（`verify.sh` 非 root 目录检查改 WARN/SKIP）、站点片段注释按是否启用访问控制区分；已发布，tag `v0.5.3` → `62214da`——标准版 `live-transcoder-0.5.3-linux-x86_64.tar.gz`（224,650 字节 / 118 条目，sha256 `68bab7f6…a6176769`）；测试 core 538。取代 0.5.2，社区服务器运行在 0.5.3。
   - `0.6.0`（2026-12-13）：安装简化（零参数 `install.sh`、可选托管与直接启停、`--no-site` 不误判回滚）、系统页 5.8、频道 ID B 档、转码日志级别、P2 能力（fMP4、按需转码、响度归一化、缩略图/雪碧图与源预检、源池）、shared 多子系统支持；已发布，tag `v0.6.0`——标准版 `live-transcoder-0.6.0-linux-x86_64.tar.gz`（**277,071 字节 / 131 条目**，sha256 `87b0587c2fd72f7a5bf649cb6697491b5b8c269b56222f049f1c09aabac03d3b`，`MANIFEST edition: standard`）；测试 core **794**；发版验收：新装 PASS=8、0.5.3→0.6.0 升级 PASS=21 WARN=3、回滚 PASS=10、`--no-site` PASS=17 WARN=4。**未实现/实验性**：LL-HLS（ffmpeg 无低延迟参数）、multi-pass（默认关闭、仅文件型单输出，**0.6.1 已修复收敛根因**）、按客户端能力选档。0.5.3 及更早包/tag 冻结。
-  - `0.6.1`（2026-12-13）：multi-pass 收敛根因修复（仍默认关闭、仅文件型单输出）、雪碧图 `sprite.refresh` 周期刷新、按需转码空闲唤醒 404→2–4 秒可取新列表、`LICENSE`/`NOTICE` 随包分发并由安装器部署到前缀（`e7455e4`）；另含**隔离任务人工恢复**（`task.retry`）与**发布入口「未发布」语义**（默认不自动发布，未发布时 `/live` 404 属预期）。已发布，tag `v0.6.1`——标准版 `live-transcoder-0.6.1-linux-x86_64.tar.gz`（**285,403 字节 / 133 条目**，sha256 `f32262631668309cc7d4df0d8de5f0438aade015696c93c983b7a0af1f9bf251`，`MANIFEST edition: standard`、`files 111`）；测试 core **832**（含 2 条许可部署断言）；发版验收 24/24：新装 PASS=8、0.6.0→0.6.1 升级 PASS=21 WARN=3、回滚 PASS=10、`--no-site` PASS=17 WARN=4；CLI 含 `retry`。0.6.0 包/tag 冻结。
+  - `0.6.1`（2026-12-13）：multi-pass 收敛根因修复（仍默认关闭、仅文件型单输出）、雪碧图 `sprite.refresh` 周期刷新、按需转码空闲唤醒 404→2–4 秒可取新列表、`LICENSE`/`NOTICE` 随包分发并由安装器部署到前缀（`e7455e4`）；另含**隔离任务人工恢复**（`task.retry`）与**发布入口「未发布」语义**（默认不自动发布，未发布时 `/live` 404 属预期；**历史口径，2026-12-25 起新建频道默认自动发布，见 §2.9**）。已发布，tag `v0.6.1`——标准版 `live-transcoder-0.6.1-linux-x86_64.tar.gz`（**285,403 字节 / 133 条目**，sha256 `f32262631668309cc7d4df0d8de5f0438aade015696c93c983b7a0af1f9bf251`，`MANIFEST edition: standard`、`files 111`）；测试 core **832**（含 2 条许可部署断言）；发版验收 24/24：新装 PASS=8、0.6.0→0.6.1 升级 PASS=21 WARN=3、回滚 PASS=10、`--no-site` PASS=17 WARN=4；CLI 含 `retry`。0.6.0 包/tag 冻结。
   - `0.6.2`（2026-12-17）：**已发布**，tag `v0.6.2`——标准版 `live-transcoder-0.6.2-linux-x86_64.tar.gz`（**307,581 字节 / 134 条目**，sha256 `5e7ce6e1017e0d57c70549826c12931d971ed1eee88859901ac67c3d87285b18`，`MANIFEST edition: standard`、`files 112`，含 `LICENSE`/`NOTICE`，无 `plugins/`/`maintain/`/`*.pem`/`*.key`/`*.tpkg`）；提交 `0dcda6e` 安装默认不装 systemd、`fe53b04` HLS 过期切片删除与默认输出路径、`a2cbeef` 过期切片周期兜底、`b08145b` 预览/雪碧图保留期清理、`5879e57` 启动快速起播 `hls.initTime`、`9396244` tmpfs 存储配额与保护 T4-46）：core **944**（root 下含真实 tmpfs 用例 **947**）；0.6.2 已发布，发版状态以 `CHANGELOG.md` 为准；已被 0.6.3 取代。
   - `0.6.3`（2026-12-17）：**已发布**，tag `v0.6.3` → `682bbce`——标准版 `live-transcoder-0.6.3-linux-x86_64.tar.gz`（**307,669 字节 / 134 条目**，sha256 `4adc7bcce66f0c96bef7bd93ef64918bcfc1f7adf199d30c00ebb22bf5efbe5f`，`MANIFEST edition: standard`、`files 112`，含 `LICENSE`/`NOTICE`，无 `plugins/`/`maintain/`/`*.pem`/`*.key`/`*.tpkg`）；修复 0.6.2 管理台按钮全部失效：`app.js` 的 click 监听在非 `async` 函数里使用 `await`，整份脚本语法错误（`7593bf0` 改为 `async` 并加窄断言）；发版验收：默认不装 systemd 新装 → `start.sh` → `/health` 200、0.6.2→0.6.3 升级 `PASS=18 WARN=3 FAIL=0`、回滚 `PASS=10 FAIL=0`、`node --check` 0.6.3 包通过/0.6.2 包失败；测试 core **947**（WSL 默认用户，root 未单独跑）。0.6.2 及更早包/tag 冻结。
   - `0.7.0`（2026-12-20）：**已发布**，tag `v0.7.0`——标准版 `live-transcoder-0.7.0-linux-x86_64.tar.gz`（**393,697 字节 / 141 条目**，sha256 `3ec0c5086fa25c15809e597434c368a5b1b65143af290cfd91d6273a2ff3f18f`，`MANIFEST edition: standard`、`files 119`（实际 120 个文件，含 MANIFEST 之后生成的 INSTALL.md），包内 VERSION 0.7.0，含 `LICENSE`（sha256 `a254def42cf676c65ff954665ad7eb8cba3002a1f77558ac6cac088b708bfe79`）/ `NOTICE`（sha256 `8e4c923ffb3d06b6abc40c62b829b71f0cc3a186aa7545fd8dfdbebe7131bbbc`），无 `plugins/`/`maintain/`/`*.pem`/`*.key`/`*.tpkg`，`bin/` 8 个文件 755，包内 `app.js` 与仓库一致且 `node --check` 通过）；发版验收（WSL 独立前缀/站点端口 18795–18798，未动共享 8080/18100 与社区服务器）：全新安装 0.7.0（root，`--supervisor none`）rc=0、安装冒烟 `PASS=7 WARN=1 FAIL=0`（WARN 为启动前 health 503，属预期）、`start.sh` 后 health 200、`verify.sh --strict-health` `PASS=8 WARN=0 FAIL=0`；`--run-as` 非 root（tvata）+ `--supervisor none` 新装 rc=0、verify 8/0/0，root 执行 `start.sh` 自动降权，进程/pid/日志/socket 属运行用户，非 root status rc=0、stop 可停；0.6.3→0.7.0 升级 `--check` `PASS=11 WARN=2 FAIL=0`、升级 rc=0 `PASS=18 WARN=3 FAIL=0`（生成备份、旧 PID 退出、VERSION 0.7.0、health 200、verify 8/0/0、LICENSE/NOTICE 更新、无 `.upgrade-*` 残留）；回滚 `PASS=10 WARN=0 FAIL=0`（VERSION 0.6.3、health 200、verify 8/0/0、LICENSE/NOTICE 恢复 0.6.3、进程/pid 属运行用户，用 0.7.0 包内 `upgrade.sh`）、再升级 PASS=18 WARN=3 FAIL=0；systemd 模式在 11e4a02 包上 W112 验证（W114 未重复，R1 修复未改 systemd 分支）；EPERM：root 进程 + 非 root status rc=0 标出「由其他用户 root 运行」，非 root stop rc=4 不删 pid 且进程仍活，root stop 正常。**R1 修复 `58fd17a`**：W112 在 11e4a02 包发现 `--run-as` 非 root + 脚本启停时 root 跑 upgrade/rollback/start.sh 仍以 root 起 daemon、非 root status 误报 stopped rc=3、stop 删 pid 但进程继续（P1）；已修 start.sh 自动降权、upgrade.sh svc_start/svc_stop 按前缀属主降权、status/stop 区分 EPERM/ESRCH、stop 无权限 rc=4 不删 pid；W114 用新包 `3ec0c508…` 复验 R1-a/b/c 与 root 回归全通过。**已知边界**：回滚到 0.6.3 后前缀恢复旧 0.6.3 的 start.sh/status.sh/stop.sh；若回滚后直接以 root 执行旧 `bin/start.sh`，仍按旧行为起 root 进程；用 0.7.0 的 upgrade.sh 启停/回滚则按运行用户降权；已记录在验收报告，不修旧包。测试（提交 `58fd17a`）：WSL core **1201 passed / 0 failed**（默认用户）、root **1212 passed / 0 failed**（含 4 条真实 tmpfs 用例与 root 专属 R1 真实脚本用例），`node --check` 通过。内容：**A 批**（T4-85/86/89/90/91，`a245f77`）快速配置与 `#description`、简单/高级模式、详情基本视图与 `stream_update_history`（24h/500 条）、`service-summary`/`update-history` 接口，并修 tvlist 非 UTF-8 拆行；**B 批**（T4-80~T4-84，`2fef0f9`）内存优先输出、tmpfs 探测与目录、15s/1s 清理与 `preview.path`、HLS flags、系统页探测卡与 tmpfs API/doctor；**C 批**（T4-87/T4-88/T4-98，`b373412`/`6726dbf`/`d6814de`/`a67586a` + W92 修复 + W103/W104 修复 `bd4481e`）服务访问缺省路径/额外前缀/存储根映射、`publish.port` 专用流端口、默认输出跟随与服务访问归属/类型提示、发布状态三态，T4-88/T4-98 已验证（真实站点，W105，2026-12-20）；**D 批**（T4-77 `e1b1411` / T4-78 `b4aa621` / T4-79 已验证（真实站点，W109，2026-12-20，`b47f17d`））运行输出完整命令/完整输出/输出记录设置/退出原因、D1 只读展示凭据脱敏修复、真实浏览器点击走查；`b81eb2e` bin 可执行位。0.6.3 已被 0.7.0 取代（其包事实保留为历史）。

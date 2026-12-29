@@ -73,7 +73,7 @@
 
 | 脚本 | 作用 | 关键参数 |
 |---|---|---|
-| `check-env.sh` | 检查 OS、架构、PHP 版本/扩展、ffmpeg、SQLite、端口 | `--subsystem`、`--json` |
+| `check-env.sh` | 检查 OS、架构、PHP 版本/扩展、ffmpeg、SQLite、端口 | `--subsystem`、`--json`、`--port-base`/`--port-end`（显式端口段优先于子系统默认值） |
 | `install-runtime.sh` | 安装或校验 frampp 运行时 | `--prefix`、`--arch` |
 | `init-dirs.sh` | 创建子系统目录与权限 | `--subsystem`、`--prefix`、`--data-dir` |
 | `install-service.sh` | 安装 systemd unit（或 Docker 等价物）；unit 用显式 PHP 路径启动，不依赖 systemd 的 PATH | `--subsystem`、`--php`、`--run-as root`（默认） |

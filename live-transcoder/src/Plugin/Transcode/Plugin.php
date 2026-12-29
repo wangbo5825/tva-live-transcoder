@@ -119,7 +119,10 @@ final class Plugin implements PluginInterface
 
         // T4-81：输出存储解析（outputs[].storage.mode=memory|disk，频道级 storage.type 兼容映射）。
         $mediaRoot = rtrim((string)($context->paths['media'] ?? ''), '/\\');
-        $defaultId = \Streaming\Kernel\ChannelId::derive($config->name, static fn (string $c): bool => false);
+        // 2026-12-28：follow 输出目录/URL 必须使用最终入库 channel_id；仅缺上下文 ID 时回落名称派生。
+        $defaultId = ($context->channelId !== null && \Streaming\Kernel\ChannelId::isValid($context->channelId))
+            ? $context->channelId
+            : \Streaming\Kernel\ChannelId::derive($config->name, static fn (string $c): bool => false);
         $simple = filter_var($config->get('hls.simple', false), FILTER_VALIDATE_BOOLEAN);
         $storageConfig = ['storage' => (array)($context->storage ?? [])];
         $tmpfsSettings = \Streaming\Infrastructure\TmpfsManager::settings($storageConfig);
@@ -277,7 +280,7 @@ final class Plugin implements PluginInterface
             }
             if ($simple && $type === 'hls') {
                 if ((string)($outputs[$index]['segment'] ?? '') === '') {
-                    $outputs[$index]['segment'] = 2;
+                    $outputs[$index]['segment'] = 10;
                 }
                 if ((string)($outputs[$index]['list'] ?? '') === '') {
                     $outputs[$index]['list'] = 6;
@@ -1075,7 +1078,7 @@ final class Plugin implements PluginInterface
                 $errors[] = "outputs.{$index} 必须提供 url 或 path";
                 continue;
             }
-            $segment = max(1, (int)($item['segment'] ?? 2));
+            $segment = max(1, (int)($item['segment'] ?? 10));
             $list = max(1, (int)($item['list'] ?? 6));
             // W65/T4-82：HLS 过期切片删除余量（-hls_delete_threshold）：列表之外再多留几个片段；
             // 显式值范围 1-100（0 拒绝）；未指定时在 plan 阶段按存储解析默认（内存输出 1 / 磁盘 3）。
@@ -1629,7 +1632,7 @@ final class Plugin implements PluginInterface
                 'restartJitter' => (string)$config->get('lifecycle.restartJitter', '5m'),
                 'outputKind' => $primary !== null ? (string)$primary['type'] : '',
                 'outputTarget' => $primaryTarget,
-                'segmentDuration' => (string)($outputs[0]['segment'] ?? 2),
+                'segmentDuration' => (string)($outputs[0]['segment'] ?? 10),
                 // W66：兜底清理过期切片时据此计算保留窗口 = max(60, (list+threshold)×segment)。
                 'hlsListSize' => (string)($outputs[0]['list'] ?? 6),
                 'hlsDeleteThreshold' => (string)($outputs[0]['deleteThreshold'] ?? 3),
@@ -1703,6 +1706,12 @@ final class Plugin implements PluginInterface
         } elseif ($rawFull !== null) {
             $errors[] = 'log.fullOutput 只能是 inherit/true/false';
         }
+        // 2026-12-24：完整输出开启时至少按 info 记录。0.6.x 升级后 runtime.json 可能仍保留旧默认
+        // warning，此时 ffmpeg 只输出少量告警（实测约百字节），“下载完整日志”会看起来不完整；
+        // 关闭「保存完整输出」才允许降到 error/warning（界面已注明不保证完整）。
+        if ($full && in_array($level, ['error', 'warning'], true)) {
+            $level = 'info';
+        }
         return ['level' => $level, 'full' => $full];
     }
 
@@ -1717,6 +1726,10 @@ final class Plugin implements PluginInterface
         $level = $logLevel !== '' ? $logLevel : $context->logFfmpegLevel;
         if (!in_array($level, \Streaming\Contract\RuntimeContext::FFMPEG_LOG_LEVELS, true)) {
             $level = \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_LEVEL;
+        }
+        // 2026-12-24：完整输出开启时 info 为最低有效级别（保证下载到标准完整输出）。
+        if ($logFull && in_array($level, ['error', 'warning'], true)) {
+            $level = 'info';
         }
         // 完整输出：不传 -hide_banner/-nostats 等抑制参数（保留进度统计）；关闭时保持既有行为。
         $argv = [$context->ffmpeg];
@@ -2710,7 +2723,7 @@ final class Plugin implements PluginInterface
     private function hlsFastStart(array $output): bool
     {
         $init = (float)($output['initTime'] ?? 0);
-        $segment = max(1, (int)($output['segment'] ?? 2));
+        $segment = max(1, (int)($output['segment'] ?? 10));
         return $init > 0 && $init < $segment;
     }
 
@@ -2740,7 +2753,7 @@ final class Plugin implements PluginInterface
                 continue;
             }
             $init = (float)$output['initTime'];
-            $segment = max(1, (int)($output['segment'] ?? 2));
+            $segment = max(1, (int)($output['segment'] ?? 10));
             $list = max(1, (int)($output['list'] ?? 6));
             $expr = sprintf(
                 'if(lt(n_forced,%d),gte(t,n_forced*%s),gte(t,%s+(n_forced-%d)*%s))',
@@ -2780,7 +2793,7 @@ final class Plugin implements PluginInterface
             if (!in_array($type, ['hls', 'dash'], true)) {
                 continue;
             }
-            $value = max(1, (int)($output['segment'] ?? 2));
+            $value = max(1, (int)($output['segment'] ?? 10));
             $segment = $segment === null ? $value : min($segment, $value);
         }
         if ($segment === null) {

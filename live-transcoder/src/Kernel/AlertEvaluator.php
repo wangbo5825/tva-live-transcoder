@@ -131,6 +131,9 @@ final class AlertEvaluator
         if ($tvlist === '') {
             return true;
         }
+        if (!ChannelName::isValid($name)) {
+            return false;
+        }
         return is_file(rtrim($tvlist, '/\\') . DIRECTORY_SEPARATOR . $name . '.tvlist');
     }
 

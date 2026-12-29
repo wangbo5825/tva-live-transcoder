@@ -309,16 +309,22 @@ final class PublishMapping
      * @param array<string,mixed> $appConfig
      * @param array<string,mixed> $settings
      * @param list<array{channel:string,channel_id:string,data:array<string,mixed>}> $channels
-     * @param list<array<string,mixed>> $legacyEntries
+     * @param list<array<string,mixed>> $legacyEntries 手动入口与历史入口（用于覆盖判断与访问策略继承）
+     * @param array<string,bool> $suppressedChannels 手动删除自动入口后抑制自动映射的频道
      * @return list<array<string,mixed>>
      */
-    public static function mappingEntries(array $appConfig, array $settings, array $channels, array $legacyEntries = []): array
+    public static function mappingEntries(array $appConfig, array $settings, array $channels, array $legacyEntries = [], array $suppressedChannels = []): array
     {
         $prefixes = self::prefixes($settings);
         $entries = [];
         $covered = [];
         foreach ($legacyEntries as $legacy) {
             if (!is_array($legacy)) {
+                continue;
+            }
+            // 2026-12-25：自动入口由当前映射设置重新派生，不作为固定覆盖项；
+            // 否则修改 defaultPath/root 后旧自动入口会与新映射同时存在。
+            if (!empty($legacy['auto_publish'])) {
                 continue;
             }
             $legacyMode = (string)($legacy['mode'] ?? '');
@@ -338,6 +344,14 @@ final class PublishMapping
             $name = (string)$channel['channel'];
             $id = (string)$channel['channel_id'];
             $data = is_array($channel['data'] ?? null) ? $channel['data'] : [];
+            // 2026-12-25：发布策略为仅处理不发布（publish.policy=none）的频道不生成映射条目。
+            if (strtolower(trim((string)($data['publish']['policy'] ?? 'auto'))) === 'none') {
+                continue;
+            }
+            // 2026-12-25：手动删除自动入口后抑制重建，直到该频道下次保存/切回自动发布。
+            if (!empty($suppressedChannels[$name])) {
+                continue;
+            }
             foreach (self::outputs($appConfig, $data, $id, $settings) as $out) {
                 $target = $out['target'];
                 foreach ($prefixes as $mapping) {
@@ -353,15 +367,27 @@ final class PublishMapping
                         continue;
                     }
                     $suffix = $out['kind'] === 'DASH' ? 'manifest.mpd' : ($out['abr'] ? 'master.m3u8' : 'playlist.m3u8');
-                    $policy = ['access' => 'intranet', 'allow' => [], 'deny' => []];
-                    foreach ($legacyEntries as $legacy) {
-                        if (is_array($legacy) && (string)($legacy['channel_id'] ?? '') === $id
-                            && rtrim((string)($legacy['target'] ?? ''), '/\\') === $target) {
-                            $policy = [
-                                'access' => (string)($legacy['access'] ?? 'intranet'),
-                                'allow' => (array)($legacy['allow'] ?? []),
-                                'deny' => (array)($legacy['deny'] ?? []),
-                            ];
+                    // 访问策略继承：优先同频道/同目标的手动入口（保留 public/custom 等显式策略），
+                    // 没有手动入口时才沿用自动入口自身保存的策略。
+                    $policy = ['access' => 'public', 'allow' => [], 'deny' => []];
+                    foreach ([false, true] as $autoPass) {
+                        $found = false;
+                        foreach ($legacyEntries as $legacy) {
+                            if (!is_array($legacy) || !empty($legacy['auto_publish']) !== $autoPass) {
+                                continue;
+                            }
+                            if ((string)($legacy['channel_id'] ?? '') === $id
+                                && rtrim((string)($legacy['target'] ?? ''), '/\\') === $target) {
+                                $policy = [
+                                    'access' => (string)($legacy['access'] ?? 'intranet'),
+                                    'allow' => (array)($legacy['allow'] ?? []),
+                                    'deny' => (array)($legacy['deny'] ?? []),
+                                ];
+                                $found = true;
+                                break;
+                            }
+                        }
+                        if ($found) {
                             break;
                         }
                     }
@@ -380,6 +406,8 @@ final class PublishMapping
                         'allow' => $policy['allow'],
                         'deny' => $policy['deny'],
                         'mapping' => true,
+                        // 2026-12-28：派生默认映射属于自动入口，供静态视图准入判断（手动入口无此标记）。
+                        'auto_publish' => true,
                     ];
                 }
             }
@@ -402,6 +430,9 @@ final class PublishMapping
         foreach ($channels as $channel) {
             $id = (string)$channel['channel_id'];
             $data = is_array($channel['data'] ?? null) ? $channel['data'] : [];
+            if (strtolower(trim((string)($data['publish']['policy'] ?? 'auto'))) === 'none') {
+                continue;
+            }
             $before = self::exposureForChannel($appConfig, $old, $id, $data);
             $after = self::exposureForChannel($appConfig, $new, $id, $data);
             $oldByOut = [];

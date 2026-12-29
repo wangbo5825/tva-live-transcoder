@@ -49,7 +49,7 @@ final class StreamHistoryCollector
         try {
             $written += $this->collectEvents($now);
             $names = [];
-            foreach (glob(rtrim($this->tvlistDir, '/\\') . '/*.tvlist') ?: [] as $file) {
+            foreach (ChannelName::tvlistFiles($this->tvlistDir) as $file) {
                 $name = basename($file, '.tvlist');
                 $names[] = $name;
                 try {

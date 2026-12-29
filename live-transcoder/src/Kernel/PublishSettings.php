@@ -10,19 +10,152 @@ namespace Streaming\Kernel;
  * - publish.defaultPath 默认 `/`（频道 abc → /abc/playlist.m3u8）；可设 /live → /live/abc/playlist.m3u8；
  * - publish.root 默认 auto（跟随各频道输出存储），或显式绝对目录（磁盘/自定义/内存盘目录）；
  * - publish.aliases[] 额外前缀 → 根（auto 或显式目录）；
- * - publish.port 可选独立流端口（0 = 不启用）。
+ * - publish.protocol 流访问协议：both（默认，HTTP+HTTPS）/ http / https；
+ * - publish.access 访问控制：stream（流）与 admin（管理面）各自 {allow,deny} IP/CIDR 列表。
+ *
+ * 2026-12-28 用户新口径：18100/18443 固定为管理端口（同站点），取消独立流端口与证书管理配置；
+ * 证书由管理员手工管理（默认使用本地自签证书文件）。
  *
  * 只做规范化/校验/URL 计算；站点片段与发布应用仍由 PublishFragment/PublishAccessSync 完成。
  */
 final class PublishSettings
 {
-    /** 首段保留名（/live 可作为前缀；admin/api/assets/legacy 不可）。 */
-    public const RESERVED_SEGMENTS = ['admin', 'api', 'assets', 'legacy'];
+    /**
+     * 首段保留名（/live 可作为前缀；应用路由前缀不可，避免静态默认根/别名与站点路由冲突导致 404）。
+     * 与 PublishFragment::renderStaticRegion 的精确保留路径清单保持一致。
+     */
+    public const RESERVED_SEGMENTS = [
+        'admin', 'api', 'assets', 'legacy',
+        'login', 'logout', 'signin', 'account',
+        'channels', 'system', 'monitor', 'profiles', 'services', 'plugins',
+    ];
 
-    /** @return array{defaultPath:string,root:string,aliases:list<array{prefix:string,root:string}>,port:int} */
+    /** 协议策略取值（新口径）；旧 allow/redirect/https_only 在 normalizeProtocol 中兼容映射。 */
+    public const PROTOCOLS = ['both', 'http', 'https'];
+    public const LEGACY_PROTOCOL_MAP = ['allow' => 'both', 'redirect' => 'https', 'https_only' => 'https'];
+
+    /** @return array{defaultPath:string,root:string,aliases:list<array{prefix:string,root:string}>,protocol:string,access:array{stream:array{allow:list<string>,deny:list<string>},admin:array{allow:list<string>,deny:list<string>}}} */
     public static function defaults(): array
     {
-        return ['defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'port' => 0];
+        return [
+            'defaultPath' => '/',
+            'root' => 'auto',
+            'aliases' => [],
+            'protocol' => 'both',
+            'access' => [
+                'stream' => ['allow' => [], 'deny' => []],
+                'admin' => ['allow' => [], 'deny' => []],
+            ],
+        ];
+    }
+
+    /** 协议归一：接受新旧值；非法抛 PublishTlsException。 */
+    public static function normalizeProtocol(mixed $raw, string $default = 'both'): string
+    {
+        if ($raw === null || $raw === '') {
+            return $default;
+        }
+        if (!is_string($raw)) {
+            throw new PublishTlsException('publish.protocol.invalid', 'publish.protocol 只能是 both/http/https（兼容 allow/redirect/https_only）');
+        }
+        $value = strtolower(trim($raw));
+        $value = self::LEGACY_PROTOCOL_MAP[$value] ?? $value;
+        if (!in_array($value, self::PROTOCOLS, true)) {
+            throw new PublishTlsException('publish.protocol.invalid', 'publish.protocol 只能是 both/http/https（兼容 allow/redirect/https_only）');
+        }
+        return $value;
+    }
+
+    /**
+     * 归一访问控制列表：allow/deny 支持数组或逗号/空白分隔字符串；IP 或 CIDR 校验。
+     *
+     * @return array{allow:list<string>,deny:list<string>}
+     */
+    public static function normalizeAccessPair(mixed $input, array $base, string $field): array
+    {
+        if ($input === null || $input === '') {
+            return $base;
+        }
+        if (!is_array($input)) {
+            throw new PublishTlsException('publish.access.invalid', $field . ' 必须是 {allow:[],deny:[]}');
+        }
+        $out = [];
+        foreach (['allow', 'deny'] as $kind) {
+            $raw = array_key_exists($kind, $input) ? $input[$kind] : ($base[$kind] ?? []);
+            $items = [];
+            if (is_array($raw)) {
+                foreach ($raw as $item) {
+                    if (!is_scalar($item)) {
+                        throw new PublishTlsException('publish.access.invalid', "{$field}.{$kind} 只能包含 IP/CIDR 字符串");
+                    }
+                    $items[] = ['value' => (string)$item, 'line' => 0];
+                }
+            } elseif (is_string($raw)) {
+                // 多行 textarea：保留行号，便于错误信息定位到具体行。
+                $lineNo = 0;
+                foreach (preg_split('/\r\n|\n|\r/', $raw) ?: [] as $line) {
+                    $lineNo++;
+                    foreach (preg_split('/[\s,]+/', trim((string)$line)) ?: [] as $item) {
+                        if (trim((string)$item) === '') {
+                            continue;
+                        }
+                        $items[] = ['value' => (string)$item, 'line' => $lineNo];
+                    }
+                }
+            } elseif ($raw !== null) {
+                throw new PublishTlsException('publish.access.invalid', "{$field}.{$kind} 必须是数组或以逗号分隔的字符串");
+            }
+            $clean = [];
+            foreach ($items as $item) {
+                $entry = trim((string)($item['value'] ?? ''));
+                if ($entry === '') {
+                    continue;
+                }
+                if (!self::validIpCidr($entry)) {
+                    $lineNo = (int)($item['line'] ?? 0);
+                    $where = $lineNo > 0 ? " 第 {$lineNo} 行" : '';
+                    throw new PublishTlsException('publish.access.invalid', "{$field}.{$kind}{$where} 包含无效 IP/CIDR: {$entry}");
+                }
+                $clean[] = $entry;
+            }
+            $out[$kind] = array_values(array_unique($clean));
+        }
+        return $out;
+    }
+
+    /** @return array{stream:array{allow:list<string>,deny:list<string>},admin:array{allow:list<string>,deny:list<string>}} */
+    public static function normalizeAccess(mixed $input, array $base): array
+    {
+        if ($input === null) {
+            return $base;
+        }
+        if (!is_array($input)) {
+            throw new PublishTlsException('publish.access.invalid', 'publish.access 必须是含 stream/admin 的对象');
+        }
+        return [
+            'stream' => self::normalizeAccessPair($input['stream'] ?? null, $base['stream'] ?? ['allow' => [], 'deny' => []], 'publish.access.stream'),
+            'admin' => self::normalizeAccessPair($input['admin'] ?? null, $base['admin'] ?? ['allow' => [], 'deny' => []], 'publish.access.admin'),
+        ];
+    }
+
+    public static function validIpCidr(string $value): bool
+    {
+        $value = trim($value);
+        if ($value === '') {
+            return false;
+        }
+        if (!str_contains($value, '/')) {
+            return filter_var($value, FILTER_VALIDATE_IP) !== false;
+        }
+        [$ip, $bits] = explode('/', $value, 2);
+        if (filter_var($ip, FILTER_VALIDATE_IP) === false || preg_match('/^\d+$/', $bits) !== 1) {
+            return false;
+        }
+        $bits = (int)$bits;
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
+            return $bits >= 0 && $bits <= 32;
+        }
+        return $bits >= 0 && $bits <= 128;
     }
 
     /**
@@ -51,7 +184,7 @@ final class PublishSettings
             }
         }
         if (in_array($segments[0], self::RESERVED_SEGMENTS, true)) {
-            throw new \InvalidArgumentException($field . ' 不能使用保留名（admin/api/assets/legacy）');
+            throw new \InvalidArgumentException($field . ' 不能使用应用保留名（admin/api/assets/legacy/login/logout/signin/account/channels/system/monitor/profiles/services/plugins）');
         }
         return '/' . implode('/', $segments);
     }
@@ -117,9 +250,11 @@ final class PublishSettings
      *
      * @param array<string,mixed> $input
      * @param array<string,mixed> $appConfig
-     * @return array{defaultPath:string,root:string,aliases:list<array{prefix:string,root:string}>,port:int}
+     * @param array<string,mixed> $options 保留参数（历史调用兼容；当前未使用）
+     * @param array<string,mixed>|null $base 已保存设置（协议/访问控制缺省时继承）
+     * @return array{defaultPath:string,root:string,aliases:list<array{prefix:string,root:string}>,protocol:string,access:array{stream:array{allow:list<string>,deny:list<string>},admin:array{allow:list<string>,deny:list<string>}}}
      */
-    public static function validate(array $input, array $appConfig): array
+    public static function validate(array $input, array $appConfig, array $options = [], ?array $base = null): array
     {
         $settings = self::defaults();
         if (array_key_exists('defaultPath', $input) && $input['defaultPath'] !== null) {
@@ -131,13 +266,7 @@ final class PublishSettings
             // 兼容设计里的 publish.storage 别名。
             $settings['root'] = self::normalizeRoot($input['storage'], 'publish.storage');
         }
-        if (array_key_exists('port', $input) && $input['port'] !== null && $input['port'] !== '') {
-            $port = (int)$input['port'];
-            if ($port !== 0 && ($port < 1024 || $port > 65535)) {
-                throw new \InvalidArgumentException('publish.port 需在 1024-65535（0 关闭）');
-            }
-            $settings['port'] = $port;
-        }
+        // 2026-12-28 用户新口径：独立流端口配置已取消（旧 publish.port 输入忽略，不再落盘/渲染）。
         $aliases = [];
         $rawAliases = $input['aliases'] ?? [];
         if (!is_array($rawAliases)) {
@@ -184,14 +313,22 @@ final class PublishSettings
         foreach ($settings['aliases'] as $i => $alias) {
             self::assertRootUsable($alias['root'], $appConfig, "publish.aliases.{$i}.root");
         }
+
+        // 2026-12-28 新口径：流协议（both/http/https）+ 流/管理访问控制；证书管理配置已移除。
+        $baseResolved = $base !== null ? self::resolve($base) : null;
+        $rawProtocol = array_key_exists('protocol', $input) ? $input['protocol'] : ($baseResolved['protocol'] ?? 'both');
+        $settings['protocol'] = self::normalizeProtocol($rawProtocol, $baseResolved['protocol'] ?? 'both');
+        $baseAccess = $baseResolved['access'] ?? self::defaults()['access'];
+        $rawAccess = array_key_exists('access', $input) ? $input['access'] : null;
+        $settings['access'] = self::normalizeAccess($rawAccess, $baseAccess);
         return $settings;
     }
 
     /**
-     * 读取已保存设置（默认值补齐；保留 aliases 形状）。
+     * 读取已保存设置（默认值补齐；保留 aliases 形状；协议/访问控制缺省继承默认值）。
      *
      * @param array<string,mixed> $stored
-     * @return array{defaultPath:string,root:string,aliases:list<array{prefix:string,root:string}>,port:int}
+     * @return array{defaultPath:string,root:string,aliases:list<array{prefix:string,root:string}>,protocol:string,access:array{stream:array{allow:list<string>,deny:list<string>},admin:array{allow:list<string>,deny:list<string>}}}
      */
     public static function resolve(array $stored): array
     {
@@ -203,9 +340,6 @@ final class PublishSettings
         if (isset($stored['root']) && is_string($stored['root']) && $stored['root'] !== '') {
             $settings['root'] = $stored['root'];
         }
-        if (isset($stored['port'])) {
-            $settings['port'] = (int)$stored['port'];
-        }
         $aliases = [];
         foreach ((array)($stored['aliases'] ?? []) as $alias) {
             if (is_array($alias) && isset($alias['prefix']) && is_string($alias['prefix']) && $alias['prefix'] !== '' && $alias['prefix'] !== '/') {
@@ -213,6 +347,34 @@ final class PublishSettings
             }
         }
         $settings['aliases'] = array_values($aliases);
+        $storedProtocol = $stored['protocol'] ?? 'both';
+        if (is_string($storedProtocol)) {
+            $normalized = strtolower(trim($storedProtocol));
+            $normalized = self::LEGACY_PROTOCOL_MAP[$normalized] ?? $normalized;
+            $settings['protocol'] = in_array($normalized, self::PROTOCOLS, true) ? $normalized : 'both';
+        } else {
+            $settings['protocol'] = 'both';
+        }
+        $storedAccess = is_array($stored['access'] ?? null) ? $stored['access'] : [];
+        foreach (['stream', 'admin'] as $kind) {
+            $pair = is_array($storedAccess[$kind] ?? null) ? $storedAccess[$kind] : [];
+            $allow = [];
+            $deny = [];
+            foreach ([\Streaming\Kernel\AccessRule::normalizeList($pair['allow'] ?? []), \Streaming\Kernel\AccessRule::normalizeList($pair['deny'] ?? [])] as $idx => $list) {
+                $clean = [];
+                foreach ($list as $entry) {
+                    if (self::validIpCidr((string)$entry)) {
+                        $clean[] = trim((string)$entry);
+                    }
+                }
+                if ($idx === 0) {
+                    $allow = array_values(array_unique($clean));
+                } else {
+                    $deny = array_values(array_unique($clean));
+                }
+            }
+            $settings['access'][$kind] = ['allow' => $allow, 'deny' => $deny];
+        }
         return $settings;
     }
 

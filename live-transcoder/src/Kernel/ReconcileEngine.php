@@ -33,6 +33,9 @@ final class ReconcileEngine
 
     public function loadChannel(string $name): ChannelConfig
     {
+        if (!ChannelName::isValid($name)) {
+            throw new \RuntimeException("频道名不合法: {$name}");
+        }
         $path = rtrim($this->tvlistDir, '/\\') . DIRECTORY_SEPARATOR . $name . '.tvlist';
         if (!is_file($path)) {
             throw new \RuntimeException("频道配置不存在: {$name}");
@@ -65,8 +68,9 @@ final class ReconcileEngine
         $this->refreshRuntimeLogSettings();
         $config = $this->loadChannel($name);
         $config = $this->withActiveSource($config);
-        $plan = $this->planner->plan($config, $this->context);
-        $preflight = $this->preflight->run($plan, $this->context, $this->skipPreflight);
+        $planContext = $this->context->withChannelId($this->ensureChannelId($name));
+        $plan = $this->planner->plan($config, $planContext);
+        $preflight = $this->preflight->run($plan, $planContext, $this->skipPreflight);
         return ['config' => $config, 'plan' => $plan, 'preflight' => $preflight];
     }
 
@@ -163,26 +167,35 @@ final class ReconcileEngine
      *
      * @return array{config:ChannelConfig,plan:TaskPlan,preflight:list<array<string,mixed>>}
      */
-    public function planRaw(string $name, string $raw, bool $runPreflight = false): array
+    public function planRaw(string $name, string $raw, bool $runPreflight = false, ?string $channelId = null): array
     {
+        if (!ChannelName::isValid($name)) {
+            throw new \RuntimeException('频道名只能包含字母、数字、点、下划线和短横线，且以字母或数字开头，最长 128 字符');
+        }
         $this->refreshRuntimeLogSettings();
         $config = $this->loader->loadString($raw, $name);
-        $plan = $this->planner->plan($config, $this->context);
+        // 2026-12-28：保存前预演也使用最终 channel_id（显式指定/已入库/名称派生），follow 目录才与入库一致。
+        $resolvedId = ($channelId !== null && ChannelId::isValid($channelId)) ? $channelId : $this->ensureChannelId($name);
+        $planContext = $this->context->withChannelId($resolvedId);
+        $plan = $this->planner->plan($config, $planContext);
         // W70/T4-46：新建 tmpfs 频道做容量准入（已有频道编辑不拦；启动时由 reconcile 再判）。
         if (!is_file($this->channelPath($name))) {
-            $admissionError = $this->tmpfsAdmissionError($config);
+            $admissionError = $this->tmpfsAdmissionError($config, $resolvedId);
             if ($admissionError !== null) {
                 throw new \RuntimeException($admissionError);
             }
         }
         $preflight = $runPreflight
-            ? $this->preflight->run($plan, $this->context, $this->skipPreflight)
+            ? $this->preflight->run($plan, $planContext, $this->skipPreflight)
             : [];
         return ['config' => $config, 'plan' => $plan, 'preflight' => $preflight];
     }
 
     private function channelPath(string $name): string
     {
+        if (!ChannelName::isValid($name)) {
+            throw new \RuntimeException("频道名不合法: {$name}");
+        }
         return rtrim($this->tvlistDir, '/\\') . DIRECTORY_SEPARATOR . $name . '.tvlist';
     }
 
@@ -192,10 +205,13 @@ final class ReconcileEngine
      * 公式：可容纳频道数上限 capacity = floor(挂载总量 × 90% / 本频道 storage.maxBytes)；
      * 同挂载已有 tmpfs 频道数（不含本频道）达到上限、或使用率 ≥95% 时拒绝，返回明确原因。
      */
-    /** T4-80~T4-82：全局 storage 配置片段（来自 RuntimeContext::storage）。 */
+    /** T4-80~T4-82：全局 storage 配置片段（来自 RuntimeContext::storage）；2026-12-28 同时带 paths 供 follow 解析。 */
     private function appStorageConfig(): array
     {
-        return ['storage' => (array)($this->context->storage ?? [])];
+        return [
+            'storage' => (array)($this->context->storage ?? []),
+            'paths' => (array)($this->context->paths ?? []),
+        ];
     }
 
     /**
@@ -216,13 +232,13 @@ final class ReconcileEngine
         return false;
     }
 
-    private function tmpfsAdmissionError(ChannelConfig $config): ?string
+    private function tmpfsAdmissionError(ChannelConfig $config, ?string $channelId = null): ?string
     {
         $type = strtolower(trim((string)$config->get('storage.type', 'disk')));
         $memory = \Streaming\Infrastructure\TmpfsManager::channelMemoryOutputs(
             $this->appStorageConfig(),
             $config->data,
-            $this->ensureChannelId($config->name)
+            $channelId !== null && ChannelId::isValid($channelId) ? $channelId : $this->ensureChannelId($config->name)
         );
         if ($type !== 'tmpfs' && $memory === []) {
             return null;
@@ -241,7 +257,7 @@ final class ReconcileEngine
         }
         $mount = \Streaming\Infrastructure\StorageGuard::mountPoint($dir);
         $existing = 0;
-        foreach (glob(rtrim($this->tvlistDir, '/\\') . '/*.tvlist') ?: [] as $file) {
+        foreach (ChannelName::tvlistFiles($this->tvlistDir) as $file) {
             $otherName = basename($file, '.tvlist');
             if ($otherName === $config->name) {
                 continue;
@@ -306,7 +322,7 @@ final class ReconcileEngine
         $summary = ['channels' => [], 'spawned' => 0, 'stopped' => 0, 'errors' => 0];
         $seen = [];
 
-        $files = glob(rtrim($this->tvlistDir, '/\\') . '/*.tvlist') ?: [];
+        $files = ChannelName::tvlistFiles($this->tvlistDir);
         sort($files);
 
         foreach ($files as $file) {
@@ -330,7 +346,7 @@ final class ReconcileEngine
                     $this->store->setObservedState($config->name, 'STOPPED');
                     // T4-82：禁用/停止时清空内存输出目录内容（目录保留；重启不触发）。
                     foreach ($this->memoryOutputsFor($config, $channelId) as $memOut) {
-                        \Streaming\Infrastructure\TmpfsManager::clearChannelDir($this->appStorageConfig(), $memOut['mount'], $channelId);
+                        \Streaming\Infrastructure\TmpfsManager::clearChannelDir($this->appStorageConfig(), $memOut['mount'], $channelId, (string)($memOut['root'] ?? ''));
                     }
                     $summary['stopped'] += $result['stopped'];
                     $summary['channels'][] = ['name' => $name, 'desired' => 'off', 'observed' => 'STOPPED', 'error' => null];
@@ -378,7 +394,7 @@ final class ReconcileEngine
                         break;
                     }
                 }
-                $admissionError = $hasActiveTask ? null : $this->tmpfsAdmissionError($config);
+                $admissionError = $hasActiveTask ? null : $this->tmpfsAdmissionError($config, $channelId);
                 if ($admissionError !== null) {
                     $previous = (string)($channel['observed_state'] ?? '');
                     if ($previous !== 'PAUSED') {
@@ -448,8 +464,9 @@ final class ReconcileEngine
                 }
 
                 $config = $this->withActiveSource($config);
-                $plan = $this->planner->plan($config, $this->context);
-                $this->preflight->run($plan, $this->context, $this->skipPreflight);
+                $planContext = $this->context->withChannelId($channelId);
+                $plan = $this->planner->plan($config, $planContext);
+                $this->preflight->run($plan, $planContext, $this->skipPreflight);
 
                 if ($this->store->latestPlanDigest($config->name) !== $config->digest) {
                     $this->store->savePlanSnapshot($config->name, $config->digest, $this->planToArray($plan));
@@ -532,7 +549,7 @@ final class ReconcileEngine
     public function onDemandChannels(): array
     {
         $names = [];
-        foreach (glob(rtrim($this->tvlistDir, '/\\') . '/*.tvlist') ?: [] as $file) {
+        foreach (ChannelName::tvlistFiles($this->tvlistDir) as $file) {
             try {
                 $config = $this->loader->loadFile($file);
             } catch (\Throwable $e) {

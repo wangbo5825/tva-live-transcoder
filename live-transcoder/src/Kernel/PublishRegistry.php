@@ -151,6 +151,24 @@ final class PublishRegistry
     }
 
     /**
+     * 是否存在需要重新应用的发布状态（入口/设置/映射状态任一非空）。
+     * 用于删除/切换策略时判断“历史派生映射”是否可能存在，避免从未发布过的频道触发站点应用。
+     */
+    public function hasPublishState(): bool
+    {
+        if (!is_file($this->file)) {
+            return false;
+        }
+        $data = json_decode((string)@file_get_contents($this->file), true);
+        if (!is_array($data)) {
+            return false;
+        }
+        return (is_array($data['entries'] ?? null) && $data['entries'] !== [])
+            || (is_array($data['settings'] ?? null) && $data['settings'] !== [])
+            || (is_array($data['mapping_state'] ?? null) && $data['mapping_state'] !== []);
+    }
+
+    /**
      * 保存映射设置（保留现有 entries 不变）。
      *
      * @param array<string,mixed> $settings
@@ -227,5 +245,106 @@ final class PublishRegistry
         }
         $this->save($filtered);
         return true;
+    }
+
+    /**
+     * 2026-12-25：发布代次。每次 defer 应用/调度 finalizer 递增；finalizer 在写回状态前
+     * 校验代次未被更新，避免较早启动的 finalizer 覆盖后续请求的 pending 状态。
+     */
+    public function generation(): int
+    {
+        if (!is_file($this->file)) {
+            return 0;
+        }
+        $data = json_decode((string)@file_get_contents($this->file), true);
+        return is_array($data) ? (int)($data['publish_generation'] ?? 0) : 0;
+    }
+
+    public function bumpGeneration(): int
+    {
+        $next = 0;
+        $this->mutate(static function (array $data) use (&$next): array {
+            $next = (int)($data['publish_generation'] ?? 0) + 1;
+            $data['publish_generation'] = $next;
+            return $data;
+        });
+        return $next;
+    }
+
+    /**
+     * 2026-12-25：手动删除自动入口后抑制自动映射重建，直到该频道下次保存/切换策略。
+     *
+     * @return array<string,bool> channel => true
+     */
+    public function suppressedChannels(): array
+    {
+        if (!is_file($this->file)) {
+            return [];
+        }
+        $data = json_decode((string)@file_get_contents($this->file), true);
+        $out = [];
+        if (is_array($data) && is_array($data['auto_suppressed'] ?? null)) {
+            foreach ($data['auto_suppressed'] as $channel => $at) {
+                if (is_string($channel) && $channel !== '') {
+                    $out[$channel] = true;
+                }
+            }
+        }
+        return $out;
+    }
+
+    public function suppressAuto(string $channel): void
+    {
+        $this->mutate(static function (array $data) use ($channel): array {
+            if (!is_array($data['auto_suppressed'] ?? null)) {
+                $data['auto_suppressed'] = [];
+            }
+            $data['auto_suppressed'][$channel] = time();
+            return $data;
+        });
+    }
+
+    public function clearAutoSuppression(string $channel): void
+    {
+        $this->mutate(static function (array $data) use ($channel): array {
+            if (is_array($data['auto_suppressed'] ?? null) && array_key_exists($channel, $data['auto_suppressed'])) {
+                unset($data['auto_suppressed'][$channel]);
+                if ($data['auto_suppressed'] === []) {
+                    unset($data['auto_suppressed']);
+                }
+            }
+            return $data;
+        });
+    }
+
+    /**
+     * @param callable(array<string,mixed>):array<string,mixed> $mutator
+     */
+    private function mutate(callable $mutator): void
+    {
+        $data = [];
+        if (is_file($this->file)) {
+            $raw = json_decode((string)@file_get_contents($this->file), true);
+            if (is_array($raw)) {
+                $data = $raw;
+            }
+        }
+        $data = $mutator($data);
+        $json = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if ($json === false) {
+            throw new \RuntimeException('服务访问配置无法序列化');
+        }
+        $dir = dirname($this->file);
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0700, true);
+        }
+        $tmp = $this->file . '.staging-' . bin2hex(random_bytes(4));
+        if (@file_put_contents($tmp, $json) === false) {
+            throw new \RuntimeException('写入服务访问暂存文件失败');
+        }
+        if (!@rename($tmp, $this->file)) {
+            @unlink($tmp);
+            throw new \RuntimeException('替换服务访问配置失败');
+        }
     }
 }

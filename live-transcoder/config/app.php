@@ -65,6 +65,15 @@ return [
     'activity' => [
         'access_log' => getenv('TVA_ACCESS_LOG') ?: '',
     ],
+    // 2026-12-28：总览页主机资源曲线（CPU/内存/网络/GPU）——daemon 周期采样到 host_metrics_samples。
+    // 旧部署的 config/app.php 没有本节时，代码回退默认 2 秒/24h；host_sample_seconds 为兼容别名。
+    'host_sample_seconds' => max(1, (int)(getenv('TVA_HOST_SAMPLE_SECONDS') ?: 2)),
+    'host' => [
+        'sample_seconds' => max(1, (int)(getenv('TVA_HOST_SAMPLE_SECONDS') ?: 2)),
+        'retention_seconds' => 86400,
+        'max_samples' => 50000,
+        'gpu_ttl_seconds' => 5,
+    ],
     // T4-80~T4-82：内存盘优先输出——tmpfs 探测、服务子目录与更严格清理。
     'storage' => [
         'tmpfs' => [

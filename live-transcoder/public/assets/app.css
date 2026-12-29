@@ -142,6 +142,10 @@ td .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
 .tab { border: 0; background: transparent; padding: 9px 12px; color: var(--muted); font-size: 12.5px; font-weight: 600; border-bottom: 2px solid transparent; white-space: nowrap; }
 .tab:hover { color: var(--ink); }
 .tab.active { color: var(--brand); border-bottom-color: var(--brand); }
+/* 2026-12-29：服务访问 4 标签（面板由 JS 按 hash 切换，无 JS 时全部可读）与多行 ACL */
+.tab-panel[hidden] { display: none; }
+.acl-textarea { width: 100%; min-height: 92px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.6; }
+#services-tabs { margin-bottom: 16px; }
 
 /* ===== forms ===== */
 .field { display: flex; flex-direction: column; gap: 6px; }
@@ -163,6 +167,7 @@ textarea { min-height: 88px; resize: vertical; font-family: ui-monospace, SFMono
 .detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
 .detail-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .detail-title h1 { font-size: 19px; margin: 0; }
+.detail-desc { margin-top: 6px; color: var(--muted); font-size: 12.5px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
 .detail-meta { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin-top: 8px; }
 .detail-meta b { color: var(--ink); font-weight: 600; }
 
@@ -306,3 +311,56 @@ html:not(.mode-advanced) .adv-only { display: none !important; }
 .adv-info > summary::-webkit-details-marker { display: none; }
 .adv-info[open] > summary { border-bottom: 1px solid var(--line, #e5e7eb); }
 .row-bad td { background: rgba(220, 38, 38, 0.06); }
+
+/* 2026-12-28：总览页主机资源（Netdata 风格历史曲线；自绘 SVG，无外部依赖）。 */
+.host-monitor { margin-bottom: 12px; position: relative; }
+.host-monitor-hd { align-items: flex-start; flex-wrap: wrap; }
+.host-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.host-ranges { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 9px; background: #f1f5f9; }
+.host-range { border: 0; background: transparent; color: var(--muted); font-size: 12px; font-weight: 600; padding: 5px 9px; border-radius: 7px; white-space: nowrap; }
+.host-range:hover { color: var(--ink); }
+.host-range.active { background: #fff; color: var(--ink); box-shadow: 0 1px 3px rgba(15, 23, 42, .12); }
+.host-live { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.host-live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px rgba(22, 163, 74, .12); }
+.host-live.stale .host-live-dot { background: var(--amber); box-shadow: 0 0 0 3px rgba(217, 119, 6, .14); }
+.host-live.offline .host-live-dot { background: var(--red); box-shadow: 0 0 0 3px rgba(220, 38, 38, .14); }
+.host-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.host-chart-card {
+  background: linear-gradient(180deg, #0d1728 0%, #111f35 100%);
+  border: 1px solid #1e3350; border-radius: 10px; padding: 9px 10px 6px; color: #e6edf7;
+  min-width: 0; transition: border-color .2s, box-shadow .2s;
+}
+.host-chart-card.host-warn { border-color: rgba(245, 158, 11, .55); box-shadow: 0 0 0 1px rgba(245, 158, 11, .12) inset; }
+.host-chart-card.host-high { border-color: rgba(239, 68, 68, .65); box-shadow: 0 0 0 1px rgba(239, 68, 68, .14) inset; }
+.host-chart-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.host-chart-title { display: flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 700; letter-spacing: .1px; color: #f1f5fb; }
+.host-legend-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--host-color, #38bdf8); box-shadow: 0 0 10px var(--host-color, #38bdf8); display: inline-block; flex: 0 0 8px; }
+.host-chart-sub { font-size: 10.5px; color: #93a4bd; margin-top: 2px; }
+.host-chart-now { text-align: right; white-space: nowrap; }
+.host-chart-now strong { font-size: 16px; font-weight: 700; line-height: 1; color: var(--host-color, #38bdf8); font-variant-numeric: tabular-nums; }
+.host-chart-now span { font-size: 10px; color: #93a4bd; margin-left: 3px; }
+.host-chart-canvas { position: relative; height: 100px; margin-top: 5px; }
+.host-svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.host-chart-empty { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; color: #8fa3bd; font-size: 12px; padding: 8px; line-height: 1.6; }
+.host-chart-empty[hidden] { display: none; }
+.host-chart-foot { display: flex; justify-content: space-between; gap: 6px; flex-wrap: wrap; font-size: 10.5px; color: #93a4bd; margin-top: 4px; }
+.host-chart-foot [data-host-note] { color: #b7c4d9; }
+.host-chart-card.host-warn [data-host-note] { color: #fbbf24; }
+.host-chart-card.host-high [data-host-note] { color: #f87171; }
+.host-empty { padding: 28px 12px; text-align: center; color: var(--muted); font-size: 12.5px; }
+.host-tooltip {
+  position: absolute; z-index: 40; pointer-events: none; min-width: 150px; max-width: 250px;
+  background: rgba(8, 15, 28, .96); color: #e6edf7; border: 1px solid #334155; border-radius: 8px;
+  padding: 7px 9px; font-size: 11.5px; line-height: 1.55; box-shadow: 0 8px 24px rgba(0, 0, 0, .35);
+}
+.host-tooltip[hidden] { display: none; }
+.host-tooltip b { font-weight: 700; }
+.host-tooltip .host-tt-row { display: flex; justify-content: space-between; gap: 12px; white-space: nowrap; }
+.host-tooltip .host-tt-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; }
+@media (max-width: 759px) {
+  .host-charts { grid-template-columns: 1fr; }
+}
+@media (max-width: 860px) {
+  .host-monitor-hd { align-items: stretch; }
+  .host-toolbar { justify-content: space-between; }
+}

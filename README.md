@@ -105,7 +105,8 @@ sudo ./install/install.sh
 
 The installer detects the subsystem, prefix, port and PHP, checks the environment,
 deploys files, installs the service and site fragment, and runs a smoke verification.
-`--check` and `--dry-run` show what would happen without changing anything; `--supervisor
+`--check` and `--dry-run` show what would happen without changing anything; `--dry-run` does
+not run any checks and does not mean the installation succeeded; `--supervisor
 systemd|systemd-user|none` selects how the daemon runs.
 
 Upgrades use the `upgrade.sh` from the **new** package (never the one already installed);
@@ -243,7 +244,8 @@ sudo ./install/install.sh
 ```
 
 安装脚本会自动推断子系统、安装前缀、端口与 PHP，依次完成环境检查、文件部署、
-服务托管、站点片段与冒烟验证。`--check`、`--dry-run` 可先预览；
+服务托管、站点片段与冒烟验证。`--check`、`--dry-run` 可先预览（`--dry-run` 不执行检查、
+不写入文件，也不代表安装成功）；
 `--supervisor systemd|systemd-user|none` 选择守护方式。
 
 升级必须使用**新包里的** `upgrade.sh`（不要用已安装目录里的旧脚本），它会先备份代码、

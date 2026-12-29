@@ -26,6 +26,16 @@ final class PublishFragment
     public const REGION_END = '# END tva-publish-access';
     public const REGION_MAP_BEGIN = '# BEGIN tva-publish-map';
     public const REGION_MAP_END = '# END tva-publish-map';
+    public const REGION_PROTO_BEGIN = '# BEGIN tva-publish-protocol';
+    public const REGION_PROTO_END = '# END tva-publish-protocol';
+    public const REGION_TLS_BEGIN = '# BEGIN tva-publish-tls';
+    public const REGION_TLS_END = '# END tva-publish-tls';
+    public const REGION_STATIC_BEGIN = '# BEGIN tva-publish-static';
+    public const REGION_STATIC_END = '# END tva-publish-static';
+    public const REGION_ADMIN_BEGIN = '# BEGIN tva-publish-admin-acl';
+    public const REGION_ADMIN_END = '# END tva-publish-admin-acl';
+    public const REGION_STREAM_ACL_BEGIN = '# BEGIN tva-publish-stream-acl';
+    public const REGION_STREAM_ACL_END = '# END tva-publish-stream-acl';
 
     /** intranet 策略默认放行的私网段（含 IPv4/IPv6 回环，便于本机与 localhost 访问）。 */
     private const INTRANET_CIDRS = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '::1/128'];
@@ -54,17 +64,16 @@ final class PublishFragment
      * - tva-publish-access：按策略限制来源 IP（caddy-access 或 remote_ip）。
      *
      * @param list<array<string,mixed>> $entries
+     * @param array<string,mixed>|null $publishSettings 服务访问设置（协议/TLS）；传入时同时渲染协议限制与 HTTPS 站点块
      * @return array{content:string,rules:array<string,string>,groups:list<array<string,mixed>>,maps:list<array<string,mixed>>,mode:string}
      */
-    public function render(array $entries, string $mode = self::MODE_ACCESS_FILTER): array
+    public function render(array $entries, string $mode = self::MODE_ACCESS_FILTER, ?array $publishSettings = null, ?string $staticViewRoot = null): array
     {
         if (!in_array($mode, [self::MODE_ACCESS_FILTER, self::MODE_REMOTE_IP], true)) {
             throw new \InvalidArgumentException('未知的发布规则渲染方式: ' . $mode);
         }
-        $blocks = [];
         $mapBlocks = [];
         $rules = [];
-        $groups = [];
         $maps = [];
         foreach ($entries as $entry) {
             if (!is_array($entry)) {
@@ -75,17 +84,98 @@ final class PublishFragment
                 $mapBlocks[] = $this->renderMapBlock($entry, $map);
                 $maps[] = $map;
             }
+        }
+        $httpAccess = $this->buildAccessBlocks($entries, $mode, 'tva_access_', '@tvaacc_', $rules);
+        $blocks = $httpAccess['blocks'];
+        $groups = $httpAccess['groups'];
+
+        $original = is_file($this->siteFile) ? (string)file_get_contents($this->siteFile) : '';
+        if ($publishSettings !== null) {
+            // 旧片段尾部的 HTTPS 克隆含重复的受管区块标记；先整体剥离，稍后由本次渲染重新克隆，
+            // 避免清空 ACL / 退出静态视图时把旧克隆里的区块误当作当前 HTTP 站点内容保留。
+            $original = $this->stripTrailingRegion($original, self::REGION_TLS_BEGIN, self::REGION_TLS_END);
+        }
+        $staticBlock = '';
+        $publicRoot = null;
+        $adminBlock = '';
+        $streamAclBlock = '';
+        if ($publishSettings !== null) {
+            $streamAclBlock = $this->renderExceptionAclRegion($entries, $publishSettings, $mode, 'tva_access_', $rules);
+            $adminBlock = $this->renderAdminAclRegion($publishSettings, $mode, 'tva_access_', $rules);
+            if ($staticViewRoot !== null && $staticViewRoot !== ''
+                && preg_match('/^\s*root\s+\*\s+(\S+)\s*$/m', $original, $rootMatch) === 1) {
+                $publicRoot = (string)$rootMatch[1];
+                $staticBlock = $this->renderStaticRegion(
+                    $staticViewRoot,
+                    $publicRoot,
+                    $publishSettings,
+                    $mode,
+                    'tva_access_',
+                    $rules,
+                    true
+                );
+            }
+        }
+        // 缺失区块按调用顺序依次插到 route 最前；最终顺序：
+        // 流 ACL → 访问控制（含单条目例外）→ 协议 → 映射 → 静态默认根 → 管理 ACL → 原 app 处理。
+        // 例外入口的访问策略必须先于协议块执行，保证被拒绝来源直接 403 而不是先收到 308。
+        // 传入发布设置时，即使新渲染为空也必须重写受管区块（空区块即移除），
+        // 否则清空管理/流 ACL 或退出静态视图后旧区块会残留在片段中继续生效。
+        $content = $publishSettings !== null
+            ? $this->replaceNamedRegion($original, self::REGION_ADMIN_BEGIN, self::REGION_ADMIN_END, $adminBlock)
+            : $original;
+        $content = $publishSettings !== null
+            ? $this->replaceNamedRegion($content, self::REGION_STATIC_BEGIN, self::REGION_STATIC_END, $staticBlock)
+            : $content;
+        $content = $this->replaceNamedRegion($content, self::REGION_MAP_BEGIN, self::REGION_MAP_END, implode("\n", $mapBlocks));
+        if ($publishSettings !== null) {
+            $protocol = $this->renderProtocolBlock($entries, $publishSettings);
+            $content = $this->replaceNamedRegion($content, self::REGION_PROTO_BEGIN, self::REGION_PROTO_END, $protocol);
+        }
+        $content = $this->replaceNamedRegion($content, self::REGION_BEGIN, self::REGION_END, implode("\n", $blocks));
+        $tlsGroups = [];
+        if ($publishSettings !== null) {
+            $content = $this->replaceNamedRegion($content, self::REGION_STREAM_ACL_BEGIN, self::REGION_STREAM_ACL_END, $streamAclBlock);
+            // 旧片段可能已有区块但顺序不同，统一整理为固定顺序后再克隆。
+            $content = $this->arrangeManagedRegions($content);
+            // 18443 与 18100 提供同一完整站点（管理界面/API/静态资源/流）；克隆 HTTP 站点并加 TLS 与独立实例名。
+            $tlsSite = $this->renderHttpsSiteFromHttp($content, $entries, $mode, $publishSettings, $staticViewRoot, $rules);
+            $content = $this->replaceTrailingRegion($content, self::REGION_TLS_BEGIN, self::REGION_TLS_END, $tlsSite);
+        }
+        return [
+            'content' => $content,
+            'rules' => $rules,
+            'groups' => $groups,
+            'maps' => $maps,
+            'mode' => $mode,
+            'tls_groups' => $tlsGroups,
+        ];
+    }
+
+    /**
+     * @param list<array<string,mixed>> $entries
+     * @param array<string,string> $rules
+     * @return array{blocks:list<string>,groups:list<array<string,mixed>>}
+     */
+    private function buildAccessBlocks(array $entries, string $mode, string $instancePrefix, string $matcherPrefix, array &$rules): array
+    {
+        $blocks = [];
+        $groups = [];
+        foreach ($entries as $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
             $paths = $this->entryPaths($entry);
             if ($paths === []) {
                 continue;
             }
             $policy = $this->policy($entry);
             $key = $this->groupKey($entry, $policy);
-            $matcher = '@tvaacc_' . $key;
+            $matcher = $matcherPrefix . $key;
             $ruleFile = rtrim($this->rulesDir, '/\\') . '/tva-access-' . $key . '.rules';
             if ($mode === self::MODE_ACCESS_FILTER) {
                 $rules[$ruleFile] = $this->renderRules($policy);
-                $blocks[] = $this->renderAccessFilterBlock($entry, $matcher, $ruleFile, $policy['default']);
+                $blocks[] = $this->renderAccessFilterBlock($entry, $matcher, $ruleFile, $policy['default'], $instancePrefix);
             } else {
                 $blocks[] = $this->renderRemoteIpBlock($entry, $matcher, $policy);
             }
@@ -102,27 +192,405 @@ final class PublishFragment
                 'loopback_allowed' => AccessRule::allows('127.0.0.1', (string)($entry['access'] ?? 'intranet'), $policy['allow'], $policy['deny']),
             ];
         }
+        return ['blocks' => $blocks, 'groups' => $groups];
+    }
 
-        $original = is_file($this->siteFile) ? (string)file_get_contents($this->siteFile) : '';
-        $content = $this->replaceNamedRegion($original, self::REGION_MAP_BEGIN, self::REGION_MAP_END, implode("\n", $mapBlocks));
-        $content = $this->replaceNamedRegion($content, self::REGION_BEGIN, self::REGION_END, implode("\n", $blocks));
+    /**
+     * HTTP 站点的协议策略区块：redirect 返回 308，https_only 返回 403；allow 不输出。
+     *
+     * @param list<array<string,mixed>> $entries
+     * @param array<string,mixed> $settings
+     */
+    private function renderProtocolBlock(array $entries, array $settings): string
+    {
+        // 新口径流协议：https = HTTP 流跳转 HTTPS；both/http 不限制（http-only 在 HTTPS 站点拒绝流）。
+        if ((string)($settings['protocol'] ?? 'both') !== 'https') {
+            return '';
+        }
+        $paths = [];
+        foreach ($entries as $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            foreach ($this->entryPaths($entry) as $path) {
+                $paths[$path] = true;
+            }
+        }
+        if ($paths === []) {
+            return '';
+        }
+        return "\t@tva_proto_http path " . implode(' ', array_keys($paths))
+            . "\n\tredir @tva_proto_http https://{host}:18443{uri} 308";
+    }
 
-        return [
-            'content' => $content,
-            'rules' => $rules,
-            'groups' => $groups,
-            'maps' => $maps,
-            'mode' => $mode,
-        ];
+    /**
+     * 从已渲染的 HTTP 站点克隆出 18443 HTTPS 完整站点（同管理面/流/静态根），替换访问实例名/匹配器名避免冲突。
+     *
+     * @param list<array<string,mixed>> $entries
+     * @param array<string,mixed> $settings
+     * @param array<string,string> $rules
+     */
+    private function renderHttpsSiteFromHttp(
+        string $httpContent,
+        array $entries,
+        string $mode,
+        array $settings,
+        ?string $staticViewRoot,
+        array &$rules,
+    ): string {
+        $cert = trim((string)($settings['_tls_cert'] ?? ''));
+        $key = trim((string)($settings['_tls_key'] ?? ''));
+        if ($cert === '' || $key === '') {
+            return '';
+        }
+        if (preg_match('/^[ \t]*http:\/\/[^\s{]+\s*\{/m', $httpContent, $m, PREG_OFFSET_CAPTURE) !== 1) {
+            return '';
+        }
+        $start = (int)$m[0][1];
+        $bracePos = strpos($httpContent, '{', $start);
+        if ($bracePos === false) {
+            return '';
+        }
+        $depth = 0;
+        $end = null;
+        $len = strlen($httpContent);
+        for ($i = $bracePos; $i < $len; $i++) {
+            $ch = $httpContent[$i];
+            if ($ch === '{') {
+                $depth++;
+            } elseif ($ch === '}') {
+                $depth--;
+                if ($depth === 0) {
+                    $end = $i + 1;
+                    break;
+                }
+            }
+        }
+        if ($end === null) {
+            return '';
+        }
+        $block = substr($httpContent, $start, $end - $start);
+        $block = preg_replace('/^([ \t]*)http:\/\/[^\s{]+\s*\{/m', '$1https://:18443 {', $block, 1);
+        $nl = strpos($block, "\n");
+        if ($nl === false) {
+            return '';
+        }
+        $block = substr($block, 0, $nl + 1) . "\ttls {$cert} {$key}\n" . substr($block, $nl + 1);
+        if ($staticViewRoot !== null && $staticViewRoot !== ''
+            && preg_match('/^\s*root\s+\*\s+(\S+)\s*$/m', $block, $rm) === 1) {
+            $httpsStatic = $this->renderStaticRegion(
+                $staticViewRoot,
+                (string)$rm[1],
+                $settings,
+                $mode,
+                'tva_access_',
+                $rules,
+                true,
+                true,
+                true
+            );
+            $block = $this->replaceNamedRegion($block, self::REGION_STATIC_BEGIN, self::REGION_STATIC_END, $httpsStatic);
+        }
+        $httpsProto = '';
+        if ((string)($settings['protocol'] ?? 'both') === 'http') {
+            $paths = [];
+            foreach ($entries as $entry) {
+                if (!is_array($entry)) {
+                    continue;
+                }
+                foreach ($this->entryPaths($entry) as $path) {
+                    $paths[$path] = true;
+                }
+            }
+            if ($paths !== []) {
+                $httpsProto = "\t@tva_proto_https path " . implode(' ', array_keys($paths))
+                    . "\n\trespond @tva_proto_https 403";
+            }
+        }
+        // HTTPS 克隆的协议块必须位于例外访问控制之后（ACL 先返回 403，不先给 308/协议回应）。
+        $block = $this->replaceNamedRegionAfter($block, self::REGION_END, self::REGION_PROTO_BEGIN, self::REGION_PROTO_END, $httpsProto);
+        // 同进程内 access_filter 实例名与命名 matcher 必须唯一。
+        $block = str_replace(
+            ['name tva_access_', '@tvaacc_', '@tva_static_', '@tva_acl_'],
+            ['name tva_tls_', '@tvaacc_tls_', '@tva_static_tls_', '@tva_acl_tls_'],
+            $block
+        );
+        return self::REGION_TLS_BEGIN . "\n" . $block . "\n" . self::REGION_TLS_END;
+    }
+    /**
+     * 历史方法：12-28 旧版 HTTPS 独立端口站点块（同映射与访问策略，TLS 由推导模式决定）。
+     * 新口径已由 renderHttpsSiteFromHttp() 克隆完整 HTTP 站点替代；此方法保留但不再被生产调用。
+     *
+     * @param list<array<string,mixed>> $entries
+     * @param array<string,mixed> $settings
+     * @param array<string,string> $rules
+     * @param list<array<string,mixed>> $tlsGroups
+     */
+    private function renderTlsSite(array $entries, string $mode, array $settings, array &$rules, array &$tlsGroups, ?string $staticViewRoot = null): string
+    {
+        $tls = is_array($settings['tls'] ?? null) ? $settings['tls'] : PublishTls::defaults();
+        $tlsMode = strtolower(trim((string)($tls['mode'] ?? 'internal')));
+        $port = (int)($tls['https_port'] ?? 0);
+        $portOk = ($tlsMode === 'acme' && $port === 443) || ($port >= 1024 && $port <= 65535);
+        if (!$portOk || !in_array($tlsMode, ['internal', 'file', 'acme'], true)) {
+            return '';
+        }
+        if ($tlsMode === 'acme' && ((string)($tls['domain'] ?? '') === '' || $port !== 443)) {
+            return '';
+        }
+        if ($tlsMode === 'file' && ((string)($tls['cert'] ?? '') === '' || (string)($tls['key'] ?? '') === '')) {
+            return '';
+        }
+        $internalCertNote = '';
+        $tlsCert = trim((string)($tls['cert'] ?? ''));
+        $tlsKey = trim((string)($tls['key'] ?? ''));
+        if ($tlsMode === 'acme') {
+            $address = 'https://' . trim((string)$tls['domain']) . ':443';
+            $tlsLine = 'tls ' . trim((string)$tls['email']);
+        } elseif ($tlsMode === 'file') {
+            $address = 'https://:' . $port;
+            $tlsLine = 'tls ' . $tlsCert . ' ' . $tlsKey;
+        } else {
+            $address = 'https://:' . $port;
+            if ($tlsCert !== '' && $tlsKey !== '') {
+                // 内部模式：使用本地生成的自签 SAN 证书（等价替代 tls internal；无主机名 catch-all 无法签发 leaf）。
+                $tlsLine = 'tls ' . $tlsCert . ' ' . $tlsKey;
+                $internalCertNote = "\t# 内部证书（本地生成的自签 SAN 证书；替代 tls internal 以支持无主机名 catch-all 握手）\n";
+            } else {
+                $tlsLine = 'tls internal';
+            }
+        }
+        $mapBlocks = [];
+        foreach ($entries as $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            $map = $this->mapping($entry);
+            if ($map !== null) {
+                $mapBlocks[] = $this->renderMapBlock($entry, $map);
+            }
+        }
+        $tlsAccess = $this->buildAccessBlocks($entries, $mode, 'tva_tls_', '@tvaacc_', $rules);
+        $tlsGroups = $tlsAccess['groups'];
+        // 访问控制必须在映射之前：handle_path/file_server 是终止型处理器，放在后面会让 403 分支永远不可达。
+        $body = implode("\n", array_merge($tlsAccess['blocks'], $mapBlocks));
+        if ($staticViewRoot !== null && $staticViewRoot !== '') {
+            $staticBlock = $this->renderStaticRegion($staticViewRoot, null, $settings, $mode, 'tva_tls_', $rules, false, false);
+            if ($staticBlock !== '') {
+                $body .= ($body !== '' ? "\n" : '') . $staticBlock;
+            }
+        }
+        $indented = $body !== '' ? (string)preg_replace('/^/m', "\t", $body) . "\n" : '';
+        $out = self::REGION_TLS_BEGIN . "\n"
+            . $address . " {\n"
+            . "\t# 由 live-transcoder 控制面生成（HTTPS 流站：同映射/访问策略；不含管理面）\n"
+            . $internalCertNote
+            . "\t" . $tlsLine . "\n"
+            . "\theader -Server -X-Powered-By\n";
+        if (!empty($tls['hsts'])) {
+            $out .= "\theader Strict-Transport-Security \"max-age=31536000\"\n";
+        }
+        $out .= "\troute {\n" . $indented . "\t\trespond 404\n\t}\n}\n" . self::REGION_TLS_END;
+        return $out;
+    }
+
+    /**
+     * 2026-12-28：默认发布静态根区域。
+     *
+     * Caddy root 的作用域会持续影响后续处理器，不能在主 route 顶层切换 root；
+     * 这里用“路径正则匹配的嵌套 route”承载 root+file_server，未匹配时原 app root 不受影响。
+     * 全局流 ACL 使用 Caddy 原生 remote_ip 匹配（回环通过 not remote_ip 豁免 deny）。
+     *
+     * @param array<string,mixed> $settings
+     * @param array<string,string> $rules
+     */
+    private function renderStaticRegion(
+        string $viewRoot,
+        ?string $publicRoot,
+        array $settings,
+        string $mode,
+        string $instancePrefix,
+        array &$rules,
+        bool $restoreRoot,
+        bool $applyProtocol = true,
+        bool $httpsScheme = false,
+    ): string {
+        $viewRoot = rtrim($viewRoot, '/\\');
+        if ($viewRoot === '') {
+            return '';
+        }
+        $prefix = (string)($settings['defaultPath'] ?? '/');
+        // 精确排除应用路由（不能写 /api*，否则合法频道 id=api1 会被误排除/绕过 ACL）。
+        $reserved = '/admin /admin/* /api /api/* /assets /assets/* /legacy /legacy/* '
+            . '/login /login/* /logout /signin /account /account/* /channels /channels/* '
+            . '/system /system/* /monitor /profiles /services /plugins /plugins/* /';
+        $regex = $prefix === '/'
+            ? '^/[a-z0-9]+(/|$)'
+            : '^' . rtrim($prefix, '/') . '/[a-z0-9]+(/|$)';
+        $conditions = "\t\tpath_regexp {$regex}\n"
+            . "\t\tnot path {$reserved}\n";
+        $out = "\t@tva_static_files {\n" . $conditions . "\t}\n";
+        // 访问控制优先于协议跳转/拒绝：不允许的来源直接 403，不泄露重定向。
+        $acl = $this->effectiveAcl(is_array($settings['access']['stream'] ?? null) ? $settings['access']['stream'] : []);
+        $out .= $this->renderAclForMatcher('@tva_static_files', $conditions, $acl);
+        if ($applyProtocol) {
+            $protocol = (string)($settings['protocol'] ?? 'both');
+            if (!$httpsScheme && $protocol === 'https') {
+                $out .= "\tredir @tva_static_files https://{host}:18443{uri} 308\n";
+            } elseif ($httpsScheme && $protocol === 'http') {
+                $out .= "\trespond @tva_static_files 403\n";
+            }
+        }
+        $out .= "\troute @tva_static_files {\n"
+            . "\t\troot * {$viewRoot}\n"
+            . "\t\tfile_server\n"
+            . "\t\trespond 404\n"
+            . "\t}\n";
+        return $out;
+    }
+
+    /**
+     * 全局流/管理 ACL 有效规则：deny 优先；allow 为空=默认允许；回环豁免由 Caddy not remote_ip 实现，不删除 deny 规则。
+     *
+     * @param array<string,mixed> $pair
+     * @return array{default:string,allow:list<string>,deny:list<string>}
+     */
+    private function effectiveAcl(array $pair): array
+    {
+        $allow = self::normalizeAclList($pair['allow'] ?? []);
+        $deny = self::normalizeAclList($pair['deny'] ?? []);
+        if ($allow === []) {
+            return ['default' => 'allow', 'allow' => [], 'deny' => $deny];
+        }
+        foreach (['127.0.0.0/8', '::1/128'] as $loop) {
+            if (!in_array($loop, $allow, true)) {
+                $allow[] = $loop;
+            }
+        }
+        return ['default' => 'block', 'allow' => array_values(array_unique($allow)), 'deny' => $deny];
+    }
+
+    /** @return list<string> */
+    private static function normalizeAclList(mixed $value): array
+    {
+        $out = [];
+        foreach (\Streaming\Kernel\AccessRule::normalizeList($value) as $item) {
+            $item = trim((string)$item);
+            if ($item !== '') {
+                $out[] = $item;
+            }
+        }
+        return array_values(array_unique($out));
+    }
+
+    /**
+     * 为给定条件渲染全局 ACL 守卫（Caddy 原生 remote_ip 匹配，不依赖 access_filter 模块）。
+     *
+     * @param string $matcher 基础 matcher 名（如 @tva_static_files），用于生成 _deny/_notallow 守卫名
+     * @param string $conditions 以两个 tab 缩进的条件行（含 path/path_regexp/not path）
+     * @param array{default:string,allow:list<string>,deny:list<string>} $acl
+     */
+    private function renderAclForMatcher(string $matcher, string $conditions, array $acl): string
+    {
+        $out = '';
+        if ($acl['deny'] !== []) {
+            $gname = $matcher . '_deny';
+            $out .= "\t{$gname} {\n" . $conditions
+                . "\t\tremote_ip " . implode(' ', $acl['deny']) . "\n"
+                . "\t\tnot remote_ip 127.0.0.0/8 ::1/128\n"
+                . "\t}\n"
+                . "\trespond {$gname} 403\n";
+        }
+        if ($acl['allow'] !== []) {
+            $gname = $matcher . '_notallow';
+            $out .= "\t{$gname} {\n" . $conditions
+                . "\t\tnot remote_ip " . implode(' ', $acl['allow']) . "\n"
+                . "\t}\n"
+                . "\trespond {$gname} 403\n";
+        }
+        return $out;
+    }
+
+    /**
+     * 例外流路径的全局流 ACL 区块。
+     *
+     * @param list<array<string,mixed>> $entries
+     * @param array<string,mixed> $settings
+     * @param array<string,string> $rules
+     */
+    private function renderExceptionAclRegion(array $entries, array $settings, string $mode, string $instancePrefix, array &$rules): string
+    {
+        $stream = is_array($settings['access']['stream'] ?? null) ? $settings['access']['stream'] : [];
+        $acl = $this->effectiveAcl($stream);
+        if ($acl['allow'] === [] && $acl['deny'] === []) {
+            return '';
+        }
+        $paths = [];
+        foreach ($entries as $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            foreach ($this->entryPaths($entry) as $path) {
+                $paths[$path] = true;
+            }
+        }
+        if ($paths === []) {
+            return '';
+        }
+        $conditions = "\t\tpath " . implode(' ', array_keys($paths)) . "\n";
+        return $this->renderAclForMatcher('@tva_acl_stream', $conditions, $acl);
+    }
+
+    /**
+     * 管理面/API ACL 区块（/admin、/api、登录等；精确路径，豁免两种 health 探活路径）。
+     *
+     * @param array<string,mixed> $settings
+     * @param array<string,string> $rules
+     */
+    private function renderAdminAclRegion(array $settings, string $mode, string $instancePrefix, array &$rules): string
+    {
+        $admin = is_array($settings['access']['admin'] ?? null) ? $settings['access']['admin'] : [];
+        $acl = $this->effectiveAcl($admin);
+        if ($acl['allow'] === [] && $acl['deny'] === []) {
+            return '';
+        }
+        $conditions = "\t\tpath /admin /admin/* /api /api/* /login /login/* /logout /signin /account /account/* /legacy /legacy/*\n"
+            . "\t\tnot path /api/v1/health /api/v1/health/* /admin/api/v1/health /admin/api/v1/health/*\n";
+        return $this->renderAclForMatcher('@tva_acl_admin', $conditions, $acl);
+    }
+    /**
+     * 移除位于文件末尾的受管区块（用于重新生成 HTTPS 克隆站点前清掉旧副本）。
+     */
+    private function stripTrailingRegion(string $original, string $begin, string $end): string
+    {
+        $pattern = '/^[ \t]*' . preg_quote($begin, '/') . '.*?' . preg_quote($end, '/') . '[ \t]*\R?/ms';
+        return (string)preg_replace($pattern, '', $original, 1);
+    }
+
+    /**
+     * 仅替换/追加位于文件末尾的受管区块（用于 HTTPS 站点块）。
+     */
+    private function replaceTrailingRegion(string $original, string $begin, string $end, string $block): string
+    {
+        $pattern = '/^[ \t]*' . preg_quote($begin, '/') . '.*?' . preg_quote($end, '/') . '[ \t]*\R?/ms';
+        $region = $block === '' ? '' : rtrim($block) . "\n";
+        if (preg_match($pattern, $original) === 1) {
+            return (string)preg_replace($pattern, $region, $original, 1);
+        }
+        if ($region === '') {
+            return $original;
+        }
+        return rtrim($original) . (trim($original) === '' ? '' : "\n\n") . $region;
     }
 
     /**
      * T4-87/W90：专用流端口站点片段（只提供流映射，无管理界面/API，/admin* 返回 404）。
      *
      * @param list<array<string,mixed>> $entries
+     * @param array<string,mixed>|null $publishSettings 传入时应用协议策略（专流端口同样 HTTP 308/403）
      * @return array{content:string,rules:array<string,string>,groups:list<array<string,mixed>>,maps:list<array<string,mixed>>,mode:string}
      */
-    public function renderDedicated(array $entries, int $port, string $mode = self::MODE_ACCESS_FILTER): array
+    public function renderDedicated(array $entries, int $port, string $mode = self::MODE_ACCESS_FILTER, ?array $publishSettings = null, ?string $staticViewRoot = null): array
     {
         if ($port < 1024 || $port > 65535) {
             throw new \InvalidArgumentException('专用流端口需在 1024-65535');
@@ -130,10 +598,8 @@ final class PublishFragment
         if (!in_array($mode, [self::MODE_ACCESS_FILTER, self::MODE_REMOTE_IP], true)) {
             throw new \InvalidArgumentException('未知的发布规则渲染方式: ' . $mode);
         }
-        $blocks = [];
         $mapBlocks = [];
         $rules = [];
-        $groups = [];
         $maps = [];
         foreach ($entries as $entry) {
             if (!is_array($entry)) {
@@ -144,36 +610,27 @@ final class PublishFragment
                 $mapBlocks[] = $this->renderMapBlock($entry, $map);
                 $maps[] = $map;
             }
-            $paths = $this->entryPaths($entry);
-            if ($paths === []) {
-                continue;
-            }
-            $policy = $this->policy($entry);
-            $key = $this->groupKey($entry, $policy);
-            $matcher = '@tvaacc_' . $key;
-            $ruleFile = rtrim($this->rulesDir, '/\\') . '/tva-access-' . $key . '.rules';
-            if ($mode === self::MODE_ACCESS_FILTER) {
-                $rules[$ruleFile] = $this->renderRules($policy);
-                // 专用流端口与主站点在同一 Caddy 进程内：access_filter 实例名必须唯一，避免重名冲突。
-                $blocks[] = $this->renderAccessFilterBlock($entry, $matcher, $ruleFile, $policy['default'], 'tva_stream_');
-            } else {
-                $blocks[] = $this->renderRemoteIpBlock($entry, $matcher, $policy);
-            }
-            $groups[] = [
-                'entry' => (string)($entry['id'] ?? ''),
-                'channel' => (string)($entry['channel'] ?? ''),
-                'paths' => $paths,
-                'policy' => (string)($entry['access'] ?? 'intranet'),
-                'default' => $policy['default'],
-                'allow' => $policy['allow'],
-                'deny' => $policy['deny'],
-                'key' => $key,
-                'loopback_allowed' => AccessRule::allows('127.0.0.1', (string)($entry['access'] ?? 'intranet'), $policy['allow'], $policy['deny']),
-            ];
         }
-        $body = implode("\n", $mapBlocks);
+        $access = $this->buildAccessBlocks($entries, $mode, 'tva_stream_', '@tvaacc_', $rules);
+        $blocks = $access['blocks'];
+        $groups = $access['groups'];
+        $protocol = $publishSettings !== null ? $this->renderProtocolBlock($entries, $publishSettings) : '';
+        $body = '';
+        // 顺序：访问控制 → 协议策略 → 映射（映射为终止型，必须最后）；例外拒绝优先返回 403。
         if ($blocks !== []) {
-            $body .= ($body !== '' ? "\n" : '') . implode("\n", $blocks);
+            $body .= implode("\n", $blocks);
+        }
+        if ($protocol !== '') {
+            $body .= ($body !== '' ? "\n" : '') . $protocol;
+        }
+        if ($mapBlocks !== []) {
+            $body .= ($body !== '' ? "\n" : '') . implode("\n", $mapBlocks);
+        }
+        if ($publishSettings !== null && $staticViewRoot !== null && $staticViewRoot !== '') {
+            $staticBlock = $this->renderStaticRegion($staticViewRoot, null, $publishSettings, $mode, 'tva_stream_', $rules, false, true);
+            if ($staticBlock !== '') {
+                $body .= ($body !== '' ? "\n" : '') . $staticBlock;
+            }
         }
         $indented = $body !== '' ? (string)preg_replace('/^/m', "\t\t", $body) . "\n" : '';
         $content = ":{$port} {\n"
@@ -303,7 +760,8 @@ final class PublishFragment
      * 目录顶层是否有越权符号链接。
      *
      * 输出目录由本系统写，顶层链接通常是配置错误；但 T4-35 的单码率兼容别名
-     * （master.m3u8 -> playlist.m3u8）是发布入口必须支持的，因此只拒绝指向目录外的链接。
+     * （master.m3u8 -> playlist.m3u8）是发布入口必须支持的，即使目标尚未落盘（悬空）也必须放行。
+     * 兼容别名只允许单段相对文件名目标；绝对路径、..、反斜杠、多段路径、链接链与目录外目标一律拒绝。
      */
     public static function containsSymlink(string $dir): bool
     {
@@ -314,7 +772,6 @@ final class PublishFragment
         if ($realDir === false) {
             return false;
         }
-        $prefix = rtrim($realDir, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
         foreach (scandir($dir) ?: [] as $item) {
             if ($item === '.' || $item === '..') {
                 continue;
@@ -323,14 +780,54 @@ final class PublishFragment
             if (!is_link($path)) {
                 continue;
             }
-            $real = realpath($path);
-            // 同目录内解析（如 master.m3u8 -> playlist.m3u8）允许；悬空或指向目录外一律拒绝。
-            if ($real !== false && str_starts_with($real, $prefix)) {
-                continue;
+            if (!self::symlinkStaysInside($realDir, $path)) {
+                return true;
             }
-            return true;
         }
         return false;
+    }
+
+    /**
+     * 判断输出目录内的符号链接是否安全：HLS 兼容别名只允许**单段相对文件名**目标。
+     *
+     * 目标必须匹配 ^[A-Za-z0-9._-]+$ 且不含 `..`（拒绝 `/`、`\`、绝对路径、盘符、UNC、多段路径与目录自身），
+     * 避免 POSIX 对反斜杠目录名/中间 symlink+`..` 的解析差异造成越界；目标尚未落盘（悬空）时放行，
+     * 但若目标/链接 realpath 落在目录外、目标是目录、或链接自指则拒绝。
+     */
+    private static function symlinkStaysInside(string $realDir, string $linkPath): bool
+    {
+        $target = @readlink($linkPath);
+        if (!is_string($target) || $target === '' || str_contains($target, "\0")) {
+            return false;
+        }
+        // 仅允许单段相对文件名：不含路径分隔符/反斜杠/盘符，且拒绝 .、.. 与任何 .. 子串。
+        if ($target === '.' || $target === '..' || str_contains($target, '..')
+            || preg_match('/^[A-Za-z0-9._-]+$/', $target) !== 1) {
+            return false;
+        }
+        if ($target === basename($linkPath)) {
+            return false; // 自指链接
+        }
+        $dir = rtrim($realDir, '/\\');
+        $prefix = $dir . '/';
+        $targetPath = $dir . '/' . $target;
+        if (is_link($targetPath)) {
+            // 目标本身是链接时，必须解析到目录内；悬空或外部目标拒绝。
+            $resolvedTarget = realpath($targetPath);
+            if ($resolvedTarget === false || !str_starts_with($resolvedTarget . '/', $prefix)) {
+                return false;
+            }
+        }
+        $resolved = realpath($linkPath);
+        if ($resolved !== false) {
+            if (!str_starts_with($resolved . '/', $prefix)) {
+                return false;
+            }
+            if (is_dir($resolved)) {
+                return false; // 别名目标必须是文件（或尚未创建），不能是目录
+            }
+        }
+        return true;
     }
 
     /**
@@ -492,6 +989,63 @@ final class PublishFragment
         }
         $insertAt = $pos + strlen('route {') + 1;
         return substr($original, 0, $insertAt) . $region . substr($original, $insertAt);
+    }
+
+    /**
+     * 把路由级受管区块整理为固定顺序：流 ACL → 访问控制 → 协议 → 映射 → 静态根 → 管理 ACL。
+     * 兼容旧片段已有区块但顺序不符合新口径的迁移（访问控制必须早于协议/跳转）。
+     */
+    private function arrangeManagedRegions(string $content): string
+    {
+        $regions = [
+            [self::REGION_STREAM_ACL_BEGIN, self::REGION_STREAM_ACL_END],
+            [self::REGION_BEGIN, self::REGION_END],
+            [self::REGION_PROTO_BEGIN, self::REGION_PROTO_END],
+            [self::REGION_MAP_BEGIN, self::REGION_MAP_END],
+            [self::REGION_STATIC_BEGIN, self::REGION_STATIC_END],
+            [self::REGION_ADMIN_BEGIN, self::REGION_ADMIN_END],
+        ];
+        $blocks = [];
+        foreach ($regions as [$begin, $end]) {
+            $pattern = '/^[ \t]*' . preg_quote($begin, '/') . '.*?' . preg_quote($end, '/') . '[ \t]*\R?/ms';
+            if (preg_match($pattern, $content) === 1) {
+                if (preg_match($pattern, $content, $match) === 1) {
+                    $blocks[] = rtrim((string)$match[0]);
+                }
+                $content = (string)preg_replace($pattern, '', $content, 1);
+            }
+        }
+        if ($blocks === []) {
+            return $content;
+        }
+        $pos = strpos($content, 'route {');
+        if ($pos === false) {
+            return $content;
+        }
+        $insertAt = $pos + strlen('route {') + 1;
+        return substr($content, 0, $insertAt) . implode("\n", $blocks) . "\n" . substr($content, $insertAt);
+    }
+
+    /**
+     * 替换受管区块；不存在且 block 非空时优先插入到指定锚点区块之后，避免插到 route 最前破坏顺序。
+     */
+    private function replaceNamedRegionAfter(string $original, string $anchorEnd, string $begin, string $end, string $block): string
+    {
+        $pattern = '/^[ \t]*' . preg_quote($begin, '/') . '.*?' . preg_quote($end, '/') . '[ \t]*\R?/ms';
+        if (preg_match($pattern, $original) === 1) {
+            $region = $block === '' ? '' : $begin . "\n" . rtrim($block) . "\n" . $end . "\n";
+            return (string)preg_replace($pattern, $region, $original, 1);
+        }
+        if ($block === '') {
+            return $original;
+        }
+        $anchorPattern = '/^[ \t]*' . preg_quote($anchorEnd, '/') . '[ \t]*\R?/m';
+        if (preg_match($anchorPattern, $original, $anchorMatch, PREG_OFFSET_CAPTURE) === 1) {
+            $insertAt = (int)$anchorMatch[0][1] + strlen((string)$anchorMatch[0][0]);
+            $region = $begin . "\n" . rtrim($block) . "\n" . $end . "\n";
+            return substr($original, 0, $insertAt) . $region . substr($original, $insertAt);
+        }
+        return $this->replaceNamedRegion($original, $begin, $end, $block);
     }
 
     /**

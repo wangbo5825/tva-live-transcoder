@@ -179,11 +179,21 @@
     const raw = textarea ? textarea.value : "";
     const digest = form.dataset.digest || "";
     const channelName = form.dataset.channel || formChannelName(form);
-    if (!channelName) {
-      feedback(box, "bad", "请先在第一步填写频道名");
+    const nameInput = form.querySelector('input[name="channel"]');
+    const nameError = channelNameError(channelName);
+    if (nameError) {
+      setFieldError(nameInput, nameError);
+      feedback(box, "bad", nameError);
       return;
     }
+    setFieldError(nameInput, "");
     form.dataset.channel = channelName;
+    const policySel = form.querySelector("#wiz-publish-policy");
+    if (formMode(form) === "edit" && policySel && policySel.getAttribute("data-original") === "auto" && policySel.value === "none") {
+      if (!window.confirm("切换为“只处理，不发布”会移除此前自动创建的发布入口并应用映射，是否继续保存？")) {
+        return;
+      }
+    }
 
     button.disabled = true;
     try {
@@ -231,6 +241,41 @@
     return form.dataset.channel || "";
   }
 
+  // 2026-12-24：频道名规则（仅字母、数字、点、下划线、短横线，以字母或数字开头，最长 128 字符）。
+  const CHANNEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+  function channelNameError(name) {
+    const value = String(name || "").trim();
+    if (value === "") return "请填写频道名";
+    if (!CHANNEL_NAME_RE.test(value)) {
+      return "频道名仅允许字母、数字、点、下划线、短横线，且以字母或数字开头；不支持中文和空格，最长 128 字符";
+    }
+    return "";
+  }
+  function setFieldError(input, message) {
+    if (!input) return;
+    const field = input.closest(".field") || input.parentElement;
+    let node = field ? field.querySelector('[data-field-error="1"]') : null;
+    if (!node && field && message) {
+      node = document.createElement("div");
+      node.className = "hint";
+      node.setAttribute("data-field-error", "1");
+      node.style.color = "#b91c1c";
+      field.appendChild(node);
+    }
+    if (node) node.textContent = message || "";
+    if (message) input.setAttribute("aria-invalid", "true");
+    else input.removeAttribute("aria-invalid");
+    if (message && typeof input.focus === "function") {
+      try { input.focus(); } catch (e) { /* 忽略聚焦失败 */ }
+    }
+  }
+  document.addEventListener("input", (event) => {
+    const target = event.target;
+    if (target && target.matches && target.matches('input[name="channel"], #new-channel-name')) {
+      setFieldError(target, "");
+    }
+  });
+
   function errorText(data) {
     return (data && data.errors ? data.errors : [])
       .map((item) => (item.field ? item.field + ": " : "") + (item.message || ""))
@@ -244,12 +289,16 @@
     }
     const box = form.querySelector("#config-feedback") || form.querySelector("[data-feedback]");
     const name = formChannelName(form);
-    const textarea = form.querySelector("textarea");
-    const raw = textarea ? textarea.value : "";
-    if (!name) {
-      feedback(box, "bad", "请填写频道名");
+    const nameInput = form.querySelector('input[name="channel"]');
+    const nameError = channelNameError(name);
+    if (nameError) {
+      setFieldError(nameInput, nameError);
+      feedback(box, "bad", nameError);
       return false;
     }
+    setFieldError(nameInput, "");
+    const textarea = form.querySelector("textarea");
+    const raw = textarea ? textarea.value : "";
 
     button.disabled = true;
     try {
@@ -359,10 +408,24 @@
         body: JSON.stringify({ raw: raw, if_digest: "", force: false, channel_id: channelId }),
       });
       if (response.ok && data && data.ok) {
-        toast("频道已创建", "ok");
+        const publishInfo = data.data && data.data.publish ? data.data.publish : null;
+        const publishFailed = !!(publishInfo && publishInfo.attempted && publishInfo.ok === false);
+        const publishOk = !!(publishInfo && publishInfo.ok === true);
+        const publishText = publishOk
+          ? (publishInfo.status === "publishing" ? "发布中（稍后生效）" : "已发布（启动后可访问）")
+          : (publishFailed ? "未发布 · 发布失败" : "");
+        const startInfo = data.data && data.data.auto_start ? data.data.auto_start : null;
+        const startFailed = !!(startInfo && startInfo.attempted && startInfo.ok === false);
+        const startText = startFailed
+          ? ("自动启动失败" + (startInfo.reason ? "：" + startInfo.reason : ""))
+          : ((startInfo && startInfo.attempted && startInfo.ok) ? "已自动启动" : "");
+        toast("频道已创建"
+          + (startText !== "" ? " · " + startText : "")
+          + (publishText !== "" ? " · " + publishText : ""),
+          (publishFailed || startFailed) ? "error" : "ok");
         setTimeout(() => {
           window.location.href = withBase("/channels/" + encodeURIComponent(name) + "?tab=config");
-        }, 700);
+        }, (publishFailed || startFailed) ? 1600 : 700);
         return;
       }
       const errors = errorText(data);
@@ -372,6 +435,182 @@
       feedback(box, "bad", "请求失败：" + e.message);
     } finally {
       button.disabled = false;
+    }
+  }
+
+  // 2026-12-24：删除频道确认对话框（不使用浏览器原生 confirm）。
+  // 展示频道名/ID、运行实例与 PID、归档目标与清理范围；必须输入频道名才能确认；
+  // 执行中禁用防重复，失败保留配置并可重试，成功提示后回频道列表。
+  async function openDeleteChannelDialog(button) {
+    const name = String(button.dataset.channel || "");
+    const root = document.getElementById("modal-root");
+    if (!name || !root) {
+      return;
+    }
+    let payload = null;
+    let loadError = "";
+    try {
+      const res = await api(channelUrl(name));
+      if (res.response.ok && res.data && res.data.ok && res.data.data) {
+        payload = res.data.data;
+      } else {
+        loadError = (res.data && res.data.message) || "无法读取频道信息";
+      }
+    } catch (e) {
+      loadError = "请求失败：" + (e.message || "未知错误");
+    }
+    const channel = payload && payload.channel ? payload.channel : {};
+    const channelId = String(channel.channel_id || "");
+    const tasks = payload && Array.isArray(payload.tasks) ? payload.tasks : null;
+    let instancesHtml = "";
+    if (loadError !== "") {
+      instancesHtml = '<div class="inline-note warn"><div style="flex:1">无法获取运行实例信息（'
+        + escapeHtml(loadError) + "）；删除时仍会先尝试停止该频道任务。</div></div>";
+    } else if (!tasks) {
+      instancesHtml = '<div class="inline-note warn"><div style="flex:1">无法获取运行实例信息；删除时仍会先尝试停止该频道任务。</div></div>';
+    } else {
+      const instances = [];
+      tasks.forEach((task) => {
+        const pid = Number(task.pid || 0);
+        if (pid > 0) {
+          instances.push({ role: String(task.role || "任务"), state: String(task.state || ""), pid: pid });
+        }
+      });
+      if (instances.length === 0) {
+        instancesHtml = "<div>当前无运行实例</div>";
+      } else {
+        instancesHtml = '<div>当前运行实例 ' + instances.length + " 个：</div>"
+          + '<div class="mono" style="margin-top:4px">' + instances.map((inst) =>
+            escapeHtml(inst.role + " · " + (inst.state || "运行中") + " · PID " + inst.pid)
+          ).join("<br>") + "</div>";
+      }
+    }
+    const archiveText = "config/tvlist/.archive/" + name + ".<时间戳>.tvlist";
+    root.innerHTML = '<div class="modal-backdrop">'
+      + '<div class="modal" role="dialog" aria-modal="true" aria-labelledby="delete-channel-title">'
+      + '<div class="modal-hd"><h3 class="modal-title" id="delete-channel-title">删除频道：' + escapeHtml(name) + "</h3>"
+      + '<button class="btn btn-sm" data-modal="cancel" type="button">取消</button></div>'
+      + '<div class="modal-bd">'
+      + '<div class="inline-note bad" style="margin-bottom:12px"><div style="flex:1">危险操作：删除后该频道将停止；'
+      + "频道 ID 不会复用，旧地址不会指向新频道。</div></div>"
+      + '<div class="kv">'
+      + '<div class="k">频道</div><div class="v mono">' + escapeHtml(name) + "</div>"
+      + '<div class="k">频道 ID</div><div class="v mono">' + (channelId !== "" ? escapeHtml(channelId) : "—") + "</div>"
+      + '<div class="k">运行实例</div><div class="v">' + instancesHtml + "</div>"
+      + '<div class="k">归档目标</div><div class="v mono">' + escapeHtml(archiveText) + "</div>"
+      + "</div>"
+      + '<div style="margin-top:12px"><strong>将执行：</strong>'
+      + "<ol style=\"margin:6px 0 0 20px\">"
+      + "<li>停止该频道全部运行任务</li>"
+      + "<li>将频道配置归档到 <code>config/tvlist/.archive/</code>，归档后可在此目录找回原配置</li>"
+      + "<li>清理该频道的内存盘输出目录</li>"
+      + "<li>清理该频道的源池记录</li>"
+      + "<li>移除该频道的发布入口并重新应用映射（旧访问地址失效）</li>"
+      + "</ol>"
+      + '<div class="hint" style="margin-top:6px">磁盘/自定义输出目录不自动删除；重新创建时不能复用原频道 ID，需要使用新 ID。</div></div>'
+      + '<div class="field" style="margin-top:14px"><label for="delete-confirm-input">输入频道名确认</label>'
+      + '<input id="delete-confirm-input" data-delete-confirm type="text" autocomplete="off" placeholder="输入 '
+      + escapeHtml(name) + '"></div>'
+      + '<div id="delete-dialog-status" style="margin-top:10px"></div>'
+      + "</div>"
+      + '<div class="modal-ft">'
+      + '<button class="btn" data-modal="cancel" type="button">取消</button>'
+      + '<button class="btn btn-danger" data-modal="confirm" type="button" disabled>确认删除</button>'
+      + "</div></div></div>";
+    const input = root.querySelector("[data-delete-confirm]");
+    const confirmBtn = root.querySelector('[data-modal="confirm"]');
+    const cancelBtns = root.querySelectorAll('[data-modal="cancel"]');
+    const statusBox = document.getElementById("delete-dialog-status");
+    const syncConfirm = () => {
+      if (confirmBtn) {
+        confirmBtn.disabled = !input || String(input.value || "").trim() !== name;
+      }
+    };
+    if (input) {
+      input.addEventListener("input", syncConfirm);
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          if (confirmBtn && !confirmBtn.disabled) confirmBtn.click();
+        }
+      });
+      setTimeout(() => input.focus(), 0);
+    }
+    cancelBtns.forEach((btn) => btn.addEventListener("click", closeModal));
+    if (confirmBtn) {
+      confirmBtn.addEventListener("click", async () => {
+        if (!input || String(input.value || "").trim() !== name) {
+          return;
+        }
+        const setBusy = (busy) => {
+          cancelBtns.forEach((btn) => { btn.disabled = busy; });
+          confirmBtn.disabled = busy || !input || String(input.value || "").trim() !== name;
+        };
+        setBusy(true);
+        confirmBtn.textContent = "正在删除…";
+        if (statusBox) {
+          statusBox.innerHTML = '<div class="inline-note"><div style="flex:1">正在删除频道并归档配置…</div></div>';
+        }
+        try {
+          const { response, data } = await api(channelUrl(name) + "/config", { method: "DELETE" });
+          if (response.ok && data && data.ok) {
+            if (statusBox) {
+              statusBox.innerHTML = '<div class="inline-note ok"><div style="flex:1">频道已删除并归档，正在返回频道列表…</div></div>';
+            }
+            toast("频道已删除并归档", "ok");
+            setTimeout(() => {
+              closeModal();
+              window.location.href = withBase("/channels");
+            }, 700);
+            return;
+          }
+          const message = (data && data.message) || "删除失败";
+          const code = String((data && data.code) || "");
+          if (code === "config.delete_partial") {
+            // 配置已归档、但归档后的清理未完成：不能再提示“配置已保留，可重试”（重试会 404）。
+            if (statusBox) {
+              statusBox.innerHTML = '<div class="inline-note bad"><div style="flex:1">'
+                + escapeHtml(message + " 配置已归档；请刷新频道列表确认，不要重复删除。") + "</div></div>";
+            }
+            toast("配置已归档，但清理未完成，请刷新列表", "error");
+            confirmBtn.textContent = "已归档";
+            confirmBtn.disabled = true;
+            cancelBtns.forEach((btn) => { btn.disabled = false; });
+            return;
+          }
+          if (code === "config.not_found" || response.status === 404) {
+            if (statusBox) {
+              statusBox.innerHTML = '<div class="inline-note bad"><div style="flex:1">'
+                + escapeHtml(message + " 频道配置不存在或已归档；请刷新频道列表确认。") + "</div></div>";
+            }
+            toast("频道配置不存在或已归档，请刷新列表", "error");
+            confirmBtn.textContent = "已不存在";
+            confirmBtn.disabled = true;
+            cancelBtns.forEach((btn) => { btn.disabled = false; });
+            return;
+          }
+          const timeoutLike = /未停止|超时|忙碌|busy|timeout/i.test(message);
+          // 仅已知的“归档前失败”保留配置；其余失败提示刷新确认，避免误判。
+          const hint = timeoutLike
+            ? "仍有实例未停止，配置已保留，可重试。"
+            : "请刷新频道列表确认：频道仍在时可重试；已消失则无需重复删除。";
+          if (statusBox) {
+            statusBox.innerHTML = '<div class="inline-note bad"><div style="flex:1">'
+              + escapeHtml(message + " " + hint) + "</div></div>";
+          }
+          toast(timeoutLike ? "仍有实例未停止，可重试" : "删除失败，请刷新确认后重试", "error");
+          confirmBtn.textContent = "重试删除";
+          setBusy(false);
+        } catch (e) {
+          if (statusBox) {
+            statusBox.innerHTML = '<div class="inline-note bad"><div style="flex:1">请求结果未知：'
+              + escapeHtml((e.message || "未知错误") + "；请刷新频道列表确认，频道仍在时才可重试，不要重复删除。") + "</div></div>";
+          }
+          toast("请求结果未知，请刷新列表确认", "error");
+          confirmBtn.textContent = "刷新后重试";
+          setBusy(false);
+        }
+      });
     }
   }
 
@@ -446,25 +685,38 @@
       saveConfig(target, true);
       return;
     }
-    if (action === "config-delete") {
-      const name = target.dataset.channel || "";
-      if (!window.confirm("确定删除频道 " + name + " ？配置会归档到 .archive，任务将停止。")) {
+    if (action === "publish-channel") {
+      const channel = target.dataset.channel || "";
+      if (!channel) {
         return;
       }
+      const originalLabel = target.textContent || "发布";
       target.disabled = true;
+      target.textContent = "正在发布…";
       try {
-        const { response, data } = await api(channelUrl(name) + "/config", { method: "DELETE" });
+        const { response, data } = await api(channelUrl(channel) + "/publish", { method: "POST" });
         if (response.ok && data && data.ok) {
-          toast("频道已删除并归档", "ok");
-          setTimeout(() => { window.location.href = withBase("/channels"); }, 700);
-        } else {
-          toast((data && data.message) || "删除失败", "error");
+          toast("已发布，正在生效…", "ok");
+          if (target.closest("#quick-create-result")) {
+            target.textContent = "已发布";
+            return;
+          }
+          setTimeout(() => window.location.reload(), 900);
+          return;
         }
+        toast((data && data.message) || "发布失败", "error");
+        target.disabled = false;
+        target.textContent = originalLabel;
       } catch (e) {
         toast("请求失败：" + e.message, "error");
-      } finally {
         target.disabled = false;
+        target.textContent = originalLabel;
       }
+      return;
+    }
+    if (action === "config-delete") {
+      openDeleteChannelDialog(target);
+      return;
     }
   });
 
@@ -549,7 +801,7 @@
       return {
         name: "hls", type: "hls", profile: "",
         target: "",
-        segment: "2", list: "6",
+        segment: "10", list: "6",
         deleteThreshold: memory ? "1" : (defaultOutputStorage.threshold || "3"),
         pathMode: "follow",
         storageMode: memory ? "memory" : "disk",
@@ -702,7 +954,7 @@
           '<select data-field="profile">' + profileOptions(row.profile || "") + "</select></div>" +
           pathFields +
           '<div class="field"><label>切片时长</label>' +
-          '<input type="number" data-field="segment" value="' + escapeHtml(row.segment || "2") + '"></div>' +
+          '<input type="number" data-field="segment" value="' + escapeHtml(row.segment || "10") + '"></div>' +
           '<div class="field"><label>列表长度</label>' +
           '<input type="number" data-field="list" value="' + escapeHtml(row.list || "6") + '"></div>' +
           '<div class="field"><label>过期删除余量</label>' +
@@ -733,6 +985,8 @@
       lines.push("#type " + ((document.getElementById("wiz-type") || {}).value || "transcode"));
       if (desc.trim()) lines.push("#description " + desc.trim());
       lines.push("#enabled " + ((document.getElementById("wiz-enabled") || {}).value || "false"));
+      const publishPolicy = (document.getElementById("wiz-publish-policy") || {}).value || "auto";
+      if (publishPolicy === "none") lines.push("#publish.policy none");
       inputs.forEach((row, i) => {
         if (row.kind === "test") {
           lines.push("#inputs." + i + ".kind test");
@@ -963,6 +1217,7 @@
     document.getElementById("wiz-desc")?.addEventListener("input", buildRaw);
     document.getElementById("wiz-type")?.addEventListener("change", buildRaw);
     document.getElementById("wiz-enabled")?.addEventListener("change", buildRaw);
+    document.getElementById("wiz-publish-policy")?.addEventListener("change", buildRaw);
 
     steps.forEach((item) => item.addEventListener("click", () => show(Number(item.dataset.step))));
     if (prevBtn) prevBtn.addEventListener("click", () => show(step - 1));
@@ -1474,11 +1729,75 @@
       return el ? String(el.value || "").trim() : "";
     };
     const findService = (id) => (pub.services || []).find((s) => s.id === id);
+    // 2026-12-29（QA）：paths 与 access 面板各有保存按钮；错误/状态同时写入两个提示元素，确保当前可见面板能看到 422 原因。
+    const setPublishHint = (text) => {
+      ["publish-settings-hint", "publish-access-hint"].forEach((hintId) => {
+        const el = document.getElementById(hintId);
+        if (el) el.textContent = text;
+      });
+    };
+    // 2026-12-29：服务访问 4 标签切换；URL hash 保存当前标签，刷新/保存后留在原标签。
+    const servicesTabNames = ["entries", "paths", "access", "test"];
+    const servicesTabs = Array.from(document.querySelectorAll("[data-services-tab]"));
+    const servicesPanels = Array.from(document.querySelectorAll("[data-services-panel]"));
+    const activateServicesTab = (name) => {
+      const active = servicesTabNames.includes(name) ? name : "entries";
+      servicesTabs.forEach((el) => {
+        const on = el.getAttribute("data-services-tab") === active;
+        el.classList.toggle("active", on);
+        el.setAttribute("aria-selected", on ? "true" : "false");
+      });
+      servicesPanels.forEach((panel) => {
+        panel.hidden = panel.getAttribute("data-services-panel") !== active;
+      });
+      return active;
+    };
+    const tabFromHash = () => String(window.location.hash || "").replace(/^#/, "");
+    activateServicesTab(tabFromHash());
+    servicesTabs.forEach((el) => el.addEventListener("click", (event) => {
+      event.preventDefault();
+      const name = activateServicesTab(el.getAttribute("data-services-tab") || "entries");
+      if (String(window.location.hash || "") !== "#" + name) {
+        try { window.history.replaceState(null, "", "#" + name); } catch (e) { window.location.hash = name; }
+      }
+    }));
+    window.addEventListener("hashchange", () => activateServicesTab(tabFromHash()));
+    // 2026-12-28 新口径：读取流协议与流/管理访问控制（证书由管理员自行管理，不再有证书表单）。
+    const splitAccessList = (id) => {
+      const el = document.getElementById(id);
+      return String((el && el.value) || "").split(/[\s,]+/).map((x) => x.trim()).filter((x) => x !== "");
+    };
+    const readPublishSettingsPayload = () => {
+      const modeEl = document.getElementById("pub-root-mode");
+      const rootPathEl = document.getElementById("pub-root-path");
+      const defaultPathEl = document.getElementById("pub-default-path");
+      const aliases = [];
+      document.querySelectorAll("#pub-alias-list .pub-alias-row").forEach((row) => {
+        const p = row.querySelector('[data-alias-field="prefix"]');
+        const r = row.querySelector('[data-alias-field="root"]');
+        if (p && String(p.value || "").trim() !== "") aliases.push({ prefix: String(p.value).trim(), root: String((r && r.value) || "auto").trim() || "auto" });
+      });
+      const protocolEl = document.getElementById("pub-protocol");
+      return {
+        defaultPath: String((defaultPathEl && defaultPathEl.value) || "/").trim() || "/",
+        root: (modeEl && modeEl.value === "custom") ? String((rootPathEl && rootPathEl.value) || "").trim() : "auto",
+        aliases,
+        protocol: protocolEl ? String(protocolEl.value || "both") : "both",
+        access: {
+          stream: { allow: splitAccessList("pub-access-stream-allow"), deny: splitAccessList("pub-access-stream-deny") },
+          admin: { allow: splitAccessList("pub-access-admin-allow"), deny: splitAccessList("pub-access-admin-deny") },
+        },
+      };
+    };
 
     const openPublishModal = (id) => {
       const s = id ? findService(id) : null;
       const root = document.getElementById("modal-root");
       if (!root) return;
+      // 2026-12-25（QA）：自动入口的访问策略由同频道/同 target 的手动入口决定时，禁用本处编辑并提示。
+      const manualConflict = !!(s && s.auto_publish && (pub.services || []).some((x) =>
+        x && x.id !== s.id && x.channel === s.channel && !x.auto_publish
+        && String(x.target || "") === String(s.target || "")));
       const channelOptions = (pub.channels || []).map((c) => '<option value="' + escapeHtml(c.name) + '"' + (s && s.channel === c.name ? " selected" : "") + ">" + escapeHtml(c.name) + "</option>").join("");
       const opt = (value, label, current) => '<option value="' + value + '"' + (value === current ? " selected" : "") + ">" + label + "</option>";
       root.innerHTML = '<div class="modal-backdrop"><div class="modal" role="dialog" aria-modal="true">'
@@ -1489,17 +1808,15 @@
         + '<div class="field"><label>媒体类型</label><select id="pb-kind">' + opt("HLS", "HLS", s ? s.kind : "HLS") + opt("DASH", "DASH", s ? s.kind : "HLS") + "</select></div>"
         + '<div class="field"><label>发布模式</label><select id="pb-mode">'
         + opt("frampp-subpath", "frampp 子路径", s ? s.mode : "frampp-subpath")
-        + opt("dedicated-port", "独立端口", s ? s.mode : "frampp-subpath")
         + opt("none", "不发布", s ? s.mode : "frampp-subpath") + "</select></div>"
         + '<div class="field"><label>子路径</label><input id="pb-path" type="text" value="' + escapeHtml(s ? (s.path || "") : "/live/channel") + '"></div>'
-        + '<div class="field"><label>端口</label><input id="pb-port" type="number" value="' + escapeHtml(String(s && s.port ? s.port : "")) + '"></div>'
-        + '<div class="field"><label>访问策略</label><select id="pb-access">'
+        + '<div class="field"><label>访问策略</label><select id="pb-access"' + (manualConflict ? " disabled" : "") + '>'
         + opt("public", "public（公开）", s ? s.access : "intranet")
         + opt("intranet", "intranet（仅内网）", s ? s.access : "intranet")
         + opt("custom", "custom（自定义）", s ? s.access : "intranet") + "</select></div>"
-        + '<div class="field"><label>allow IP/CIDR</label><input id="pb-allow" type="text" value="' + escapeHtml(s && Array.isArray(s.allow) ? s.allow.join(", ") : "") + '"></div>'
-        + '<div class="field full"><label>deny IP/CIDR（优先）</label><input id="pb-deny" type="text" value="' + escapeHtml(s && Array.isArray(s.deny) ? s.deny.join(", ") : "") + '"></div>'
-        + '</div><div class="inline-note" style="margin-top:12px">子路径需唯一；独立端口 1024-65535；deny 优先。</div></div>'
+        + '<div class="field full"><label>allow IP/CIDR（每行一个，也可逗号分隔）</label><textarea id="pb-allow" class="acl-textarea" rows="3"' + (manualConflict ? " disabled" : "") + ' placeholder="每行一个 IP/CIDR">' + escapeHtml(s && Array.isArray(s.allow) ? s.allow.join("\n") : "") + '</textarea></div>'
+        + '<div class="field full"><label>deny IP/CIDR（优先，每行一个）</label><textarea id="pb-deny" class="acl-textarea" rows="3"' + (manualConflict ? " disabled" : "") + ' placeholder="每行一个 IP/CIDR">' + escapeHtml(s && Array.isArray(s.deny) ? s.deny.join("\n") : "") + '</textarea></div>'
+        + '</div>' + (manualConflict ? '<div class="inline-note" style="margin-top:12px">该自动入口的访问策略跟随同频道/同目标的手动入口（当前存在手动入口）；此处修改不会生效，请在手动入口上修改。</div>' : '') + '<div class="inline-note" style="margin-top:12px">子路径需唯一；独立端口发布已取消；deny 优先。</div></div>'
         + '<div class="modal-ft"><button class="btn" data-modal="cancel">取消</button><button class="btn btn-primary" data-modal="save">保存</button></div></div></div>';
       root.querySelectorAll('[data-modal="cancel"]').forEach((b) => b.addEventListener("click", closeModal));
       root.querySelector('[data-modal="save"]').addEventListener("click", async () => {
@@ -1510,7 +1827,7 @@
           kind: pval("pb-kind"),
           mode: pval("pb-mode"),
           path: pval("pb-path"),
-          port: pval("pb-port"),
+          port: 0,
           access: pval("pb-access"),
           allow: pval("pb-allow"),
           deny: pval("pb-deny"),
@@ -1582,7 +1899,6 @@
         return;
       }
       if (action === "publish-settings-save" || action === "publish-settings-apply") {
-        const hint = document.getElementById("publish-settings-hint");
         const initEl = document.getElementById("publish-settings-init");
         let psInit = {};
         try { psInit = JSON.parse((initEl && initEl.textContent) || "{}"); } catch (e) { psInit = {}; }
@@ -1591,34 +1907,20 @@
           btn.disabled = true;
           try {
             const { response, data } = await api(appBase + "/api/v1/publish/apply", { method: "POST", body: JSON.stringify({}) });
-            if (hint) hint.textContent = (data && data.message) || (response.ok ? "已应用并发布" : "应用失败");
+            setPublishHint((data && data.message) || (response.ok ? "已应用并发布" : "应用失败"));
             if (response.ok && data && data.ok) { window.setTimeout(() => window.location.reload(), 800); }
-          } catch (e) { if (hint) hint.textContent = "请求失败：" + e.message; } finally { btn.disabled = false; }
+          } catch (e) { setPublishHint("请求失败：" + e.message); } finally { btn.disabled = false; }
           return;
         }
-        const modeEl = document.getElementById("pub-root-mode");
-        const rootPathEl = document.getElementById("pub-root-path");
-        const defaultPathEl = document.getElementById("pub-default-path");
-        const portEl = document.getElementById("pub-port");
-        const aliases = [];
-        document.querySelectorAll("#pub-alias-list .pub-alias-row").forEach((row) => {
-          const p = row.querySelector('[data-alias-field="prefix"]');
-          const r = row.querySelector('[data-alias-field="root"]');
-          if (p && String(p.value || "").trim() !== "") aliases.push({ prefix: String(p.value).trim(), root: String((r && r.value) || "auto").trim() || "auto" });
-        });
-        const payload = {
-          defaultPath: String((defaultPathEl && defaultPathEl.value) || "/").trim() || "/",
-          root: (modeEl && modeEl.value === "custom") ? String((rootPathEl && rootPathEl.value) || "").trim() : "auto",
-          aliases,
-          port: Number((portEl && portEl.value) || 0),
+        const payload = Object.assign(readPublishSettingsPayload(), {
           if_digest: String(psInit.digest || ""),
-        };
+        });
         const fmtAffected = (list) => (Array.isArray(list) ? list : []).map((a) => "· " + a.channel + "/" + a.output + "：" + ((a.old_urls || []).join(", ") || "未暴露") + " → " + ((a.new_urls || []).join(", ") || "未暴露")).join("\n");
         btn.disabled = true;
         try {
           const pv = await api(appBase + "/api/v1/publish/settings", { method: "PUT", body: JSON.stringify(Object.assign({}, payload, { preview: true })) });
           if (!(pv.response.ok && pv.data && pv.data.ok)) {
-            if (hint) hint.textContent = (pv.data && pv.data.message) || "保存失败";
+            setPublishHint((pv.data && pv.data.message) || "保存失败");
             return;
           }
           const affected = (pv.data.data && pv.data.data.affected) || [];
@@ -1626,12 +1928,12 @@
           if (!window.confirm(msg)) return;
           const { response, data } = await api(appBase + "/api/v1/publish/settings", { method: "PUT", body: JSON.stringify(payload) });
           if (response.ok && data && data.ok) {
-            if (hint) hint.textContent = "已保存，应用并发布后生效（未发布 404 属预期）";
+            setPublishHint("已保存，应用并发布后生效（未发布 404 属预期）");
             window.setTimeout(() => window.location.reload(), 800);
-          } else if (hint) {
-            hint.textContent = (data && data.message) || "保存失败";
+          } else {
+            setPublishHint((data && data.message) || "保存失败");
           }
-        } catch (e) { if (hint) hint.textContent = "请求失败：" + e.message; } finally { btn.disabled = false; }
+        } catch (e) { setPublishHint("请求失败：" + e.message); } finally { btn.disabled = false; }
         return;
       }
       if (action === "publish-new") openPublishModal("");
@@ -2006,7 +2308,15 @@
       const url = String((document.getElementById("new-channel-url") || {}).value || "").trim();
       const profile = String((document.getElementById("new-channel-profile") || {}).value || "");
       const description = String((document.getElementById("new-channel-desc") || {}).value || "").trim();
-      if (!name) { feedback(box, "warn", "请填写频道名"); return; }
+      const nameInput = document.getElementById("new-channel-name");
+      const nameError = channelNameError(name);
+      if (nameError) {
+        setFieldError(nameInput, nameError);
+        feedback(box, "warn", nameError);
+        if (nameInput) nameInput.focus();
+        return;
+      }
+      setFieldError(nameInput, "");
       if (!url) { feedback(box, "warn", "请填写输入地址"); return; }
       if (button) button.disabled = true;
       const quickPayload = { name, channel_id: channelId, inputs: [{ url }], profile, description };
@@ -2017,16 +2327,48 @@
           const created = data.data || {};
           const createdName = String(created.channel || name);
           const createdId = String(created.channel_id || channelId || "");
+          const publishInfo = created.publish && typeof created.publish === "object" ? created.publish : null;
+          const publishFailed = !!(publishInfo && publishInfo.attempted && publishInfo.ok === false);
+          const publishOk = !!(publishInfo && publishInfo.ok === true);
+          const startInfo = created.auto_start && typeof created.auto_start === "object" ? created.auto_start : null;
+          const startFailed = !!(startInfo && startInfo.attempted && startInfo.ok === false);
+          const startOk = !!(startInfo && startInfo.attempted && startInfo.ok === true);
           if (box) {
-            box.innerHTML = '<div class="inline-note ok"><div style="flex:1">已创建（停用）' + (createdId ? " · 频道 ID #" + escapeHtml(createdId) : "") + "</div></div>"
+            const publishNote = publishFailed
+              ? '<div class="inline-note warn" style="margin-top:8px"><div style="flex:1">未发布 · 发布失败：'
+                + escapeHtml(publishInfo.reason || publishInfo.message || "未知原因")
+                + ' <button class="btn btn-sm" type="button" data-action="publish-channel" data-channel="'
+                + escapeHtml(createdName) + '">重试发布</button></div></div>'
+              : (publishOk
+                ? '<div class="inline-note ok" style="margin-top:8px"><div style="flex:1">'
+                  + escapeHtml(publishInfo.status === "publishing" ? "发布中（稍后生效）" : "已发布（启动后可访问）")
+                  + (publishInfo.url ? " · " + escapeHtml(publishInfo.url) : "")
+                  + "</div></div>"
+                : "");
+            const startMsg = startInfo
+              ? (startFailed
+                ? (startInfo.message || ("自动启动失败：" + (startInfo.reason || "未知原因")))
+                : (startInfo.message || "频道已创建并自动启动"))
+              : "已创建";
+            const startNote = '<div class="inline-note ' + (startFailed ? "warn" : "ok") + '"><div style="flex:1">'
+              + escapeHtml(startMsg) + (createdId ? " · 频道 ID #" + escapeHtml(createdId) : "")
+              + (startFailed ? ' <button class="btn btn-sm" type="button" data-action="quick-start" data-channel="' + escapeHtml(createdName) + '">重试启动</button>' : "")
+              + "</div></div>";
+            box.innerHTML = startNote
+              + publishNote
               + '<div class="config-actions" style="margin-top:8px">'
-              + '<button class="btn btn-primary btn-sm" type="button" data-action="quick-start" data-channel="' + escapeHtml(createdName) + '">启动</button>'
+              + (!startOk ? '<button class="btn btn-primary btn-sm" type="button" data-action="quick-start" data-channel="' + escapeHtml(createdName) + '">' + (startFailed ? "重试启动" : "启动") + '</button>' : "")
               + '<a class="btn btn-sm" href="' + appBase + "/channels/" + encodeURIComponent(createdName) + '/edit">进入高级配置</a>'
-              + '<a class="btn btn-sm" href="' + appBase + '/services">去服务访问发布</a>'
+              + '<a class="btn btn-sm" href="' + appBase + '/services">服务访问</a>'
               + '<a class="btn btn-sm" href="' + appBase + "/channels/" + encodeURIComponent(createdName) + '">查看频道</a>'
               + "</div>";
           }
-          toast("频道已创建（停用）", "ok");
+          const publishLabel = publishFailed ? "未发布 · 发布失败" : (publishOk ? (publishInfo.status === "publishing" ? "发布中" : "已发布") : "");
+          const startLabel = startFailed ? "启动失败" : (startOk ? "已启动" : "");
+          toast("频道已创建"
+            + (startLabel !== "" ? " · " + startLabel : "")
+            + (publishLabel !== "" ? " · " + publishLabel : ""),
+            (publishFailed || startFailed) ? "error" : "ok");
           return;
         }
         const errors = errorText(data);
@@ -2569,4 +2911,464 @@
     } catch (e) { /* 隐私模式忽略 */ }
     toast(notes[key] || "该功能为商用能力，升级后可用。");
   }, true);
+})();
+
+/* 2026-12-28：总览页主机资源（Netdata 风格自绘 SVG 曲线；无外部依赖）。
+   轮询 /admin/api/v1/system/host-series?range=...；页面隐藏时暂停。 */
+(() => {
+  "use strict";
+  const root = document.getElementById("host-monitor");
+  if (!root) return;
+  const chartsEl = document.getElementById("host-charts");
+  const emptyEl = document.getElementById("host-empty");
+  const liveEl = document.getElementById("host-live");
+  const tooltip = document.getElementById("host-tooltip");
+  const baseMeta = document.querySelector('meta[name="app-base"]');
+  const appBase = baseMeta ? baseMeta.content : "";
+  const endpoint = appBase + (root.dataset.endpoint || "/api/v1/system/host-series");
+  const initEl = document.getElementById("host-series-init");
+  const rangeButtons = Array.from(root.querySelectorAll("[data-host-range]"));
+  let currentRange = root.dataset.range || "30m";
+  let currentData = null;
+  let pollTimer = null;
+  let resizeTimer = null;
+  const POLL_MS = 3000;
+
+  const METRICS = {
+    cpu: { unit: "%", fixedMax: 100, status: (v) => v >= 80 ? "high" : "",
+      series: [{ key: "cpu", label: "CPU", color: "#38bdf8" }] },
+    memory: { unit: "%", fixedMax: 100, status: (v) => v >= 80 ? "high" : "",
+      series: [{ key: "memory", label: "内存", color: "#a78bfa" }] },
+    network: { unit: "B/s", fixedMax: null, status: (v) => v >= 80 ? "high" : "",
+      series: [{ key: "net_rx", label: "接收", color: "#34d399" }, { key: "net_tx", label: "发送", color: "#fbbf24" }] },
+    gpu: { unit: "%", fixedMax: 100, status: (v) => v >= 80 ? "high" : "",
+      series: [{ key: "gpu", label: "GPU", color: "#fbbf24" }, { key: "gpu_mem", label: "显存", color: "#fb923c" }] },
+  };
+
+  function num(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+  function fmtNumber(value, digits) {
+    const n = num(value);
+    return n === null ? "—" : n.toFixed(digits === undefined ? 1 : digits);
+  }
+  function fmtPct(value) {
+    const n = num(value);
+    return n === null ? "—" : n.toFixed(1) + "%";
+  }
+  function fmtRate(value) {
+    const n = num(value);
+    if (n === null) return "—";
+    if (n < 1024) return n.toFixed(0) + " B/s";
+    if (n < 1048576) return (n / 1024).toFixed(1) + " KiB/s";
+    if (n < 1073741824) return (n / 1048576).toFixed(1) + " MiB/s";
+    return (n / 1073741824).toFixed(2) + " GiB/s";
+  }
+  function fmtBytes(value) {
+    const n = num(value);
+    if (n === null) return "—";
+    if (n < 1048576) return (n / 1024).toFixed(0) + " KiB";
+    if (n < 1073741824) return (n / 1048576).toFixed(1) + " MiB";
+    return (n / 1073741824).toFixed(2) + " GiB";
+  }
+  function fmtClock(t) {
+    const n = num(t);
+    if (n === null) return "—";
+    const d = new Date(n * 1000);
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    return hh + ":" + mm + ":" + ss;
+  }
+  function fmtAxis(t, span) {
+    const n = num(t);
+    if (n === null) return "";
+    const d = new Date(n * 1000);
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    if (span > 900) return hh + ":" + mm;
+    return hh + ":" + mm + ":" + String(d.getSeconds()).padStart(2, "0");
+  }
+  function fmtTimeRange(t) {
+    const n = num(t);
+    if (n === null) return "—";
+    const d = new Date(n * 1000);
+    return d.toLocaleDateString([], { month: "2-digit", day: "2-digit" }) + " " + fmtClock(n);
+  }
+  function niceMax(maxValue) {
+    if (!Number.isFinite(maxValue) || maxValue <= 0) return 1;
+    const exp = Math.floor(Math.log10(maxValue));
+    const base = Math.pow(10, exp);
+    const frac = maxValue / base;
+    const nice = frac <= 1 ? 1 : (frac <= 2 ? 2 : (frac <= 5 ? 5 : 10));
+    return nice * base;
+  }
+  function buildSegments(points, bucket) {
+    const out = [];
+    let seg = [];
+    let prev = null;
+    const limit = Math.max(2, bucket || 2) * 3.5;
+    for (const p of points) {
+      if (!p || !Number.isFinite(p[0]) || !Number.isFinite(p[1])) continue;
+      if (prev !== null && p[0] - prev > limit) {
+        if (seg.length) out.push(seg);
+        seg = [];
+      }
+      seg.push(p);
+      prev = p[0];
+    }
+    if (seg.length) out.push(seg);
+    return out;
+  }
+  function deriveGpuMem(data) {
+    if (!data || !data.series) return;
+    const used = data.series.gpu_mem_used || [];
+    const total = data.series.gpu_mem_total || [];
+    const totalByTime = new Map();
+    for (const p of total) {
+      if (p && Number.isFinite(p[0]) && Number.isFinite(p[1]) && p[1] > 0) totalByTime.set(p[0], p[1]);
+    }
+    const derived = [];
+    for (const p of used) {
+      if (!p || !Number.isFinite(p[0]) || !Number.isFinite(p[1])) continue;
+      const totalValue = totalByTime.get(p[0]);
+      if (totalValue) derived.push([p[0], p[1] / totalValue * 100]);
+    }
+    data.series.gpu_mem = derived;
+  }
+  function metricSeries(card, data) {
+    const key = card.dataset.hostMetric;
+    const def = METRICS[key];
+    if (!def) return [];
+    return def.series.map((s) => ({
+      key: s.key, label: s.label, color: s.color,
+      points: ((data.series && data.series[s.key]) || []).filter((p) => Array.isArray(p) && p.length >= 2),
+    }));
+  }
+  function statusText(cls) {
+    return cls === "high" ? "高负载" : (cls === "warn" ? "较高负载" : "正常");
+  }
+  function updateLive(data) {
+    if (!liveEl) return;
+    const sampling = data.sampling || {};
+    const sampleAt = data.sample_at;
+    liveEl.classList.remove("stale", "offline");
+    if (sampling.active) {
+      liveEl.innerHTML = '<span class="host-live-dot"></span>实时 · 最近采样 ' + fmtClock(sampleAt);
+    } else if (sampleAt) {
+      liveEl.classList.add("stale");
+      liveEl.innerHTML = '<span class="host-live-dot"></span>采样停止 · 最近采样 ' + fmtClock(sampleAt);
+    } else {
+      liveEl.classList.add("offline");
+      liveEl.innerHTML = '<span class="host-live-dot"></span>采样未开始';
+    }
+  }
+  function renderCard(card, data) {
+    const key = card.dataset.hostMetric;
+    const def = METRICS[key];
+    if (!def) return;
+    const latest = data.latest || null;
+    const available = (data.available || {})[key] === true;
+    const reason = (data.reasons || {})[key] || "";
+    const emptyNode = card.querySelector("[data-host-empty]");
+    const svg = card.querySelector("svg.host-svg");
+    const currentEl = card.querySelector("[data-host-current]");
+    const unitEl = card.querySelector("[data-host-current-unit]");
+    const metaEl = card.querySelector("[data-host-meta]");
+    const noteEl = card.querySelector("[data-host-note]");
+    card.classList.remove("host-warn", "host-high");
+    if (emptyNode) emptyNode.hidden = true;
+    if (!available || !latest) {
+      if (svg) svg.innerHTML = "";
+      if (currentEl) currentEl.textContent = "—";
+      if (unitEl) unitEl.textContent = def.unit;
+      if (metaEl) metaEl.textContent = "峰值 — · 均值 —";
+      if (noteEl) noteEl.textContent = reason || "暂不可用";
+      if (emptyNode) {
+        emptyNode.hidden = false;
+        emptyNode.textContent = reason || (key === "gpu" ? "未检测到 GPU" : "暂不可用");
+      }
+      return;
+    }
+    const seriesList = metricSeries(card, data);
+    const primary = seriesList[0];
+    const points = primary ? primary.points : [];
+    const values = points.map((p) => Number(p[1])).filter((v) => Number.isFinite(v));
+    const peak = values.length ? Math.max.apply(null, values) : null;
+    const avg = values.length ? values.reduce((a, b) => a + b, 0) / values.length : null;
+    let currentValue = null;
+    let noteParts = [];
+    if (key === "cpu") currentValue = latest.cpu_pct;
+    else if (key === "memory") currentValue = latest.mem_pct;
+    else if (key === "gpu") currentValue = latest.gpu_pct;
+    else if (key === "network") currentValue = latest.net_rx_bps;
+
+    if (key === "network") {
+      if (currentEl) currentEl.textContent = "↓ " + fmtRate(latest.net_rx_bps);
+      if (unitEl) unitEl.textContent = "↑ " + fmtRate(latest.net_tx_bps);
+    } else if (key === "gpu") {
+      if (currentEl) currentEl.textContent = fmtNumber(currentValue, 1);
+      if (unitEl) unitEl.textContent = "%";
+    } else {
+      if (currentEl) currentEl.textContent = fmtNumber(currentValue, 1);
+      if (unitEl) unitEl.textContent = "%";
+    }
+    if (key === "memory") {
+      noteParts.push("已用 " + fmtBytes(latest.mem_used_bytes) + " / " + fmtBytes(latest.mem_total_bytes));
+    } else if (key === "gpu") {
+      if (latest.gpu_mem_used_mb !== null && latest.gpu_mem_total_mb !== null) {
+        noteParts.push("显存 " + fmtNumber(latest.gpu_mem_used_mb, 0) + " / " + fmtNumber(latest.gpu_mem_total_mb, 0) + " MB");
+      }
+    } else if (key === "network") {
+      if (available && data.available && data.available.net_link && latest.net_link_pct !== null) {
+        noteParts.push("链路 " + fmtNumber(latest.net_link_pct, 1) + "%");
+      } else {
+        noteParts.push(((data.reasons || {}).net_link) || "链路速率不可用（仅显示速率）");
+      }
+    } else if (key === "cpu") {
+      noteParts.push("采样 " + fmtClock(latest.at));
+    }
+    const statusMetric = key === "network"
+      ? (data.available && data.available.net_link ? latest.net_link_pct : null)
+      : currentValue;
+    const status = def.status ? def.status(num(statusMetric) === null ? -1 : num(statusMetric)) : "";
+    if (status) {
+      card.classList.add(status === "high" ? "host-high" : "host-warn");
+      noteParts.unshift(statusText(status));
+    }
+    if (metaEl) {
+      const fmt = key === "network" ? fmtRate : (key === "gpu" ? fmtPct : fmtPct);
+      metaEl.textContent = "峰值 " + fmt(peak) + " · 均值 " + fmt(avg);
+    }
+    if (noteEl) noteEl.textContent = noteParts.join(" · ");
+    drawChart(card, data, seriesList, def.fixedMax, key);
+  }
+  function drawChart(card, data, seriesList, fixedMax, metricKey) {
+    const svg = card.querySelector("svg.host-svg");
+    const canvas = card.querySelector("[data-host-canvas]");
+    if (!svg || !canvas) return;
+    const W = Math.max(220, Math.floor(canvas.clientWidth || 320));
+    const H = Math.max(84, Math.floor(canvas.clientHeight || 100));
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+    const padL = 44, padR = 10, padT = 10, padB = 20;
+    const plotW = Math.max(10, W - padL - padR);
+    const plotH = Math.max(10, H - padT - padB);
+    const from = Number(data.from) || 0;
+    const to = Number(data.to) || (from + 1);
+    const span = Math.max(1, to - from);
+    const bucket = Number(data.bucket_seconds) || Number(data.interval) || 2;
+    const allValues = [];
+    for (const s of seriesList) for (const p of s.points) {
+      const v = Number(p[1]);
+      if (Number.isFinite(v)) allValues.push(v);
+    }
+    const maxVal = fixedMax !== null && fixedMax !== undefined ? fixedMax : niceMax(allValues.length ? Math.max.apply(null, allValues) : 1);
+    const xOf = (t) => padL + Math.max(0, Math.min(1, (t - from) / span)) * plotW;
+    const yOf = (v) => padT + (1 - Math.max(0, Math.min(1, v / maxVal))) * plotH;
+    const isRate = metricKey === "network";
+    const axisFormat = (v) => isRate ? fmtRate(v) : (Math.round(v) + "%");
+    let svgHtml = "";
+    for (let i = 0; i <= 4; i++) {
+      const y = padT + plotH * (i / 4);
+      const value = maxVal * (1 - i / 4);
+      svgHtml += '<line x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (padL + plotW) + '" y2="' + y.toFixed(1) + '" stroke="rgba(148,163,184,.16)" stroke-width="1"/>';
+      svgHtml += '<text x="' + (padL - 6) + '" y="' + (y + 3).toFixed(1) + '" text-anchor="end" fill="#7f93ad" font-size="9">' + axisFormat(value) + '</text>';
+    }
+    for (let i = 0; i < 4; i++) {
+      const t = from + span * (i / 3);
+      const x = xOf(t);
+      svgHtml += '<line x1="' + x.toFixed(1) + '" y1="' + padT + '" x2="' + x.toFixed(1) + '" y2="' + (padT + plotH) + '" stroke="rgba(148,163,184,.08)" stroke-width="1"/>';
+      if (i % 2 === 0 || i === 3) {
+        svgHtml += '<text x="' + x.toFixed(1) + '" y="' + (H - 5) + '" text-anchor="' + (i === 0 ? "start" : (i === 3 ? "end" : "middle")) + '" fill="#7f93ad" font-size="9">' + fmtAxis(t, span) + '</text>';
+      }
+    }
+    let defs = "";
+    let paths = "";
+    seriesList.forEach((s, idx) => {
+      const points = s.points.filter((p) => Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])));
+      if (!points.length) return;
+      const gradId = "host-grad-" + metricKey + "-" + idx;
+      defs += '<linearGradient id="' + gradId + '" x1="0" y1="0" x2="0" y2="1">'
+        + '<stop offset="0%" stop-color="' + s.color + '" stop-opacity="0.38"/>'
+        + '<stop offset="100%" stop-color="' + s.color + '" stop-opacity="0.02"/></linearGradient>';
+      for (const segment of buildSegments(points.map((p) => [Number(p[0]), Number(p[1])]), bucket)) {
+        if (segment.length === 1) {
+          paths += '<circle cx="' + xOf(segment[0][0]).toFixed(1) + '" cy="' + yOf(segment[0][1]).toFixed(1) + '" r="2" fill="' + s.color + '"/>';
+          continue;
+        }
+        let line = "";
+        let area = "";
+        segment.forEach((p, i) => {
+          const x = xOf(p[0]).toFixed(1);
+          const y = yOf(p[1]).toFixed(1);
+          line += (i === 0 ? "M" : "L") + x + "," + y;
+          area += (i === 0 ? "M" : "L") + x + "," + y;
+        });
+        area += "L" + xOf(segment[segment.length - 1][0]).toFixed(1) + "," + (padT + plotH).toFixed(1)
+          + "L" + xOf(segment[0][0]).toFixed(1) + "," + (padT + plotH).toFixed(1) + "Z";
+        paths += '<path d="' + area + '" fill="url(#' + gradId + ')" stroke="none"/>';
+        paths += '<path d="' + line + '" fill="none" stroke="' + s.color + '" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>';
+      }
+      const lastPoint = points[points.length - 1];
+      const lx = Number(lastPoint[0]);
+      const ly = Number(lastPoint[1]);
+      if (Number.isFinite(lx) && Number.isFinite(ly)) {
+        paths += '<circle cx="' + xOf(lx).toFixed(1) + '" cy="' + yOf(ly).toFixed(1) + '" r="2.6" fill="' + s.color + '" stroke="#0d1728" stroke-width="1.2"/>';
+      }
+    });
+    svgHtml = '<defs>' + defs + '</defs>' + svgHtml + paths
+      + '<line class="host-hover-line" x1="0" y1="' + padT + '" x2="0" y2="' + (padT + plotH) + '" stroke="rgba(226,232,240,.28)" stroke-width="1" style="display:none"/>'
+      + '<g class="host-hover-dots"></g>'
+      + '<rect class="host-hover-area" x="' + padL + '" y="' + padT + '" width="' + plotW + '" height="' + plotH + '" fill="transparent" style="cursor:crosshair"/>';
+    svg.innerHTML = svgHtml;
+
+    const hoverLine = svg.querySelector(".host-hover-line");
+    const hoverDots = svg.querySelector(".host-hover-dots");
+    const hoverArea = svg.querySelector(".host-hover-area");
+    if (!hoverArea) return;
+    hoverArea.addEventListener("mousemove", (event) => {
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width) return;
+      const sx = (event.clientX - rect.left) * (W / rect.width);
+      const t = from + Math.max(0, Math.min(1, (sx - padL) / plotW)) * span;
+      if (hoverLine) {
+        const hx = padL + Math.max(0, Math.min(1, (t - from) / span)) * plotW;
+        hoverLine.setAttribute("x1", hx.toFixed(1));
+        hoverLine.setAttribute("x2", hx.toFixed(1));
+        hoverLine.style.display = "";
+      }
+      const rows = [];
+      let dots = "";
+      for (const s of seriesList) {
+        const pts = s.points.filter((p) => Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])));
+        if (!pts.length) continue;
+        let nearest = pts[0];
+        let best = Math.abs(Number(nearest[0]) - t);
+        for (const p of pts) {
+          const d = Math.abs(Number(p[0]) - t);
+          if (d < best) { best = d; nearest = p; }
+        }
+        const px = xOf(Number(nearest[0]));
+        const py = yOf(Number(nearest[1]));
+        dots += '<circle cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="3" fill="' + s.color + '" stroke="#0d1728" stroke-width="1.2"/>';
+        rows.push({ label: s.label, color: s.color, value: s.key.includes("net_rx") || s.key.includes("net_tx") ? fmtRate(nearest[1]) : fmtPct(nearest[1]), time: Number(nearest[0]) });
+      }
+      if (hoverDots) hoverDots.innerHTML = dots;
+      if (tooltip) {
+        let html = '<div><b>' + fmtTimeRange(rows.length ? rows[0].time : t) + '</b></div>';
+        for (const row of rows) {
+          html += '<div class="host-tt-row"><span><span class="host-tt-dot" style="background:' + row.color + '"></span>' + row.label + '</span><span>' + row.value + '</span></div>';
+        }
+        tooltip.innerHTML = html;
+        tooltip.hidden = false;
+        const rootRect = root.getBoundingClientRect();
+        let left = event.clientX - rootRect.left + 14;
+        let top = event.clientY - rootRect.top + 14;
+        const tipW = tooltip.offsetWidth || 160;
+        const tipH = tooltip.offsetHeight || 70;
+        if (left + tipW > rootRect.width - 8) left = Math.max(8, event.clientX - rootRect.left - tipW - 14);
+        if (top + tipH > rootRect.height - 8) top = Math.max(8, event.clientY - rootRect.top - tipH - 14);
+        tooltip.style.left = left + "px";
+        tooltip.style.top = top + "px";
+      }
+    });
+    hoverArea.addEventListener("mouseleave", () => {
+      if (hoverLine) hoverLine.style.display = "none";
+      if (hoverDots) hoverDots.innerHTML = "";
+      if (tooltip) tooltip.hidden = true;
+    });
+  }
+  function render(data) {
+    if (!data || typeof data !== "object") return;
+    currentData = data;
+    deriveGpuMem(data);
+    const hasSamples = Number(data.sample_count || 0) > 0 && !!data.latest;
+    if (chartsEl) chartsEl.hidden = !hasSamples;
+    if (emptyEl) {
+      emptyEl.hidden = hasSamples;
+      if (!hasSamples) {
+        emptyEl.textContent = ((data.reasons || {}).cpu)
+          || (data.latest
+            ? ("所选时间范围内暂无采样数据（最近采样 " + fmtClock(data.sample_at) + "）")
+            : "暂无采样数据（daemon 未运行或尚未开始采样）");
+      }
+    }
+    updateLive(data);
+    if (!hasSamples) return;
+    Array.from(root.querySelectorAll(".host-chart-card")).forEach((card) => renderCard(card, data));
+  }
+  async function load(range, silent) {
+    const url = endpoint + "?range=" + encodeURIComponent(range);
+    try {
+      const response = await fetch(url, { headers: { Accept: "application/json" }, credentials: "same-origin" });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok || !payload || payload.ok !== true || !payload.data) {
+        throw new Error((payload && payload.message) || "加载主机监控失败");
+      }
+      render(payload.data);
+    } catch (error) {
+      if (liveEl) {
+        liveEl.classList.remove("stale");
+        liveEl.classList.add("offline");
+        liveEl.innerHTML = '<span class="host-live-dot"></span>采集不可用' + (currentData ? "（显示上次数据）" : "");
+      }
+      if (!currentData && emptyEl) {
+        emptyEl.hidden = false;
+        emptyEl.textContent = "主机监控加载失败：" + ((error && error.message) || "未知错误");
+      }
+    }
+  }
+  function stopPolling() {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+  function startPolling() {
+    stopPolling();
+    pollTimer = setInterval(() => {
+      if (!document.hidden) load(currentRange, true);
+    }, POLL_MS);
+  }
+  rangeButtons.forEach((button) => {
+    button.addEventListener("click", () => {
+      const range = button.dataset.hostRange || "30m";
+      if (range === currentRange) return;
+      currentRange = range;
+      root.dataset.range = range;
+      rangeButtons.forEach((b) => b.classList.toggle("active", b === button));
+      load(range);
+    });
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      stopPolling();
+    } else {
+      load(currentRange, true);
+      startPolling();
+    }
+  });
+  window.addEventListener("resize", () => {
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      if (currentData) render(currentData);
+    }, 150);
+  });
+  let initial = null;
+  try {
+    initial = initEl ? JSON.parse(initEl.textContent || "{}") : null;
+  } catch (error) {
+    initial = null;
+  }
+  if (initial && initial.range && typeof initial.series === "object") {
+    currentRange = initial.range || currentRange;
+    root.dataset.range = currentRange;
+    rangeButtons.forEach((b) => b.classList.toggle("active", b.dataset.hostRange === currentRange));
+    render(initial);
+  } else {
+    load(currentRange);
+  }
+  startPolling();
 })();

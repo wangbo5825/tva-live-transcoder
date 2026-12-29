@@ -46,7 +46,7 @@ final class ChannelIdResolver
         }
 
         $names = [];
-        foreach (glob(rtrim($tvlistDir, '/\\') . '/*.tvlist') ?: [] as $file) {
+        foreach (ChannelName::tvlistFiles($tvlistDir) as $file) {
             $name = basename($file, '.tvlist');
             if ($excludeName !== null && $name === $excludeName) {
                 continue;

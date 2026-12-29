@@ -16,6 +16,9 @@ final class ProcessBackend
 
     public function spawn(ProcessSpec $spec, string $channel): ProcessHandle
     {
+        if (!\Streaming\Kernel\ChannelName::isValid($channel)) {
+            throw new \RuntimeException("频道名不合法（不能用于实例日志目录）: {$channel}");
+        }
         $this->prepare($spec);
 
         $logDir = rtrim($this->logRoot, '/\\') . DIRECTORY_SEPARATOR . 'instances' . DIRECTORY_SEPARATOR . $channel;
@@ -70,11 +73,15 @@ final class ProcessBackend
         );
     }
 
-    public function stop(ProcessHandle $handle, StopPolicy $policy): void
+    /**
+     * 停止进程组；返回是否确认已终止（2026-12-24：超时/无权限仍有存活进程时返回 false，
+     * 不关闭句柄，供调用方保留任务 PID 与句柄以便重试/核对）。
+     */
+    public function stop(ProcessHandle $handle, StopPolicy $policy): bool
     {
         if (!$handle->isAlive()) {
             $handle->close();
-            return;
+            return true;
         }
 
         $this->signal($handle, $policy->signal);
@@ -82,7 +89,7 @@ final class ProcessBackend
         while (microtime(true) < $deadline) {
             if (!$handle->isAlive()) {
                 $handle->close();
-                return;
+                return true;
             }
             usleep(100000);
         }
@@ -95,7 +102,11 @@ final class ProcessBackend
             }
             usleep(100000);
         }
-        $handle->close();
+        $dead = !$handle->isAlive();
+        if ($dead) {
+            $handle->close();
+        }
+        return $dead;
     }
 
     private function signal(ProcessHandle $handle, int $signal): void

@@ -13,11 +13,30 @@ namespace Streaming\Kernel;
  */
 final class HostSampler
 {
+    /** @var array{total:int,idle:int}|null */
+    private ?array $lastFastCpu = null;
+    /** @var array<string,array{rx:int,tx:int}>|null */
+    private ?array $lastFastNet = null;
+    private ?float $lastFastAt = null;
+    /** @var array<string,mixed>|null */
+    private ?array $gpuCache = null;
+    private float $gpuCacheAt = 0.0;
+    private readonly string $sysNetRoot;
+    private readonly int $gpuTtlSeconds;
+    private readonly float $gpuTimeoutSeconds;
+
     public function __construct(
         private readonly string $procRoot = '/proc',
         private readonly string $nvidiaSmi = 'nvidia-smi',
         private readonly int $sampleWindowUs = 120000,
-    ) {}
+        ?string $sysNetRoot = null,
+        int $gpuTtlSeconds = 5,
+        float $gpuTimeoutSeconds = 2.0,
+    ) {
+        $this->sysNetRoot = $sysNetRoot ?? (dirname($procRoot) . '/sys/class/net');
+        $this->gpuTtlSeconds = max(1, $gpuTtlSeconds);
+        $this->gpuTimeoutSeconds = max(0.1, $gpuTimeoutSeconds);
+    }
 
     /**
      * @return array<string,mixed>
@@ -35,6 +54,171 @@ final class HostSampler
     }
 
     /**
+     * 2026-12-28：非阻塞采样（daemon 周期调用）——用上次 /proc 计数差分计算 CPU 与网络速率，
+     * 不 sleep；GPU 结果缓存 5 秒，避免每次采样都执行 nvidia-smi。
+     * 首次调用得到 CPU/网络为 null（等待下一次采样），不会伪造 0。
+     *
+     * @return array<string,mixed>
+     */
+    public function sampleFast(?float $now = null): array
+    {
+        $now ??= microtime(true);
+        $sample = [
+            'time' => (int)$now,
+            'cpu' => $this->cpuDelta($now),
+            'memory' => $this->memory(),
+            'network' => $this->networkDelta($now),
+            'disk' => $this->disk(),
+            'gpu' => $this->gpuCached($now),
+        ];
+        $this->lastFastAt = $now;
+        return $sample;
+    }
+
+    /**
+     * @return array{available:bool,percent:?float,cores:?int,reason:string}
+     */
+    private function cpuDelta(float $now): array
+    {
+        $stat = $this->read($this->procRoot . '/stat');
+        if ($stat === null) {
+            return ['available' => false, 'percent' => null, 'cores' => null, 'reason' => '仅 Linux /proc 支持'];
+        }
+        $parsed = self::parseCpuStat($stat);
+        $cores = self::countCpuCores($stat);
+        $percent = null;
+        $reason = '';
+        if ($this->lastFastCpu === null || $this->lastFastAt === null) {
+            $reason = '等待下一次采样';
+        } else {
+            $totalDelta = $parsed['total'] - $this->lastFastCpu['total'];
+            $idleDelta = $parsed['idle'] - $this->lastFastCpu['idle'];
+            if ($totalDelta > 0 && $now > $this->lastFastAt) {
+                $percent = round(max(0.0, min(100.0, (1 - $idleDelta / $totalDelta) * 100)), 1);
+            } else {
+                $reason = '采样间隔内无 CPU 计数变化';
+            }
+        }
+        $this->lastFastCpu = $parsed;
+        return ['available' => true, 'percent' => $percent, 'cores' => $cores, 'reason' => $reason];
+    }
+
+    /**
+     * @return array{available:bool,rx_bytes_per_sec:?float,tx_bytes_per_sec:?float,link_pct:?float,link_available:bool,interfaces:list<string>,reason:string}
+     */
+    private function networkDelta(float $now): array
+    {
+        $raw = $this->read($this->procRoot . '/net/dev');
+        if ($raw === null) {
+            return ['available' => false, 'rx_bytes_per_sec' => null, 'tx_bytes_per_sec' => null, 'link_pct' => null, 'link_available' => false, 'interfaces' => [], 'reason' => '仅 Linux /proc 支持'];
+        }
+        $all = self::parseNetDevInterfaces($raw);
+        $interfaces = [];
+        foreach ($all as $iface => $counters) {
+            if (strtolower((string)$iface) === 'lo' || !$this->interfaceUp((string)$iface)) {
+                continue;
+            }
+            $interfaces[(string)$iface] = $counters;
+        }
+        $rxBps = null;
+        $txBps = null;
+        $linkPct = null;
+        $linkAvailable = false;
+        $reason = '';
+        if ($this->lastFastNet === null || $this->lastFastAt === null || $now <= $this->lastFastAt) {
+            $reason = '等待下一次采样';
+        } else {
+            $seconds = $now - $this->lastFastAt;
+            $rxDelta = 0;
+            $txDelta = 0;
+            foreach ($interfaces as $iface => $counters) {
+                $prev = $this->lastFastNet[$iface] ?? null;
+                if ($prev !== null) {
+                    $rxDelta += max(0, $counters['rx'] - $prev['rx']);
+                    $txDelta += max(0, $counters['tx'] - $prev['tx']);
+                }
+            }
+            $rxBps = round($rxDelta / $seconds, 1);
+            $txBps = round($txDelta / $seconds, 1);
+            $linkBps = 0.0;
+            $allSpeedsKnown = $interfaces !== [];
+            foreach (array_keys($interfaces) as $iface) {
+                $speed = trim((string)$this->read($this->sysNetRoot . '/' . $iface . '/speed'));
+                if (is_numeric($speed) && (float)$speed > 0) {
+                    $linkBps += (float)$speed * 1000000; // Mbps -> bps
+                } else {
+                    $allSpeedsKnown = false;
+                    break;
+                }
+            }
+            if ($allSpeedsKnown && $linkBps > 0) {
+                $linkAvailable = true;
+                $linkPct = round(min(100.0, max(0.0, max($rxBps, $txBps) * 8 / $linkBps * 100)), 2);
+            } else {
+                $reason = '链路速率不可用（仅显示速率）';
+            }
+        }
+        $this->lastFastNet = $interfaces;
+        return [
+            'available' => true,
+            'rx_bytes_per_sec' => $rxBps,
+            'tx_bytes_per_sec' => $txBps,
+            'link_pct' => $linkPct,
+            'link_available' => $linkAvailable,
+            'interfaces' => array_values(array_map('strval', array_keys($interfaces))),
+            'reason' => $reason,
+        ];
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    /** 接口是否 UP（operstate 可读时只接受 up/unknown；缺失时按 UP 处理以兼容容器/测试夹具）。 */
+    private function interfaceUp(string $iface): bool
+    {
+        $state = strtolower(trim((string)$this->read($this->sysNetRoot . '/' . $iface . '/operstate')));
+        if ($state === '') {
+            return true;
+        }
+        return in_array($state, ['up', 'unknown'], true);
+    }
+
+    private function gpuCached(float $now): array
+    {
+        if ($this->gpuCache !== null && ($now - $this->gpuCacheAt) < $this->gpuTtlSeconds) {
+            return $this->gpuCache;
+        }
+        $gpu = $this->gpu();
+        $this->gpuCache = $gpu;
+        $this->gpuCacheAt = $now;
+        return $gpu;
+    }
+
+    /**
+     * /proc/net/dev 逐接口解析（接口名 => rx/tx 字节累计）；不含过滤。
+     *
+     * @return array<string,array{rx:int,tx:int}>
+     */
+    public static function parseNetDevInterfaces(string $netdev): array
+    {
+        $out = [];
+        foreach (preg_split('/\R/', $netdev) ?: [] as $line) {
+            if (!str_contains($line, ':')) {
+                continue;
+            }
+            $iface = trim(substr($line, 0, strpos($line, ':')));
+            if ($iface === '' || str_starts_with($iface, 'Inter-') || str_starts_with($iface, 'face')) {
+                continue;
+            }
+            $parts = preg_split('/\s+/', trim(substr($line, strpos($line, ':') + 1))) ?: [];
+            if (count($parts) >= 9) {
+                $out[$iface] = ['rx' => (int)$parts[0], 'tx' => (int)$parts[8]];
+            }
+        }
+        return $out;
+    }
+
+    /**
      * @return array{available:bool,percent:?float,cores:?int,reason:string}
      */
     public function cpu(): array
@@ -49,7 +233,7 @@ final class HostSampler
         $totalDelta = $second['total'] - $first['total'];
         $idleDelta = $second['idle'] - $first['idle'];
         // 统计行数减 1 作为逻辑核数（排除汇总行）。
-        $cores = max(0, substr_count($stat, "\n") - 2);
+        $cores = self::countCpuCores($stat);
         if ($totalDelta <= 0) {
             return ['available' => true, 'percent' => 0.0, 'cores' => $cores, 'reason' => ''];
         }
@@ -132,8 +316,13 @@ final class HostSampler
         if ($bin === '' || !$this->commandExists($bin)) {
             return ['available' => false, 'util_percent' => null, 'memory_used_mb' => null, 'memory_total_mb' => null, 'reason' => '未检测到 nvidia-smi'];
         }
-        $out = @shell_exec(escapeshellarg($bin) . ' --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits ' . $this->nullRedirect());
-        $line = trim((string)$out);
+        $proc = $this->runProcess([
+            $bin, '--query-gpu=utilization.gpu,memory.used,memory.total', '--format=csv,noheader,nounits',
+        ], $this->gpuTimeoutSeconds);
+        if ($proc['timed_out']) {
+            return ['available' => false, 'util_percent' => null, 'memory_used_mb' => null, 'memory_total_mb' => null, 'reason' => 'nvidia-smi 超时'];
+        }
+        $line = trim($proc['out']);
         if ($line === '') {
             return ['available' => false, 'util_percent' => null, 'memory_used_mb' => null, 'memory_total_mb' => null, 'reason' => 'nvidia-smi 无输出'];
         }
@@ -222,13 +411,97 @@ final class HostSampler
 
     private function commandExists(string $command): bool
     {
-        $path = DIRECTORY_SEPARATOR === '\\' ? 'where' : 'command -v';
-        $out = @shell_exec($path . ' ' . escapeshellarg($command) . ' ' . $this->nullRedirect());
-        return trim((string)$out) !== '';
+        if ($command === '') {
+            return false;
+        }
+        if (str_contains($command, '/') || str_contains($command, '\\')) {
+            return @is_executable($command);
+        }
+        $path = getenv('PATH');
+        if (!is_string($path) || $path === '') {
+            $path = '/usr/local/bin:/usr/bin:/bin';
+        }
+        foreach (explode(PATH_SEPARATOR, $path) as $dir) {
+            $dir = rtrim($dir, '/\\');
+            if ($dir !== '' && @is_executable($dir . DIRECTORY_SEPARATOR . $command)) {
+                return true;
+            }
+        }
+        return false;
     }
 
-    private function nullRedirect(): string
+    /**
+     * 逻辑核数：统计 /proc/stat 中 cpuN 行（不含汇总行），避免按文件行数误算。
+     */
+    public static function countCpuCores(string $stat): int
     {
-        return DIRECTORY_SEPARATOR === '\\' ? '2>NUL' : '2>/dev/null';
+        $cores = 0;
+        foreach (preg_split('/\R/', $stat) ?: [] as $line) {
+            if (preg_match('/^cpu\d+\s/', trim($line)) === 1) {
+                $cores++;
+            }
+        }
+        return $cores;
+    }
+
+    /**
+     * 运行子进程并带超时（避免 GPU/命令探测挂起阻塞 daemon 主循环）。
+     *
+     * @param list<string> $command
+     * @return array{exit:int,out:string,err:string,timed_out:bool}
+     */
+    private function runProcess(array $command, float $timeoutSeconds): array
+    {
+        $descriptors = [
+            0 => ['pipe', 'r'],
+            1 => ['pipe', 'w'],
+            2 => ['pipe', 'w'],
+        ];
+        $process = @proc_open($command, $descriptors, $pipes);
+        if (!is_resource($process)) {
+            return ['exit' => -1, 'out' => '', 'err' => '无法启动命令', 'timed_out' => false];
+        }
+        if (isset($pipes[0]) && is_resource($pipes[0])) {
+            fclose($pipes[0]);
+        }
+        if (isset($pipes[1]) && is_resource($pipes[1])) {
+            stream_set_blocking($pipes[1], false);
+        }
+        if (isset($pipes[2]) && is_resource($pipes[2])) {
+            stream_set_blocking($pipes[2], false);
+        }
+        $out = '';
+        $err = '';
+        $deadline = microtime(true) + max(0.1, $timeoutSeconds);
+        $timedOut = false;
+        while (true) {
+            if (isset($pipes[1]) && is_resource($pipes[1])) {
+                $out .= (string)stream_get_contents($pipes[1]);
+            }
+            if (isset($pipes[2]) && is_resource($pipes[2])) {
+                $err .= (string)stream_get_contents($pipes[2]);
+            }
+            $status = proc_get_status($process);
+            if (!($status['running'] ?? false)) {
+                break;
+            }
+            if (microtime(true) >= $deadline) {
+                $timedOut = true;
+                @proc_terminate($process, 9);
+                usleep(20000);
+                break;
+            }
+            usleep(20000);
+        }
+        if (isset($pipes[1]) && is_resource($pipes[1])) {
+            $out .= (string)stream_get_contents($pipes[1]);
+            fclose($pipes[1]);
+        }
+        if (isset($pipes[2]) && is_resource($pipes[2])) {
+            $err .= (string)stream_get_contents($pipes[2]);
+            fclose($pipes[2]);
+        }
+        $exit = proc_close($process);
+        return ['exit' => $exit, 'out' => $out, 'err' => $err, 'timed_out' => $timedOut];
     }
 }

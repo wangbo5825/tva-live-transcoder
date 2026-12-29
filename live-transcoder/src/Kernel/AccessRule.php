@@ -89,6 +89,9 @@ final class AccessRule
         }
         $out = [];
         foreach ($items as $item) {
+            if (!is_scalar($item)) {
+                continue;
+            }
             $item = trim((string)$item);
             if ($item !== '') {
                 $out[] = $item;

@@ -24,6 +24,9 @@ final class QualityEngine
      */
     public function checkChannel(string $name): array
     {
+        if (!ChannelName::isValid($name)) {
+            throw new \RuntimeException("频道名不合法: {$name}");
+        }
         $path = rtrim($this->tvlistDir, '/\\') . DIRECTORY_SEPARATOR . $name . '.tvlist';
         if (!is_file($path)) {
             throw new \RuntimeException("频道配置不存在: {$name}");
@@ -85,7 +88,7 @@ final class QualityEngine
         $skipped = 0;
         $now = time();
 
-        foreach (glob(rtrim($this->tvlistDir, '/\\') . '/*.tvlist') ?: [] as $file) {
+        foreach (ChannelName::tvlistFiles($this->tvlistDir) as $file) {
             try {
                 $config = $this->loader->loadFile($file);
             } catch (\Throwable $e) {

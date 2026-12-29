@@ -329,16 +329,23 @@ final class TmpfsManager
      * 清空频道内存输出目录内容（保留目录本身；用于停止/禁用）。
      *
      * @param array<string,mixed> $config
+     * @param string|null $root 规划阶段解析出的实际输出根（follow 显式服务根时可能不在 serviceRoot 下）
      * @return array{ok:bool,removed:int,bytes:int,error:string}
      */
-    public static function clearChannelDir(array $config, string $mount, string $channelId): array
+    public static function clearChannelDir(array $config, string $mount, string $channelId, ?string $root = null): array
     {
-        $target = self::channelDir($config, $mount, $channelId);
-        if ($target === null || !is_dir($target)) {
-            return ['ok' => true, 'removed' => 0, 'bytes' => 0, 'error' => ''];
+        $explicit = self::explicitCleanupTarget($mount, $channelId, $root);
+        if ($explicit !== null) {
+            $realTarget = $explicit['target'];
+            $serviceDir = $explicit['boundary'];
+        } else {
+            $target = self::channelDir($config, $mount, $channelId);
+            if ($target === null || !is_dir($target)) {
+                return ['ok' => true, 'removed' => 0, 'bytes' => 0, 'error' => ''];
+            }
+            $serviceDir = realpath(rtrim($mount, '/') . '/' . self::settings($config)['serviceRoot']);
+            $realTarget = realpath($target);
         }
-        $serviceDir = realpath(rtrim($mount, '/') . '/' . self::settings($config)['serviceRoot']);
-        $realTarget = realpath($target);
         if ($serviceDir === false || $realTarget === false || !self::pathWithin($realTarget, $serviceDir) || $realTarget === $serviceDir) {
             return ['ok' => false, 'removed' => 0, 'bytes' => 0, 'error' => '内存输出目录越界，拒绝清理'];
         }
@@ -370,27 +377,61 @@ final class TmpfsManager
     }
 
     /**
-     * 删除频道内存输出目录（仅删 <serviceRoot>/<channelId>；频道删除时调用）。
+     * 删除频道内存输出目录（频道删除时调用；默认仅删 <serviceRoot>/<channelId>）。
      *
      * @param array<string,mixed> $config
+     * @param string|null $root 规划阶段解析出的实际输出根（follow 显式服务根时可能不在 serviceRoot 下）
      * @return array{ok:bool,removed:int,bytes:int,error:string}
      */
-    public static function removeChannelDir(array $config, string $mount, string $channelId): array
+    public static function removeChannelDir(array $config, string $mount, string $channelId, ?string $root = null): array
     {
-        $target = self::channelDir($config, $mount, $channelId);
-        if ($target === null || !is_dir($target)) {
-            return ['ok' => true, 'removed' => 0, 'bytes' => 0, 'error' => ''];
+        $explicit = self::explicitCleanupTarget($mount, $channelId, $root);
+        if ($explicit !== null) {
+            $realTarget = $explicit['target'];
+            $serviceDir = $explicit['boundary'];
+        } else {
+            $target = self::channelDir($config, $mount, $channelId);
+            if ($target === null || !is_dir($target)) {
+                return ['ok' => true, 'removed' => 0, 'bytes' => 0, 'error' => ''];
+            }
+            if (is_link($target)) {
+                return ['ok' => false, 'removed' => 0, 'bytes' => 0, 'error' => '内存输出目录是符号链接，拒绝删除'];
+            }
+            $serviceDir = realpath(rtrim($mount, '/') . '/' . self::settings($config)['serviceRoot']);
+            $realTarget = realpath($target);
         }
-        if (is_link($target)) {
-            return ['ok' => false, 'removed' => 0, 'bytes' => 0, 'error' => '内存输出目录是符号链接，拒绝删除'];
-        }
-        $serviceDir = realpath(rtrim($mount, '/') . '/' . self::settings($config)['serviceRoot']);
-        $realTarget = realpath($target);
         if ($serviceDir === false || $realTarget === false || !self::pathWithin($realTarget, $serviceDir) || $realTarget === $serviceDir) {
             return ['ok' => false, 'removed' => 0, 'bytes' => 0, 'error' => '内存输出目录越界，拒绝删除'];
         }
         [$removed, $bytes] = self::removeTree($realTarget);
         return ['ok' => true, 'removed' => $removed, 'bytes' => $bytes, 'error' => ''];
+    }
+
+    /**
+     * 校验调用方传入的实际输出根（仅允许 <mount>/…/<channelId>，拒绝符号链接与越界）。
+     *
+     * @return array{target:string,boundary:string}|null
+     */
+    private static function explicitCleanupTarget(string $mount, string $channelId, ?string $root): ?array
+    {
+        $channelId = strtolower(trim($channelId));
+        $root = $root !== null ? trim($root) : '';
+        if ($root === '' || preg_match('/^[a-z0-9]{4,12}$/', $channelId) !== 1) {
+            return null;
+        }
+        $mountReal = realpath(rtrim($mount, '/'));
+        if ($mountReal === false || !is_dir($mountReal)) {
+            return null;
+        }
+        $candidate = rtrim($root, '/\\');
+        if ($candidate === '' || basename($candidate) !== $channelId || is_link($candidate) || !is_dir($candidate)) {
+            return null;
+        }
+        $real = realpath($candidate);
+        if ($real === false || $real === $mountReal || !self::pathWithin($real, $mountReal)) {
+            return null;
+        }
+        return ['target' => $real, 'boundary' => $mountReal];
     }
 
     /**
@@ -476,37 +517,81 @@ final class TmpfsManager
             }
             $st = is_array($output['storage'] ?? null) ? $output['storage'] : [];
             $declaredMode = strtolower(trim((string)($st['mode'] ?? '')));
-            $mode = $declaredMode !== '' ? $declaredMode : ($legacyTmpfs ? 'memory' : 'disk');
+            $declaredPathMode = strtolower(trim((string)($output['pathMode'] ?? '')));
+            $follow = null;
+            // 2026-12-28：pathMode=follow 与规划阶段同源解析（默认根可能是内存盘）。
+            // 仅看显式 storage.mode 会漏掉 follow memory，导致停止清空/删除目录都成为空操作。
+            if ($declaredPathMode === 'follow' && $channelId !== '') {
+                $follow = \Streaming\Kernel\PublishSettings::followTarget(
+                    [
+                        'paths' => is_array($config['paths'] ?? null) ? $config['paths'] : [],
+                        'storage' => is_array($config['storage'] ?? null) ? $config['storage'] : [],
+                    ],
+                    self::publishSettings($config),
+                    $channelId
+                );
+                $mode = (string)($follow['mode'] ?? 'disk');
+                $legacy = false;
+            } else {
+                $mode = $declaredMode !== '' ? $declaredMode : ($legacyTmpfs ? 'memory' : 'disk');
+                $legacy = $declaredMode === '' && $legacyTmpfs;
+            }
             if ($mode !== 'memory') {
                 continue;
             }
-            $legacy = $declaredMode === '' && $legacyTmpfs;
-            $root = trim((string)($st['root'] ?? ''));
-            if ($root === '') {
-                $path = trim((string)($output['path'] ?? ''));
-                if ($path !== '') {
-                    $root = $path;
-                } elseif ($legacy && trim((string)($storage['root'] ?? '')) !== '') {
-                    $root = rtrim((string)$storage['root'], '/\\') . ($channelId !== '' ? '/' . $channelId : '');
+            $root = '';
+            $mount = '';
+            if ($follow !== null) {
+                $root = trim((string)($follow['root'] ?? ''));
+                $mount = trim((string)($follow['mount'] ?? ''));
+            } else {
+                $root = trim((string)($st['root'] ?? ''));
+                if ($root === '') {
+                    $path = trim((string)($output['path'] ?? ''));
+                    if ($path !== '') {
+                        $root = $path;
+                    } elseif ($legacy && trim((string)($storage['root'] ?? '')) !== '') {
+                        $root = rtrim((string)$storage['root'], '/\\') . ($channelId !== '' ? '/' . $channelId : '');
+                    }
                 }
-            }
-            if ($root === '') {
-                $mountCfg = trim((string)($st['mount'] ?? ''));
-                $sel = self::selectMount($config, $mountCfg);
-                if ($sel['ok'] && $channelId !== '') {
-                    $root = (string)$sel['mount'] . '/' . $settings['serviceRoot'] . '/' . $channelId;
+                if ($root === '') {
+                    $mountCfg = trim((string)($st['mount'] ?? ''));
+                    $sel = self::selectMount($config, $mountCfg);
+                    if ($sel['ok'] && $channelId !== '') {
+                        $root = (string)$sel['mount'] . '/' . $settings['serviceRoot'] . '/' . $channelId;
+                    }
                 }
+                if ($root === '') {
+                    continue;
+                }
+                $mount = trim((string)($st['mount'] ?? ''));
             }
             if ($root === '') {
                 continue;
             }
-            $mount = trim((string)($st['mount'] ?? ''));
             if ($mount === '' || !self::pathWithin($root, $mount)) {
                 $mount = StorageGuard::mountPoint($root);
             }
             $out[] = ['mount' => $mount, 'root' => $root, 'legacy' => $legacy];
         }
         return $out;
+    }
+
+    /**
+     * 读取服务访问映射设置（publish.json）；缺路径或文件不存在时按默认设置（root=auto）处理。
+     *
+     * @param array<string,mixed> $config
+     * @return array<string,mixed>
+     */
+    private static function publishSettings(array $config): array
+    {
+        $paths = is_array($config['paths'] ?? null) ? $config['paths'] : [];
+        $configDir = rtrim((string)($paths['config'] ?? ''), '/\\');
+        if ($configDir === '') {
+            return [];
+        }
+        $file = $configDir . '/publish.json';
+        return is_file($file) ? (new \Streaming\Kernel\PublishRegistry($file))->settings() : [];
     }
 
     /** 默认内存盘候选（用于快速配置/向导默认）：返回 ['mount'=>?string,'free'=>int,'root'=>string,'quota'=>int] */

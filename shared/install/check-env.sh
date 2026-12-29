@@ -24,6 +24,8 @@ JSON=0
 PHP_ARG=""
 PORT_BASE=18100
 PORT_END=18199
+PORT_BASE_SET=0
+PORT_END_SET=0
 
 usage() {
   awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1 {exit}' "$0"
@@ -36,19 +38,27 @@ while [ $# -gt 0 ]; do
     --json) JSON=1; shift ;;
     --php) PHP_ARG="${2:-}"; shift 2 ;;
     --check) shift ;;            # 默认即只检查，接受该参数以符合契约
-    --port-base) PORT_BASE="${2:-}"; shift 2 ;;
-    --port-end) PORT_END="${2:-}"; shift 2 ;;
+    --port-base) PORT_BASE="${2:-}"; PORT_BASE_SET=1; shift 2 ;;
+    --port-end) PORT_END="${2:-}"; PORT_END_SET=1; shift 2 ;;
     -h|--help) usage ;;
     *) echo "未知参数: $1" >&2; usage ;;
   esac
 done
 
-# 子系统端口段（契约第 4 节）
+# 子系统端口段（契约第 4 节）；显式 --port-base/--port-end 优先，不被子系统默认值覆盖
 case "$SUBSYSTEM" in
-  live-transcoder) PORT_BASE=18100; PORT_END=18199 ;;
-  live-distributor) PORT_BASE=18200; PORT_END=18299 ;;
-  live-recorder|recorder) PORT_BASE=18300; PORT_END=18399 ;;
-  vod) PORT_BASE=18400; PORT_END=18499 ;;
+  live-transcoder)
+    [ "$PORT_BASE_SET" -eq 1 ] || PORT_BASE=18100
+    [ "$PORT_END_SET" -eq 1 ] || PORT_END=18199 ;;
+  live-distributor)
+    [ "$PORT_BASE_SET" -eq 1 ] || PORT_BASE=18200
+    [ "$PORT_END_SET" -eq 1 ] || PORT_END=18299 ;;
+  live-recorder|recorder)
+    [ "$PORT_BASE_SET" -eq 1 ] || PORT_BASE=18300
+    [ "$PORT_END_SET" -eq 1 ] || PORT_END=18399 ;;
+  vod)
+    [ "$PORT_BASE_SET" -eq 1 ] || PORT_BASE=18400
+    [ "$PORT_END_SET" -eq 1 ] || PORT_END=18499 ;;
 esac
 
 PASS=0; WARN=0; FAIL=0
@@ -145,14 +155,15 @@ done
 # ---------- 4. SQLite 可用性（通过 PHP 实际打开一个临时库）----------
 if [ -n "${PHP_BIN:-}" ] && [ -x "$PHP_BIN" ]; then
   tmpdb="$(mktemp -u /tmp/tva-check-XXXXXX.sqlite)"
-  out="$("$PHP_BIN" -r '
+  # 兼容 frankenphp php-cli：register_argc_argv=Off 时 -r 没有 $argv，改用环境变量传参
+  out="$(TVA_PROBE_DB="$tmpdb" "$PHP_BIN" -r '
     try {
-      $p = new PDO("sqlite:" . $argv[1]);
+      $p = new PDO("sqlite:" . getenv("TVA_PROBE_DB"));
       $p->exec("PRAGMA journal_mode=WAL");
       $p->exec("CREATE TABLE t(x)");
       echo "ok";
     } catch (Throwable $e) { echo "ERR:" . $e->getMessage(); }
-  ' "$tmpdb" 2>&1)"
+  ' 2>&1)"
   rm -f "$tmpdb" "$tmpdb-wal" "$tmpdb-shm" 2>/dev/null
   case "$out" in
     ok) add PASS sqlite "SQLite 可打开并启用 WAL" ;;

@@ -460,7 +460,7 @@ final class CleanupManager
             }
             $checked++;
             $segment = (int)($task['segment_duration'] ?? 0);
-            $segment = $segment > 0 ? $segment : 2;
+            $segment = $segment > 0 ? $segment : 10;
             $list = (int)($task['list_size'] ?? 0);
             $list = $list > 0 ? $list : 6;
             $threshold = max(0, (int)($task['delete_threshold'] ?? 0));

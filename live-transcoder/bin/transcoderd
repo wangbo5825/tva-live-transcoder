@@ -94,6 +94,24 @@ $quality = new QualityEngine($store, new QualityProbe($config['ffprobe']), new C
 $keepDays = (int)($config['runtime']['log_keep_days'] ?? 7);
 $maxLogBytes = (int)($config['runtime']['log_max_bytes_per_channel'] ?? 524288000);
 $scheduler->every('health.stall', 1, static fn () => $health->sample());
+// 2026-12-28：主机资源历史采样（非阻塞差分；GPU 结果缓存，异常不影响调度）。
+$hostSampleSeconds = \Streaming\Kernel\HostSeries::sampleSeconds($config);
+$hostSampler = new \Streaming\Kernel\HostSampler(
+    '/proc',
+    getenv('TVA_NVIDIA_SMI') ?: 'nvidia-smi',
+    120000,
+    null,
+    (int)($config['host']['gpu_ttl_seconds'] ?? 5)
+);
+$scheduler->every('host.sample', $hostSampleSeconds, static function () use ($hostSampler, $store, $log): void {
+    try {
+        $sample = $hostSampler->sampleFast();
+        $store->addHostSample(\Streaming\Kernel\HostSeries::rowFromSample($sample));
+    } catch (\Throwable $e) {
+        $log('warn', 'host.sample failed: ' . $e->getMessage());
+    }
+}, true);
+$scheduler->every('cleanup.host', 3600, static fn () => $store->pruneHostSamples((int)($config['host']['retention_seconds'] ?? 86400), (int)($config['host']['max_samples'] ?? 50000)), true);
 $scheduler->every('quality.check', 30, static fn () => $quality->checkAll());
 $scheduler->every('cleanup.logs', 3600, static function () use ($logCleaner, $config, $keepDays, $maxLogBytes, $store, $log): void {
     // T4-77：日志清理保护运行中与最近完成/异常运行的日志，容量过小给出提示（不静默截断）。

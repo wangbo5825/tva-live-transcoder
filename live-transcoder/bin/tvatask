@@ -114,7 +114,13 @@ switch ($command) {
             exit(2);
         }
         try {
-            $context = App::context($config);
+            $store = App::store($config);
+            $row = $store->getChannel($name);
+            $channelId = is_array($row) ? trim((string)($row['channel_id'] ?? '')) : '';
+            if (!\Streaming\Kernel\ChannelId::isValid($channelId)) {
+                $channelId = \Streaming\Kernel\ChannelIdResolver::suggest($store, (string)$config['paths']['tvlist'], $name);
+            }
+            $context = App::context($config)->withChannelId($channelId);
             $loader = new ConfigLoader();
             $channel = $loader->loadFile($config['paths']['tvlist'] . '/' . $name . '.tvlist');
             $planner = App::planner($config);

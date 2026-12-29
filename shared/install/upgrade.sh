@@ -338,7 +338,8 @@ else
 fi
 
 if [ -n "$PHP_BIN" ] && [ -f "$DB" ]; then
-  r="$(php_run -r '$p=new PDO("sqlite:".$argv[1]); echo $p->query("PRAGMA quick_check")->fetchColumn();' "$DB" 2>&1)"
+  # 兼容 frankenphp php-cli：register_argc_argv=Off 时 -r 没有 $argv，改用环境变量传参
+  r="$(TVA_PROBE_DB="$DB" php_run -r '$p=new PDO("sqlite:".getenv("TVA_PROBE_DB")); echo $p->query("PRAGMA quick_check")->fetchColumn();' 2>&1)"
   [ "$r" = "ok" ] && add PASS db-integrity "状态库 quick_check=ok" || add FAIL db-integrity "状态库检查异常: $r"
 else
   [ -f "$DB" ] && add WARN db-integrity "无 PHP，跳过完整性检查" || add WARN db-integrity "状态库不存在（首次安装？）"
@@ -441,13 +442,15 @@ make_backup() { # 成功 stdout 输出备份目录；失败返回 1
   if [ -f "$DB" ]; then
     err=""
     if [ -n "$PHP_BIN" ]; then
-      err="$(php_run -r '
-        $p = new PDO("sqlite:" . $argv[1]);
+      # 兼容 frankenphp php-cli：register_argc_argv=Off 时 -r 没有 $argv，改用环境变量传参
+      err="$(TVA_PROBE_DB="$DB" TVA_PROBE_DST="$bk/state/$STATE_DB_NAME" php_run -r '
+        $p = new PDO("sqlite:" . getenv("TVA_PROBE_DB"));
         $p->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
         $p->exec("PRAGMA wal_checkpoint(TRUNCATE)");
-        @unlink($argv[2]);
-        $p->exec("VACUUM INTO " . $p->quote($argv[2]));
-      ' "$DB" "$bk/state/$STATE_DB_NAME" 2>&1)"
+        $dst = (string)getenv("TVA_PROBE_DST");
+        @unlink($dst);
+        $p->exec("VACUUM INTO " . $p->quote($dst));
+      ' 2>&1)"
     fi
     if [ ! -s "$bk/state/$STATE_DB_NAME" ]; then
       # VACUUM 不可用时退化为文件拷贝（WAL 已在上一步 checkpoint）
@@ -456,7 +459,7 @@ make_backup() { # 成功 stdout 输出备份目录；失败返回 1
       err="VACUUM 失败，已退化为文件拷贝"
     fi
     if [ -n "$PHP_BIN" ]; then
-      err="$(php_run -r '$p=new PDO("sqlite:".$argv[1]); if($p->query("PRAGMA quick_check")->fetchColumn()!=="ok"){echo "BAD";exit(1);}' "$bk/state/$STATE_DB_NAME" 2>&1)"
+      err="$(TVA_PROBE_DB="$bk/state/$STATE_DB_NAME" php_run -r '$p=new PDO("sqlite:".getenv("TVA_PROBE_DB")); if($p->query("PRAGMA quick_check")->fetchColumn()!=="ok"){echo "BAD";exit(1);}' 2>&1)"
       [ -s "$bk/state/$STATE_DB_NAME" ] || return 1
       [ -z "$err" ] || { echo "备份副本校验失败: $err" >&2; return 1; }
     fi

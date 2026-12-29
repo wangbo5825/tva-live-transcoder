@@ -10,6 +10,7 @@
 #        [--no-site] [--check | --dry-run]
 #
 # 默认流程：环境检查 → 目录/代码 → 运行时 → 站点 → 冒烟；安装后执行 <prefix>/bin/start.sh 启动。
+# --dry-run 只打印将执行的操作，不执行检查、不写入文件，也不代表安装成功。
 # systemd 服务是可选的最后一步：安装时显式 --supervisor systemd（或事后执行
 #   install/install-service.sh --subsystem <子系统> --prefix <prefix> --supervisor systemd）。
 #
@@ -140,6 +141,9 @@ echo "  prefix: $PREFIX"
 echo "  port  : $PORT"
 echo "  php   : ${PHP_BIN:-（未找到，运行时步骤会提示）}"
 echo "  监管  : $SUPERVISOR"
+if [ "$DRY" -eq 1 ]; then
+  echo "  [DRY-RUN] 试运行：只打印将执行的操作，不执行任何检查、不写入任何文件；本次输出不代表安装成功。"
+fi
 
 step() { echo; echo "[$1/6] $2"; }
 run() {
@@ -157,7 +161,7 @@ if [ "$CHECK" -eq 1 ]; then
   run bash "$HERE/check-env.sh" --check $(php_flag) || fail "环境检查" "bash install/check-env.sh --check"
   step 2 "目录结构（--check）"
   if [ -d "$PREFIX" ]; then
-    if ! bash "$HERE/init-dirs.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --check; then
+    if ! run bash "$HERE/init-dirs.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --check; then
       if [ "$(id -u)" -ne 0 ]; then
         echo "  [WARN] 目录属主/权限检查需要 root（非 root 跳过；完整验收请用 sudo）"
       else
@@ -169,6 +173,10 @@ if [ "$CHECK" -eq 1 ]; then
   fi
   step 3 "运行时（--check）"
   run bash "$HERE/install-runtime.sh" --check || fail "运行时检查" "bash install/install-runtime.sh --check"
+  if [ "$DRY" -eq 1 ]; then
+    echo; echo "试运行结束（--check --dry-run）：未执行任何检查，未验证环境。"
+    exit 0
+  fi
   echo; echo "检查完成：PASS（未做任何写入）"
   exit 0
 fi
@@ -276,6 +284,10 @@ else
 fi
 
 echo
+if [ "$DRY" -eq 1 ]; then
+  echo "试运行结束（--dry-run）：未执行任何检查、未写入任何文件，未验证安装；请去掉 --dry-run 正式安装。"
+  exit 0
+fi
 echo "安装完成：PASS，FAIL=0"
 echo "管理台：http://127.0.0.1:$PORT/admin"
 if [ "$SUPERVISOR" = "none" ]; then

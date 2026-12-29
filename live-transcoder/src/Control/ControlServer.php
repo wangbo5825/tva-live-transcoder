@@ -205,6 +205,7 @@ final class ControlServer
             'publish.settings.save' => $this->savePublishSettings($payload),
             'publish.apply_mapping' => $this->applyPublishMapping(),
             'publish.path_check' => $this->publishPathCheck($payload),
+            'publish.channel' => $this->publishChannelNow($payload),
             'user.passwd' => $this->userPasswd($payload),
             'quality.check' => $this->qualityCheck($channelName),
             'tools.status' => $this->toolsStatus(),
@@ -285,8 +286,9 @@ final class ControlServer
         $this->store->setObservedState($channelName, 'STOPPED');
         // T4-82：普通停止时清空内存输出目录内容（目录保留；重启不触发清理）。
         if ($config !== null) {
-            foreach (\Streaming\Infrastructure\TmpfsManager::channelMemoryOutputs($this->config, $config->data, $this->channelIdOf($channelName)) as $memOut) {
-                \Streaming\Infrastructure\TmpfsManager::clearChannelDir($this->config, $memOut['mount'], $this->channelIdOf($channelName));
+            $stopId = $this->channelIdOf($channelName);
+            foreach (\Streaming\Infrastructure\TmpfsManager::channelMemoryOutputs($this->config, $config->data, $stopId) as $memOut) {
+                \Streaming\Infrastructure\TmpfsManager::clearChannelDir($this->config, $memOut['mount'], $stopId, (string)($memOut['root'] ?? ''));
             }
         }
         return ['stopped' => $result['stopped'], 'channel' => $this->store->getChannel($channelName)];
@@ -432,12 +434,14 @@ final class ControlServer
 
         $path = $this->tvlistPath($channel);
         $previousDigest = null;
+        $previousConfig = null;
         if (is_file($path)) {
             $currentRaw = @file_get_contents($path);
             if ($currentRaw === false) {
                 throw new ControlError('config.read_failed', '无法读取当前配置', 500);
             }
-            $previousDigest = (new ConfigLoader())->loadString($currentRaw, $channel, $path)->digest;
+            $previousConfig = (new ConfigLoader())->loadString($currentRaw, $channel, $path);
+            $previousDigest = $previousConfig->digest;
         }
 
         if ($previousDigest !== null && $ifDigest !== '' && !hash_equals($previousDigest, $ifDigest) && !$force) {
@@ -481,11 +485,17 @@ final class ControlServer
         }
 
         // 落盘前完成解析与计划预演；解析失败或缺少 #type 直接拒绝。
-        if ((new ConfigLoader())->loadString($raw, $channel)->type === '') {
+        try {
+            $parsed = (new ConfigLoader())->loadString($raw, $channel);
+        } catch (\RuntimeException $e) {
+            // 2026-12-25（QA）：publish.policy 等字段非法时按 422 字段/校验错误返回，不能变成 internal。
+            throw new ControlError('config.invalid', $e->getMessage(), 422);
+        }
+        if ($parsed->type === '') {
             throw new ControlError('config.invalid', '缺少 #type', 422);
         }
         try {
-            $validation = $this->reconcile->planRaw($channel, $raw, false);
+            $validation = $this->reconcile->planRaw($channel, $raw, false, $channelId);
         } catch (ConfigException $e) {
             throw $e;
         } catch (\Throwable $e) {
@@ -540,8 +550,12 @@ final class ControlServer
         }
 
         // #enabled 显式变化时同步期望状态；其余情况保持管理员手工 start/stop 的意图。
+        // 2026-12-28：新建频道（含删除后同名重建，channels 旧行 desired_state=off）一律按配置写入期望状态，
+        // 否则重建时 #enabled true 也不会自动启动。已有频道编辑仍不覆盖管理员手工 stop。
         $current = $existingRow;
-        if (is_array($current) && $validation['config']->enabled() !== (bool)($current['enabled'] ?? false)) {
+        if ($previousDigest === null) {
+            $this->store->setDesiredState($channel, $validation['config']->enabled() ? 'on' : 'off');
+        } elseif (is_array($current) && $validation['config']->enabled() !== (bool)($current['enabled'] ?? false)) {
             $this->store->setDesiredState($channel, $validation['config']->enabled() ? 'on' : 'off');
         }
         // 创建即落库（不依赖 reconcile）：显式写入刚确定/指定的频道 ID；已有 ID 由 SQL 保留不被覆盖。
@@ -573,6 +587,52 @@ final class ControlServer
         }
 
         $summary = $this->reconcile->reconcileOnce((int)($this->config['runtime']['max_spawn_per_cycle'] ?? 3));
+        $channelState = $this->store->getChannel($channel);
+
+        // 2026-12-28：新建频道默认启用并自动启动（#enabled true）；启动失败不回滚配置，返回明确状态供重试。
+        $createdEnabled = $previousDigest === null && $validation['config']->enabled() === true;
+        $reconcileEntry = null;
+        foreach ((array)($summary['channels'] ?? []) as $entry) {
+            if (is_array($entry) && (string)($entry['name'] ?? '') === $channel) {
+                $reconcileEntry = $entry;
+                break;
+            }
+        }
+        $autoStart = [
+            'attempted' => $createdEnabled,
+            'ok' => true,
+            'desired' => (string)($channelState['desired_state'] ?? 'off'),
+            'observed' => (string)($channelState['observed_state'] ?? 'STOPPED'),
+            'spawned' => (int)($reconcileEntry['spawned'] ?? 0),
+            'reason' => '',
+            'message' => $previousDigest === null && !$validation['config']->enabled()
+                ? '频道已创建为停用（未自动启动）'
+                : ($previousDigest !== null ? '' : '频道已创建并自动启动'),
+        ];
+        if ($createdEnabled) {
+            $startError = is_array($reconcileEntry) ? trim((string)($reconcileEntry['error'] ?? '')) : '';
+            $observed = $autoStart['observed'];
+            $spawned = $autoStart['spawned'];
+            $activeStates = ['RUNNING', 'STARTING', 'DEGRADED', 'IDLE'];
+            if ($startError !== '') {
+                $autoStart['ok'] = false;
+                $autoStart['reason'] = $startError;
+            } elseif ($spawned <= 0 && !in_array($observed, $activeStates, true) && $observed !== 'PENDING') {
+                $autoStart['ok'] = false;
+                $autoStart['reason'] = $observed === 'PAUSED'
+                    ? '内存盘空间不足，频道已暂停，释放空间后重试启动'
+                    : '自动启动未完成（当前状态: ' . ($observed !== '' ? $observed : 'UNKNOWN') . '）';
+            }
+            if ($autoStart['ok'] !== true) {
+                $autoStart['message'] = '频道已创建，但自动启动未成功：' . $autoStart['reason'];
+            } elseif ($observed === 'IDLE') {
+                $autoStart['message'] = '频道已创建；按需转码模式等待播放请求后启动';
+            } elseif ($observed === 'PENDING') {
+                $autoStart['message'] = '频道已创建，已排队等待启动（daemon 下一调度周期处理）';
+            } else {
+                $autoStart['message'] = '频道已创建并自动启动';
+            }
+        }
 
         return [
             'channel' => $channel,
@@ -584,7 +644,517 @@ final class ControlServer
             'warnings' => $validation['plan']->warnings(),
             'restarted' => $restarted,
             'reconcile' => $summary,
-            'channel_state' => $this->store->getChannel($channel),
+            'channel_state' => $channelState,
+            'auto_start' => $autoStart,
+            'publish' => $this->autoPublishAfterSave($channel, $validation['config'], $channelId, $previousConfig),
+        ];
+    }
+
+    /**
+     * 2026-12-25：频道级发布策略（tvlist #publish.policy auto|none，默认 auto）。
+     */
+    private function channelPublishPolicy(\Streaming\Contract\ChannelConfig $config): string
+    {
+        $value = strtolower(trim((string)$config->get('publish.policy', 'auto')));
+        return $value === 'none' ? 'none' : 'auto';
+    }
+
+    /**
+     * 只取影响发布目标/URL 的配置字段，用于判断编辑是否需要重新应用映射。
+     * 描述、日志级别、编码参数等不改发布路径的改动不触发重发。
+     */
+    private function channelPublishSignature(\Streaming\Contract\ChannelConfig $config): string
+    {
+        $outputs = [];
+        foreach ((array)$config->get('outputs', []) as $output) {
+            if (!is_array($output)) {
+                continue;
+            }
+            $outputs[] = [
+                'name' => (string)($output['name'] ?? ''),
+                'type' => strtolower((string)($output['type'] ?? '')),
+                'path' => (string)($output['path'] ?? ''),
+                'url' => (string)($output['url'] ?? ''),
+                'pathMode' => strtolower((string)($output['pathMode'] ?? '')),
+                'storage' => is_array($output['storage'] ?? null) ? $output['storage'] : [],
+                'abr' => !empty($output['abr']['enabled']),
+                'enabled' => $output['enabled'] ?? null,
+            ];
+        }
+        $storage = is_array($config->data['storage'] ?? null) ? $config->data['storage'] : [];
+        return hash('sha256', (string)json_encode(
+            ['outputs' => $outputs, 'storage' => $storage],
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
+        ));
+    }
+
+    /**
+     * 保存配置后自动发布：
+     * - 新建频道且策略 auto → 创建发布入口并应用映射；
+     * - 已有频道策略 auto 且输出/路径变化、或策略由 none 改回 auto → 重新应用；
+     * - 策略 none → 只处理不发布；发布失败不回滚已保存频道，返回原因供界面重试。
+     *
+     * @return array<string,mixed>
+     */
+    private function autoPublishAfterSave(
+        string $channel,
+        \Streaming\Contract\ChannelConfig $config,
+        string $channelId,
+        ?\Streaming\Contract\ChannelConfig $previous,
+    ): array {
+        $policy = $this->channelPublishPolicy($config);
+        if ($policy !== 'auto') {
+            // 2026-12-25：从自动发布切换为“只处理，不发布”时移除此前自动创建的入口并重新应用；
+            // 新频道或本就为 none 的频道不改动映射（显式手动入口仍保留）。
+            $previousPolicy = $previous !== null ? $this->channelPublishPolicy($previous) : 'none';
+            if ($previousPolicy === 'auto') {
+                try {
+                    // 2026-12-25：历史频道可能没有 auto 入口、只有由全局映射派生的 handle_path；
+                    // 切换到 none 时即使没有入口可删也必须重新应用，才能移除旧映射。
+                    $removed = $this->removePublishEntriesForChannel($channel, true, true);
+                    return [
+                        'attempted' => true,
+                        'skipped' => false,
+                        'ok' => true,
+                        'policy' => 'none',
+                        'status' => 'unpublished',
+                        'state' => 'process_only',
+                        'url' => '',
+                        'reason' => '',
+                        'entryId' => '',
+                        'removed' => (int)($removed['removed'] ?? 0),
+                        'message' => '已切换为只处理，不发布；已移除自动发布入口并应用',
+                    ];
+                } catch (\Throwable $e) {
+                    $code = $e instanceof ControlError ? $e->errorCode : 'publish.auto_failed';
+                    $message = $e->getMessage();
+                    $this->store->addEvent(null, $channel, 'publish.auto_failed', null, 'FAILED', $code, $message);
+                    return [
+                        'attempted' => true,
+                        'ok' => false,
+                        'policy' => 'none',
+                        'status' => 'error',
+                        'state' => 'process_only',
+                        'url' => '',
+                        'reason' => $message,
+                        'entryId' => '',
+                        'code' => $code,
+                        'message' => $message,
+                        'retryable' => true,
+                    ];
+                }
+            }
+            return [
+                'attempted' => false, 'skipped' => true, 'ok' => false, 'policy' => 'none',
+                'status' => 'unpublished', 'state' => 'process_only', 'url' => '', 'reason' => '',
+                'entryId' => '', 'message' => '只处理，不发布',
+            ];
+        }
+        $should = $previous === null
+            || $this->channelPublishPolicy($previous) !== 'auto'
+            || $this->channelPublishSignature($previous) !== $this->channelPublishSignature($config);
+        if (!$should) {
+            return [
+                'attempted' => false, 'skipped' => true, 'ok' => true, 'policy' => 'auto',
+                'status' => 'unchanged', 'state' => 'unchanged', 'url' => '', 'reason' => '',
+                'entryId' => '', 'message' => '发布配置未变化',
+            ];
+        }
+        try {
+            return $this->autoPublishChannel($channel, $config, $channelId, 'save');
+        } catch (\Throwable $e) {
+            $code = $e instanceof ControlError ? $e->errorCode : 'publish.auto_failed';
+            $message = $e->getMessage();
+            $this->store->addEvent(null, $channel, 'publish.auto_failed', null, 'FAILED', $code, $message);
+            return [
+                'attempted' => true,
+                'ok' => false,
+                'policy' => 'auto',
+                'status' => 'error',
+                'state' => 'failed',
+                'url' => '',
+                'reason' => $message,
+                'entryId' => '',
+                'code' => $code,
+                'message' => $message,
+                'retryable' => true,
+            ];
+        }
+    }
+
+    /**
+     * 移除频道发布入口并重新应用映射。
+     * $onlyAuto=true 只移除自动发布创建的入口（保留手动入口）；false 移除该频道全部入口（删除频道）。
+     * $forceApply=true 即使没有入口可删也重新应用（策略切换/删除历史频道时移除派生映射）。
+     *
+     * @return array<string,mixed>
+     */
+    private function removePublishEntriesForChannel(string $channel, bool $onlyAuto, bool $forceApply = false): array
+    {
+        return $this->withPublishLock(fn (): array => $this->removePublishEntriesForChannelLocked($channel, $onlyAuto, $forceApply));
+    }
+
+    private function removePublishEntriesForChannelLocked(string $channel, bool $onlyAuto, bool $forceApply = false): array
+    {
+        $registry = $this->publishRegistry();
+        $all = $registry->all();
+        $removed = [];
+        $kept = [];
+        foreach ($all as $entry) {
+            $isChannel = (string)($entry['channel'] ?? '') === $channel;
+            $isAuto = !empty($entry['auto_publish']);
+            if ($isChannel && (!$onlyAuto || $isAuto)) {
+                $removed[] = $entry;
+            } else {
+                $kept[] = $entry;
+            }
+        }
+        if ($removed === [] && !$forceApply) {
+            return ['removed' => 0, 'applied' => false, 'ids' => []];
+        }
+        if ($removed === [] && !$registry->hasPublishState()) {
+            // 从未配置/应用过发布（无 publish.json 状态）：无需为一向不存在的映射触发站点应用，
+            // 避免删除普通频道时因发布组件缺失而失败。
+            return ['removed' => 0, 'applied' => false, 'ids' => []];
+        }
+        $registry->save($kept);
+        try {
+            $applied = $this->applyPublishMapping();
+        } catch (\Throwable $e) {
+            // 同步清理失败：恢复入口并把失败落到 mapping_state/入口 apply_state，
+            // 不能只留事件（否则刷新后 policy=none 仍显示 process_only、无原因无重试）。
+            $registry->save($all);
+            $code = $e instanceof ControlError ? $e->errorCode : 'publish.apply_failed';
+            $message = $e->getMessage();
+            $removedIds = [];
+            foreach ($removed as $removedEntry) {
+                $removedIds[(string)($removedEntry['id'] ?? '')] = true;
+            }
+            $marked = [];
+            foreach ($all as $entry) {
+                if (isset($removedIds[(string)($entry['id'] ?? '')])) {
+                    $entry['apply_state'] = 'failed';
+                    $entry['apply_error'] = $message;
+                }
+                $marked[] = $entry;
+            }
+            $registry->save($marked);
+            $settings = \Streaming\Kernel\PublishSettings::resolve($registry->settings());
+            $registry->saveMappingState([
+                'applied' => false,
+                'pending' => false,
+                'at' => time(),
+                'error' => $message,
+                'error_code' => $code,
+                'stream_port' => (int)($settings['port'] ?? 0),
+                'stream_site' => '',
+                'groups' => 0,
+            ]);
+            throw $e;
+        }
+        $finalizerError = trim((string)($applied['apply']['finalizer_error'] ?? ''));
+        if ($finalizerError !== '') {
+            // finalizer 启动失败：入口已移除但映射未生效，回滚入口并标失败，返回错误供调用方重试。
+            $removedIds = [];
+            foreach ($removed as $removedEntry) {
+                $removedIds[(string)($removedEntry['id'] ?? '')] = true;
+            }
+            $marked = [];
+            foreach ($all as $entry) {
+                if (isset($removedIds[(string)($entry['id'] ?? '')])) {
+                    $entry['apply_state'] = 'failed';
+                    $entry['apply_error'] = $finalizerError;
+                }
+                $marked[] = $entry;
+            }
+            $registry->save($marked);
+            $this->store->addEvent(null, $channel, 'publish.apply_failed', 'applying', 'failed', 'control', 'code=publish.apply_failed ' . $finalizerError);
+            throw new ControlError('publish.apply_failed', $finalizerError, 500);
+        }
+        return [
+            'removed' => count($removed),
+            'applied' => true,
+            'ids' => array_values(array_map(static fn (array $e): string => (string)($e['id'] ?? ''), $removed)),
+            'apply' => $applied['apply'] ?? [],
+        ];
+    }
+
+    /**
+     * 手动重试/立即发布频道（详情页“发布/重试发布”）。策略必须为 auto。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function publishChannelNow(array $payload): array
+    {
+        $channel = $this->safeChannelName((string)($payload['channel'] ?? ''));
+        $path = $this->tvlistPath($channel);
+        if (!is_file($path)) {
+            throw new ControlError('config.not_found', "频道配置不存在: {$channel}", 404);
+        }
+        try {
+            $config = (new ConfigLoader())->loadFile($path);
+        } catch (\Throwable $e) {
+            throw new ControlError('config.invalid', '频道配置不可用: ' . $e->getMessage(), 422);
+        }
+        $channelId = $this->channelIdFor($channel);
+        if ($this->channelPublishPolicy($config) === 'none') {
+            // policy=none 的重试发布 = 重试清理自动入口并重新应用（保留手动入口），不创建自动映射。
+            try {
+                $removed = $this->removePublishEntriesForChannel($channel, true, true);
+                return [
+                    'attempted' => true, 'ok' => true, 'policy' => 'none',
+                    'status' => 'unpublished', 'state' => 'process_only', 'url' => '', 'reason' => '',
+                    'entryId' => '', 'removed' => (int)($removed['removed'] ?? 0),
+                    'message' => '已重新应用：只处理，不发布', 'channel' => $channel,
+                ];
+            } catch (\Throwable $e) {
+                $code = $e instanceof ControlError ? $e->errorCode : 'publish.auto_failed';
+                $message = $e->getMessage();
+                $this->store->addEvent(null, $channel, 'publish.auto_failed', null, 'FAILED', $code, $message);
+                if ($e instanceof ControlError) {
+                    throw $e;
+                }
+                throw new ControlError('publish.auto_failed', $message, 500);
+            }
+        }
+        try {
+            return $this->autoPublishChannel($channel, $config, $channelId, 'retry') + ['channel' => $channel];
+        } catch (\Throwable $e) {
+            $code = $e instanceof ControlError ? $e->errorCode : 'publish.auto_failed';
+            $message = $e->getMessage();
+            $this->store->addEvent(null, $channel, 'publish.auto_failed', null, 'FAILED', $code, $message);
+            if ($e instanceof ControlError) {
+                throw $e;
+            }
+            throw new ControlError('publish.auto_failed', $message, 500);
+        }
+    }
+
+    /**
+     * 自动入口的访问策略：只沿用旧自动入口自身已保存的策略，避免手动入口策略写回后丢失原例外；
+     * 手动入口的显式策略由 PublishMapping::mappingEntries 派生层优先处理。新建自动入口默认 public。
+     *
+     * @param list<array<string,mixed>> $entries
+     * @param array<string,mixed>|null $previousAuto
+     * @return array{access:string,allow:list<string>,deny:list<string>}
+     */
+    private function publishAccessPolicyFor(string $channel, string $channelId, string $target, array $entries, ?array $previousAuto): array
+    {
+        // 2026-12-28（QA）：自动入口优先保留自身已保存的策略（如 intranet/custom 例外）；
+        // 手动入口的显式策略由 PublishMapping::mappingEntries 派生层优先使用，不再复制写回自动入口。
+        // 只有从未保存过策略的新自动入口才使用 public 默认值。
+        $source = $previousAuto;
+        if (!is_array($source)) {
+            return ['access' => 'public', 'allow' => [], 'deny' => []];
+        }
+        return [
+            'access' => in_array((string)($source['access'] ?? 'public'), ['public', 'intranet', 'custom', 'inherit'], true)
+                ? (string)($source['access'] ?? 'public') : 'public',
+            'allow' => is_array($source['allow'] ?? null) ? array_values($source['allow']) : [],
+            'deny' => is_array($source['deny'] ?? null) ? array_values($source['deny']) : [],
+        ];
+    }
+
+    /**
+     * 2026-12-28（QA）：手动入口的访问策略只在派生层优先（PublishMapping::mappingEntries），
+     * 不再复制写回自动入口。旧实现把手动 public 写进自动入口后，删除手动入口无法恢复原有
+     * intranet/custom 例外（Aodhd 类频道会被永久公开）。保留方法以兼容既有调用点。
+     */
+    private function recomputeAutoAccess(string $channel): void
+    {
+        // 自动入口自身 access/allow/deny 保持不变；新建自动入口默认 public 由调用方决定。
+    }
+    /**
+     * 自动创建/更新频道发布入口（默认前缀 + channel_id）并应用站点映射。
+     * 失败时恢复原发布入口（不留下半写配置）。
+     *
+     * @return array<string,mixed>
+     */
+    private function autoPublishChannel(
+        string $channel,
+        \Streaming\Contract\ChannelConfig $config,
+        string $channelId,
+        string $source = 'save',
+    ): array {
+        return $this->withPublishLock(fn (): array => $this->autoPublishChannelLocked($channel, $config, $channelId, $source));
+    }
+
+    private function autoPublishChannelLocked(
+        string $channel,
+        \Streaming\Contract\ChannelConfig $config,
+        string $channelId,
+        string $source = 'save',
+    ): array {
+        if ($this->channelPublishPolicy($config) !== 'auto') {
+            throw new ControlError('publish.policy_none', '当前频道发布策略为“只处理，不发布”；请在高级配置改为“自动发布”后保存', 409);
+        }
+        if (!\Streaming\Kernel\ChannelId::isValid($channelId)) {
+            throw new ControlError('publish.invalid', "频道 ID 不可用于发布: {$channelId}", 422);
+        }
+        $registry = $this->publishRegistry();
+        $wasSuppressed = !empty($registry->suppressedChannels()[$channel]);
+        $settings = \Streaming\Kernel\PublishSettings::resolve($registry->settings());
+        $appConfig = [
+            'paths' => is_array($this->config['paths'] ?? null) ? $this->config['paths'] : [],
+            'storage' => is_array($this->config['storage'] ?? null) ? $this->config['storage'] : [],
+        ];
+        $exposure = \Streaming\Kernel\PublishMapping::exposureForChannel($appConfig, $settings, $channelId, $config->data);
+        $targets = \Streaming\Kernel\PublishMapping::outputs($appConfig, $config->data, $channelId, $settings);
+        $defaultBase = \Streaming\Kernel\PublishSettings::basePath((string)$settings['defaultPath'], $channelId);
+        $chosen = null;
+        $chosenUrl = '';
+        foreach ((array)($exposure['outputs'] ?? []) as $index => $outExp) {
+            if (empty($outExp['exposed']) || empty($outExp['urls'])) {
+                continue;
+            }
+            foreach ((array)$outExp['urls'] as $candidateUrl) {
+                if (str_starts_with((string)$candidateUrl, $defaultBase . '/')) {
+                    $chosen = (int)$index;
+                    $chosenUrl = (string)$candidateUrl;
+                    break 2;
+                }
+            }
+            if ($chosen === null) {
+                $chosen = (int)$index;
+                $chosenUrl = (string)$outExp['urls'][0];
+            }
+        }
+        if ($chosen === null || !is_array($targets[$chosen] ?? null)) {
+            $message = !empty($exposure['custom'])
+                ? '输出目录不在服务访问映射根内（未暴露），无法自动发布；请把输出目录改为跟随服务访问或映射根内目录'
+                : '没有可发布的 HLS/DASH 输出，无法自动发布';
+            throw new ControlError('publish.no_output', $message, 422);
+        }
+        $outExp = $exposure['outputs'][$chosen];
+        $outInfo = $targets[$chosen];
+        $kind = strtoupper((string)($outExp['kind'] ?? 'HLS'));
+        $suffix = $kind === 'DASH' ? 'manifest.mpd' : (!empty($outInfo['abr']) ? 'master.m3u8' : 'playlist.m3u8');
+        $path = str_ends_with($chosenUrl, '/' . $suffix)
+            ? substr($chosenUrl, 0, -strlen('/' . $suffix))
+            : $defaultBase;
+        $entries = $registry->all();
+        $previous = null;
+        foreach ($entries as $entry) {
+            if ((string)($entry['channel'] ?? '') === $channel && !empty($entry['auto_publish'])) {
+                $previous = $entry;
+                break;
+            }
+        }
+        // 2026-12-28（QA）：自动入口沿用自身已保存的策略（intranet/custom 例外不被手动入口覆盖）；
+        // 手动入口由派生层优先使用；新建自动入口默认 public。
+        $policy = $this->publishAccessPolicyFor($channel, $channelId, (string)($outExp['target'] ?? ''), $entries, $previous);
+        $entry = [
+            'id' => (string)($previous['id'] ?? ('auto-' . substr(sha1($channel . '|' . $path . '|' . $outExp['name'] . '|' . $kind), 0, 12))),
+            'channel' => $channel,
+            'channel_id' => $channelId,
+            'output' => (string)($outExp['name'] ?? ''),
+            'kind' => $kind,
+            'mode' => 'frampp-subpath',
+            'path' => $path,
+            'port' => 0,
+            'url' => $chosenUrl,
+            'target' => (string)($outExp['target'] ?? ''),
+            'segment' => (string)($outInfo['segment'] ?? ''),
+            'access' => $policy['access'],
+            'allow' => $policy['allow'],
+            'deny' => $policy['deny'],
+            'status' => 'pending',
+            'auto_publish' => true,
+            'apply_state' => 'applying',
+            'apply_error' => '',
+            'updated_at' => time(),
+        ];
+        $registry->clearAutoSuppression($channel);
+        $registry->upsert($entry);
+        try {
+            $applied = $this->applyPublishMapping();
+        } catch (\Throwable $e) {
+            if ($previous !== null) {
+                $registry->upsert($previous);
+            } else {
+                $registry->delete($entry['id']);
+            }
+            if ($wasSuppressed) {
+                $registry->suppressAuto($channel);
+            }
+            throw $e;
+        }
+        $finalizerError = trim((string)($applied['apply']['finalizer_error'] ?? ''));
+        if ($finalizerError !== '') {
+            // defer 已写入 pending/失败状态但 finalizer 启动失败：入口标失败并返回错误，不能报已发布。
+            $entry['apply_state'] = 'failed';
+            $entry['apply_error'] = $finalizerError;
+            $entry['updated_at'] = time();
+            $registry->upsert($entry);
+            $this->store->addEvent(null, $channel, 'publish.auto_failed', null, 'FAILED', 'publish.apply_failed', $finalizerError);
+            return [
+                'attempted' => true,
+                'ok' => false,
+                'policy' => 'auto',
+                'status' => 'error',
+                'reason' => $finalizerError,
+                'state' => 'failed',
+                'pending' => false,
+                'channel' => $channel,
+                'entryId' => $entry['id'],
+                'entry' => [
+                    'id' => $entry['id'],
+                    'path' => $path,
+                    'url' => $chosenUrl,
+                    'target' => $entry['target'],
+                    'output' => $entry['output'],
+                    'kind' => $kind,
+                    'auto_publish' => true,
+                ],
+                'url' => $chosenUrl,
+                'code' => 'publish.apply_failed',
+                'message' => $finalizerError,
+                'retryable' => true,
+            ];
+        }
+        $pending = !empty($applied['apply']['pending']);
+        $currentEntry = $registry->find((string)$entry['id']);
+        if (is_array($currentEntry) && in_array((string)($currentEntry['apply_state'] ?? ''), ['applied', 'failed'], true)) {
+            // finalizer 已在本次请求内先完成：保留其终态，不覆盖回 applying。
+            $entry = array_merge($entry, $currentEntry);
+            $pending = (string)($currentEntry['apply_state'] ?? '') === 'applying';
+        } else {
+            $entry['applied_at'] = time();
+            $entry['apply_mode'] = (string)($applied['apply']['mode'] ?? '');
+            $entry['apply_state'] = $pending ? 'applying' : 'applied';
+            $registry->upsert($entry);
+        }
+        $this->store->addEvent(
+            null,
+            $channel,
+            'publish.auto_published',
+            null,
+            $entry['apply_state'],
+            $source,
+            'id=' . $entry['id'] . ' path=' . $path . ' url=' . $chosenUrl
+        );
+        $failed = ($entry['apply_state'] ?? '') === 'failed';
+        return [
+            'attempted' => true,
+            'ok' => !$failed,
+            'policy' => 'auto',
+            'status' => $failed ? 'error' : ($pending ? 'publishing' : 'published'),
+            'reason' => $failed ? (string)($entry['apply_error'] ?? '') : '',
+            'state' => $entry['apply_state'],
+            'pending' => $pending,
+            'channel' => $channel,
+            'entryId' => $entry['id'],
+            'entry' => [
+                'id' => $entry['id'],
+                'path' => $path,
+                'url' => $chosenUrl,
+                'target' => $entry['target'],
+                'output' => $entry['output'],
+                'kind' => $kind,
+                'auto_publish' => true,
+            ],
+            'url' => $chosenUrl,
         ];
     }
 
@@ -606,31 +1176,78 @@ final class ControlServer
         if (!is_dir($archiveDir) && !@mkdir($archiveDir, 0700, true) && !is_dir($archiveDir)) {
             throw new ControlError('config.archive_failed', '无法创建归档目录', 500);
         }
-        $target = $archiveDir . DIRECTORY_SEPARATOR . $channel . '.' . date('YmdHis') . '.tvlist';
         $deletedConfig = $this->channelConfig($channel);
+        // 2026-12-28：删除前先取最终 channel_id（归档后 tvlist 已不在，仍可从状态库/原始配置确定）。
+        $deletedId = $this->channelIdOf($channel);
+        // 2026-12-24：先停止全部实例，确认停稳后再归档；仍有实例时保留配置与产物，可重试。
+        $this->store->setDesiredState($channel, 'off');
+        $stopResult = $this->supervisor->stopChannel($channel);
+        $stuck = array_values(array_filter(
+            array_map('strval', (array)($stopResult['stuck'] ?? [])),
+            static fn (string $item): bool => $item !== ''
+        ));
+        if ($stuck !== []) {
+            throw new ControlError(
+                'config.delete_busy',
+                '仍有实例未停止（' . implode('、', $stuck) . '），配置已保留，可重试',
+                409
+            );
+        }
+        $target = $this->archiveTarget($archiveDir, $channel);
         if (!@rename($path, $target)) {
             throw new ControlError('config.archive_failed', '归档配置文件失败', 500);
         }
 
-        $this->store->setDesiredState($channel, 'off');
-        $this->supervisor->stopChannel($channel);
-        $this->store->setObservedState($channel, 'STOPPED');
-        $this->store->addEvent(null, $channel, 'config.deleted', null, 'STOPPED', 'control', 'archive=' . basename($target));
-        // T4-80：频道删除时只删 <mount>/<serviceRoot>/<channelId>/（内存输出目录）。
-        if ($deletedConfig !== null) {
-            $deletedId = $this->channelIdOf($channel);
-            foreach (\Streaming\Infrastructure\TmpfsManager::channelMemoryOutputs($this->config, $deletedConfig->data, $deletedId) as $memOut) {
-                \Streaming\Infrastructure\TmpfsManager::removeChannelDir($this->config, $memOut['mount'], $deletedId);
+        // 2026-12-24：归档成功后若清理步骤失败，配置已经不在 tvlist，不能再提示“配置已保留，可重试”；
+        // 用独立错误码告诉界面“已归档但清理未完成”，避免重试删除得到 404。
+        try {
+            $this->store->setObservedState($channel, 'STOPPED');
+            $this->store->addEvent(null, $channel, 'config.deleted', null, 'STOPPED', 'control', 'archive=' . basename($target));
+            // 删除频道时同步清理源池记录（发布映射在后续对账/应用时随配置消失）。
+            $this->store->syncSources($channel, []);
+            // T4-80：频道删除时只删该频道的内存输出目录（follow/显式 storage.root 均按规划根清理）。
+            if ($deletedConfig !== null) {
+                foreach (\Streaming\Infrastructure\TmpfsManager::channelMemoryOutputs($this->config, $deletedConfig->data, $deletedId) as $memOut) {
+                    \Streaming\Infrastructure\TmpfsManager::removeChannelDir($this->config, $memOut['mount'], $deletedId, (string)($memOut['root'] ?? ''));
+                }
             }
+            $summary = $this->reconcile->reconcileOnce((int)($this->config['runtime']['max_spawn_per_cycle'] ?? 3));
+            // 2026-12-25：删除频道自动移除该频道的发布入口并重新应用映射，使旧地址失效；
+            // 没有自动入口的存量频道也要重新应用，清理由全局映射派生的 handle_path。
+            $publishCleanup = $this->removePublishEntriesForChannel($channel, false, true);
+        } catch (\Throwable $e) {
+            throw new ControlError(
+                'config.delete_partial',
+                '配置已归档为 ' . basename($target) . '，但归档后的清理未完成：' . $e->getMessage()
+                . '；频道配置已不在 tvlist，请刷新频道列表确认，不要重复删除',
+                500
+            );
         }
-        $summary = $this->reconcile->reconcileOnce((int)($this->config['runtime']['max_spawn_per_cycle'] ?? 3));
 
         return [
             'channel' => $channel,
             'archived_to' => $target,
             'reconcile' => $summary,
+            'publish' => $publishCleanup,
             'channel_state' => $this->store->getChannel($channel),
         ];
+    }
+
+    /**
+     * 2026-12-24：删除频道归档目标唯一化。同秒删除/重建/再删除时追加 -1、-2…，
+     * 不覆盖已有归档（不再使用会静默覆盖的固定 <频道>.<YmdHis>.tvlist）。
+     */
+    private function archiveTarget(string $archiveDir, string $channel): string
+    {
+        $base = rtrim($archiveDir, '/\\') . DIRECTORY_SEPARATOR . $channel . '.' . date('YmdHis');
+        $candidate = $base . '.tvlist';
+        for ($i = 1; file_exists($candidate) || is_link($candidate); $i++) {
+            if ($i > 9999) {
+                throw new ControlError('config.archive_failed', '归档目录中同名归档过多，无法创建新归档', 500);
+            }
+            $candidate = $base . '-' . $i . '.tvlist';
+        }
+        return $candidate;
     }
 
     /**
@@ -914,7 +1531,7 @@ final class ControlServer
     private function profileAssignments(string $name): array
     {
         $rows = [];
-        foreach (glob(rtrim((string)$this->config['paths']['tvlist'], '/\\') . '/*.tvlist') ?: [] as $file) {
+        foreach (\Streaming\Kernel\ChannelName::tvlistFiles((string)$this->config['paths']['tvlist']) as $file) {
             $channel = basename($file, '.tvlist');
             $names = [];
             $profiles = [];
@@ -1128,6 +1745,11 @@ final class ControlServer
      */
     private function savePublish(array $payload): array
     {
+        return $this->withPublishLock(fn (): array => $this->savePublishLocked($payload));
+    }
+
+    private function savePublishLocked(array $payload): array
+    {
         $channel = $this->safeChannelName((string)($payload['channel'] ?? ''));
         if (!is_file($this->tvlistPath($channel))) {
             throw new ControlError('channel.not_found', "频道配置不存在: {$channel}", 404);
@@ -1137,11 +1759,14 @@ final class ControlServer
             throw new ControlError('publish.invalid', '媒体类型必须是 HLS 或 DASH', 422);
         }
         $mode = (string)($payload['mode'] ?? 'frampp-subpath');
+        if ($mode === 'dedicated-port') {
+            throw new ControlError('publish.deprecated', '独立端口发布已取消，请使用默认静态发布路径或子路径入口', 422);
+        }
         if (!in_array($mode, ['frampp-subpath', 'dedicated-port', 'none'], true)) {
             throw new ControlError('publish.invalid', '发布模式无效', 422);
         }
         $access = strtolower((string)($payload['access'] ?? 'intranet'));
-        if (!in_array($access, ['public', 'intranet', 'custom'], true)) {
+        if (!in_array($access, ['public', 'intranet', 'custom', 'inherit'], true)) {
             throw new ControlError('publish.invalid', '访问策略无效', 422);
         }
         $allow = \Streaming\Kernel\AccessRule::normalizeList($payload['allow'] ?? []);
@@ -1157,6 +1782,8 @@ final class ControlServer
         $channel = (string)$channel;
         $id = trim((string)($payload['id'] ?? ''));
         $registry = $this->publishRegistry();
+        $previous = $id !== '' ? $registry->find($id) : null;
+        $isAutoEntry = is_array($previous) && !empty($previous['auto_publish']);
         $others = array_values(array_filter(
             $registry->all(),
             static fn (array $e): bool => (string)($e['id'] ?? '') !== $id
@@ -1167,16 +1794,38 @@ final class ControlServer
         $channelId = '';
         $targetInfo = ['target' => '', 'segment' => ''];
         if ($mode === 'frampp-subpath') {
-            // T4-45：发布 URL 一律用频道 ID（/live/<channel_id>/），不拿可读名裸拼。
+            // T4-45：发布 URL 一律用频道 ID，不拿可读名裸拼。
             $channelId = $this->channelIdFor($channel);
             if (!\Streaming\Kernel\ChannelId::isValid($channelId)) {
                 throw new ControlError('publish.invalid', "频道 ID 不可用于发布: {$channelId}", 422);
             }
             $canonical = '/live/' . $channelId;
-            if ($path !== '' && rtrim($path, '/') !== $canonical) {
-                throw new ControlError('publish.invalid', "发布路径必须为 {$canonical}（URL 使用频道 ID）", 422);
+            if ($isAutoEntry) {
+                // 2026-12-25：自动入口使用服务访问缺省前缀（如 /afc1），编辑时允许原路径/defaultPath；
+                // 不能强制 /live/<id>（否则管理自动入口必 422），也不能悄悄把来源改成手动。
+                $settings = \Streaming\Kernel\PublishSettings::resolve($registry->settings());
+                $defaultBase = \Streaming\Kernel\PublishSettings::basePath((string)$settings['defaultPath'], $channelId);
+                $previousPath = rtrim((string)($previous['path'] ?? ''), '/');
+                $given = $path !== '' ? rtrim($path, '/') : $previousPath;
+                if ($given === $defaultBase) {
+                    $path = $defaultBase;
+                } elseif ($previousPath !== '' && $given === $previousPath) {
+                    $path = $previousPath;
+                } elseif ($given === $canonical && $previousPath === '') {
+                    $path = $canonical;
+                } else {
+                    throw new ControlError(
+                        'publish.invalid',
+                        "自动发布入口路径跟随服务访问缺省路径：{$defaultBase}（如需改前缀请修改服务访问设置）",
+                        422
+                    );
+                }
+            } else {
+                if ($path !== '' && rtrim($path, '/') !== $canonical) {
+                    throw new ControlError('publish.invalid', "发布路径必须为 {$canonical}（URL 使用频道 ID）", 422);
+                }
+                $path = $canonical;
             }
-            $path = $canonical;
             foreach ($others as $entry) {
                 if ((string)($entry['mode'] ?? '') === 'frampp-subpath' && rtrim((string)($entry['path'] ?? ''), '/') === $path) {
                     throw new ControlError('publish.invalid', "子路径已被占用: {$path}", 409);
@@ -1227,8 +1876,16 @@ final class ControlServer
             'status' => $mode === 'none' ? 'disabled' : 'pending',
             'updated_at' => time(),
         ];
-        $previous = $registry->find($id);
+        if ($isAutoEntry) {
+            // 保留自动来源与已有应用状态字段，避免编辑后变成手动入口。
+            // 2026-12-28（QA）：不再把手动入口策略写回自动入口；手动入口在派生层优先，删除后自动入口恢复自身策略。
+            $entry['auto_publish'] = true;
+        }
         $registry->upsert($entry);
+        if (!$isAutoEntry) {
+            // 手动入口新增/修改后同步自动入口的访问策略（推导层同时优先手动入口）。
+            $this->recomputeAutoAccess($channel);
+        }
         // 生成/更新入口后同步站点片段与规则；失败则回滚入口，避免「配置说改了、Caddy 没改」。
         // mode=none 只登记不发布，不需要动站点片段。
         if ($mode === 'none') {
@@ -1243,19 +1900,30 @@ final class ControlServer
             } else {
                 $registry->delete($id);
             }
+            if (!$isAutoEntry) {
+                $this->recomputeAutoAccess($channel);
+            }
             throw $e;
         }
+        $pending = ($synced['pending'] ?? false) === true;
         $entry['applied_at'] = time();
         $entry['apply_mode'] = (string)($synced['mode'] ?? '');
-        $entry['apply_state'] = ($synced['pending'] ?? false) === true ? 'applying' : 'applied';
+        $entry['apply_state'] = $pending ? 'applying' : 'applied';
+        $entry['apply_error'] = '';
         $registry->upsert($entry);
-        if (($synced['pending'] ?? false) === true) {
-            $pid = $this->spawnFinalizer($registry->all(), true, (string)($synced['backup'] ?? ''), $id);
-            if ($pid === '') {
-                $entry['apply_state'] = 'pending';
-                $registry->upsert($entry);
-            }
-            $synced['finalizer_pid'] = $pid;
+        $deferred = $this->deferFinalize($registry, $synced, \Streaming\Kernel\PublishSettings::resolve($registry->settings()), $id);
+        $synced = $deferred['synced'];
+        $pending = $deferred['pending'];
+        $finalizerError = $deferred['error'];
+        if ($finalizerError !== '') {
+            $entry['apply_state'] = 'failed';
+            $entry['apply_error'] = $finalizerError;
+            $registry->upsert($entry);
+        }
+        if ($finalizerError !== '') {
+            $this->store->addEvent(null, $channel, 'publish.apply_failed', 'applying', 'failed', 'control', 'code=publish.apply_failed ' . $finalizerError);
+        } elseif (!$pending) {
+            $this->store->addEvent(null, '', 'publish.mapping_applied', null, 'applied', 'control', 'id=' . $id . ' groups=' . (int)($synced['groups'] ?? 0));
         }
         $this->store->addEvent(
             null,
@@ -1266,6 +1934,9 @@ final class ControlServer
             'control',
             'id=' . $id . ' mode=' . (string)($synced['mode'] ?? '') . ' groups=' . (int)($synced['groups'] ?? 0)
         );
+        if ($finalizerError !== '') {
+            throw new ControlError('publish.apply_failed', $finalizerError, 500);
+        }
         return ['entry' => $entry, 'apply' => $synced];
     }
 
@@ -1275,34 +1946,73 @@ final class ControlServer
      */
     private function deletePublish(array $payload): array
     {
+        return $this->withPublishLock(fn (): array => $this->deletePublishLocked($payload));
+    }
+
+    private function deletePublishLocked(array $payload): array
+    {
         $id = trim((string)($payload['id'] ?? ''));
         $registry = $this->publishRegistry();
         $entry = $id !== '' ? $registry->find($id) : null;
         if ($entry === null) {
             throw new ControlError('publish.not_found', "服务入口不存在: {$id}", 404);
         }
+        $channel = (string)($entry['channel'] ?? '');
+        $wasAuto = !empty($entry['auto_publish']);
+        $suppressedBefore = !empty($registry->suppressedChannels()[$channel]);
         $registry->delete($id);
+        if (!$wasAuto) {
+            // 手动入口删除后撤销其给自动入口复制的访问策略（无其它手动入口则回落 intranet）。
+            $this->recomputeAutoAccess($channel);
+        }
+        if ($wasAuto) {
+            // 2026-12-25：手动删除自动入口后立即重新应用并抑制自动映射重建，
+            // 直到该频道下次保存（策略仍为 auto 时按策略重建），避免“删了入口 URL 仍可访问”。
+            $registry->suppressAuto($channel);
+        }
         $remaining = $registry->all();
         try {
             $synced = $this->syncPublish($remaining, $remaining !== [], true);
         } catch (ControlError $e) {
             // 片段清理失败：把入口放回去，保持配置与 Caddy 一致。
             $registry->upsert($entry);
+            if (!$wasAuto) {
+                $this->recomputeAutoAccess($channel);
+            }
+            if ($wasAuto && !$suppressedBefore) {
+                $registry->clearAutoSuppression($channel);
+            }
             throw $e;
         }
-        if (($synced['pending'] ?? false) === true) {
-            $synced['finalizer_pid'] = $this->spawnFinalizer($remaining, $remaining !== [], (string)($synced['backup'] ?? ''), $id);
+        $deferred = $this->deferFinalize($registry, $synced, \Streaming\Kernel\PublishSettings::resolve($registry->settings()), $id);
+        $synced = $deferred['synced'];
+        $pending = $deferred['pending'];
+        $finalizerError = $deferred['error'];
+        if ($finalizerError !== '') {
+            // finalizer 启动失败：恢复被删入口/抑制状态并标失败，返回错误（不能报已删除成功）。
+            $registry->upsert(array_merge($entry, ['apply_state' => 'failed', 'apply_error' => $finalizerError]));
+            if (!$wasAuto) {
+                $this->recomputeAutoAccess($channel);
+            }
+            if ($wasAuto && !$suppressedBefore) {
+                $registry->clearAutoSuppression($channel);
+            }
+            $this->store->addEvent(null, $channel, 'publish.apply_failed', 'applying', 'failed', 'control', 'code=publish.apply_failed ' . $finalizerError);
+            throw new ControlError('publish.apply_failed', $finalizerError, 500);
+        }
+        if (!$pending) {
+            $this->store->addEvent(null, '', 'publish.mapping_applied', null, 'applied', 'control', 'id=' . $id . ' groups=' . (int)($synced['groups'] ?? 0));
         }
         $this->store->addEvent(
             null,
-            (string)$entry['channel'],
+            $channel,
             'publish.deleted',
             null,
             'REMOVED',
             'control',
             'id=' . $id
         );
-        return ['id' => $id, 'deleted' => true, 'apply' => $synced];
+        return ['id' => $id, 'deleted' => true, 'apply' => $synced, 'auto_suppressed' => $wasAuto];
     }
 
     /**
@@ -1332,6 +2042,11 @@ final class ControlServer
      */
     private function applyPublish(array $payload): array
     {
+        return $this->withPublishLock(fn (): array => $this->applyPublishLocked($payload));
+    }
+
+    private function applyPublishLocked(array $payload): array
+    {
         $id = trim((string)($payload['id'] ?? ''));
         $registry = $this->publishRegistry();
         $entry = $id !== '' ? $registry->find($id) : null;
@@ -1339,24 +2054,32 @@ final class ControlServer
             throw new ControlError('publish.not_found', "服务入口不存在: {$id}", 404);
         }
         if ((string)($entry['mode'] ?? '') !== 'frampp-subpath') {
-            throw new ControlError('publish.invalid', '当前仅支持 frampp-subpath 入口下发（独立端口见 T4-51）', 422);
+            throw new ControlError('publish.deprecated', '独立端口发布已取消，请迁移到子路径入口或删除该历史条目', 422);
         }
         if (\Streaming\Kernel\PublishFragment::entryPathsFor($entry) === []) {
             throw new ControlError('publish.invalid', '入口子路径无效，无法生成站点片段', 422);
         }
 
         $synced = $this->syncPublish($registry->all(), true, true);
+        $pending = ($synced['pending'] ?? false) === true;
         $entry['applied_at'] = time();
         $entry['apply_mode'] = (string)($synced['mode'] ?? '');
-        $entry['apply_state'] = ($synced['pending'] ?? false) === true ? 'applying' : 'applied';
+        $entry['apply_state'] = $pending ? 'applying' : 'applied';
+        $entry['apply_error'] = '';
         $registry->upsert($entry);
-        if (($synced['pending'] ?? false) === true) {
-            $pid = $this->spawnFinalizer($registry->all(), true, (string)($synced['backup'] ?? ''), $id);
-            if ($pid === '') {
-                $entry['apply_state'] = 'pending';
-                $registry->upsert($entry);
-            }
-            $synced['finalizer_pid'] = $pid;
+        $deferred = $this->deferFinalize($registry, $synced, \Streaming\Kernel\PublishSettings::resolve($registry->settings()), $id);
+        $synced = $deferred['synced'];
+        $pending = $deferred['pending'];
+        $finalizerError = $deferred['error'];
+        if ($finalizerError !== '') {
+            $entry['apply_state'] = 'failed';
+            $entry['apply_error'] = $finalizerError;
+            $registry->upsert($entry);
+        }
+        if ($finalizerError !== '') {
+            $this->store->addEvent(null, (string)$entry['channel'], 'publish.apply_failed', 'applying', 'failed', 'control', 'code=publish.apply_failed ' . $finalizerError);
+        } elseif (!$pending) {
+            $this->store->addEvent(null, '', 'publish.mapping_applied', null, 'applied', 'control', 'id=' . $id . ' groups=' . (int)($synced['groups'] ?? 0));
         }
         $this->store->addEvent(
             null,
@@ -1367,6 +2090,9 @@ final class ControlServer
             'control',
             'id=' . $id . ' mode=' . (string)($synced['mode'] ?? '') . ' groups=' . (int)($synced['groups'] ?? 0) . ' port=' . (int)($entry['port'] ?? 0)
         );
+        if ($finalizerError !== '') {
+            throw new ControlError('publish.apply_failed', $finalizerError, 500);
+        }
         return ['entry' => $entry] + $synced;
     }
 
@@ -1379,7 +2105,7 @@ final class ControlServer
     {
         $out = [];
         $loader = new ConfigLoader();
-        foreach (glob(rtrim($this->tvlistDir(), '/\\') . '/*.tvlist') ?: [] as $file) {
+        foreach (\Streaming\Kernel\ChannelName::tvlistFiles($this->tvlistDir()) as $file) {
             $name = basename($file, '.tvlist');
             try {
                 $config = $loader->loadFile($file);
@@ -1406,8 +2132,9 @@ final class ControlServer
         $mappingState = $this->publishRegistry()->mappingState();
         $data = [
             'settings' => $resolved,
+            'protocol' => $resolved['protocol'],
             'digest' => \Streaming\Kernel\PublishSettings::digest($resolved),
-            'published' => ($mappingState['applied'] ?? false) === true && ($mappingState['pending'] ?? false) !== true,
+            'published' => ($mappingState['applied'] ?? false) === true && ($mappingState['pending'] ?? false) !== true && trim((string)($mappingState['error'] ?? '')) === '',
             'mappingState' => $mappingState,
             'auto' => \Streaming\Infrastructure\TmpfsManager::detect(['storage' => (array)($this->config['storage'] ?? [])]),
             'memorySweepSeconds' => \Streaming\Infrastructure\TmpfsManager::settings(['storage' => (array)($this->config['storage'] ?? [])])['memorySweepSeconds'],
@@ -1441,12 +2168,14 @@ final class ControlServer
     }
 
     /**
-     * T4-87：保存服务访问映射设置（if_digest 冲突 409）→ 生成站点映射 → 应用/探针，失败回滚设置。
-     *
-     * @param array<string,mixed> $payload
-     * @return array<string,mixed>
+     * 2026-12-28：只读证书/协议前置检查（候选设置，不保存、不应用）。
      */
     private function savePublishSettings(array $payload): array
+    {
+        return $this->withPublishLock(fn (): array => $this->savePublishSettingsLocked($payload));
+    }
+
+    private function savePublishSettingsLocked(array $payload): array
     {
         $registry = $this->publishRegistry();
         $oldRaw = $registry->settings();
@@ -1457,21 +2186,11 @@ final class ControlServer
             throw new ControlError('publish.conflict', 'publish.conflict: 服务访问设置已被修改，请刷新后重试（if_digest 缺失或不匹配）', 409);
         }
         try {
-            $new = \Streaming\Kernel\PublishSettings::validate($payload, $this->config);
+            $new = \Streaming\Kernel\PublishSettings::validate($payload, $this->config, [], $old);
+        } catch (\Streaming\Kernel\PublishTlsException $e) {
+            throw new ControlError($e->errorCode, $e->getMessage(), 422);
         } catch (\InvalidArgumentException $e) {
             throw new ControlError('publish.invalid', $e->getMessage(), 422);
-        }
-        // W90：专用流端口校验——0 关闭；不得与管理端口相同，也不得与旧独立端口入口冲突。
-        if ((int)$new['port'] !== 0) {
-            $managementPort = (int)($this->config['publish']['port'] ?? 18100);
-            if ((int)$new['port'] === $managementPort) {
-                throw new ControlError('publish.invalid', 'publish.port 不能与管理端口相同', 422);
-            }
-            foreach ($registry->all() as $existingEntry) {
-                if ((string)($existingEntry['mode'] ?? '') === 'dedicated-port' && (int)($existingEntry['port'] ?? 0) === (int)$new['port']) {
-                    throw new ControlError('publish.invalid', 'publish.port 与已有独立端口入口冲突: ' . (int)$new['port'], 409);
-                }
-            }
         }
         $channels = $this->publishChannelList();
         $affected = \Streaming\Kernel\PublishMapping::affected($this->config, $old, $new, $channels);
@@ -1480,9 +2199,12 @@ final class ControlServer
             return ['settings' => $new, 'digest' => $oldDigest, 'affected' => $affected, 'preview' => true];
         }
         $registry->saveSettings($new);
+        // 2026-12-25（QA）：修改 defaultPath/root/aliases 后重建自动入口，旧路径失效且不产生重复映射。
+        $oldEntries = $this->refreshAutoPublishEntries($new);
         try {
             $synced = $this->syncPublish($registry->all(), true, true, true);
         } catch (\Throwable $e) {
+            $registry->save($oldEntries);
             if ($registry->hasSettings() && $oldRaw !== []) {
                 $registry->saveSettings($oldRaw);
             } elseif ($oldRaw === []) {
@@ -1496,26 +2218,113 @@ final class ControlServer
             }
             throw $e;
         }
-        $pid = '';
-        if (($synced['pending'] ?? false) === true) {
-            $pid = $this->spawnFinalizer($registry->all(), true, (string)($synced['backup'] ?? ''), 'settings', $new);
-            $synced['finalizer_pid'] = $pid;
-        }
-        $registry->saveMappingState([
-            'applied' => ($synced['pending'] ?? false) !== true,
-            'pending' => ($synced['pending'] ?? false) === true,
-            'at' => time(),
-            'stream_port' => (int)$new['port'],
-            'stream_site' => (string)($synced['stream_site'] ?? ''),
-            'groups' => (int)($synced['groups'] ?? 0),
-        ]);
+        $deferred = $this->deferFinalize($registry, $synced, $new, 'settings');
+        $synced = $deferred['synced'];
+        $pending = $deferred['pending'];
+        $finalizerError = $deferred['error'];
         $this->store->addEvent(null, '', 'publish.settings_saved', null, 'ok', 'control', 'defaultPath=' . $new['defaultPath'] . ' root=' . $new['root'] . ' aliases=' . count($new['aliases']) . ' affected=' . count($affected));
+        if ($finalizerError !== '') {
+            $this->store->addEvent(null, '', 'publish.apply_failed', 'applying', 'failed', 'control', 'code=publish.apply_failed ' . $finalizerError);
+        } elseif (!$pending) {
+            $this->store->addEvent(null, '', 'publish.mapping_applied', null, 'applied', 'control', 'defaultPath=' . $new['defaultPath'] . ' groups=' . (int)($synced['groups'] ?? 0));
+        }
+        if ($finalizerError !== '') {
+            throw new ControlError('publish.apply_failed', $finalizerError, 500);
+        }
         return [
             'settings' => $new,
             'digest' => \Streaming\Kernel\PublishSettings::digest($new),
             'affected' => $affected,
             'apply' => $synced,
         ];
+    }
+
+    /**
+     * 2026-12-25：按新映射设置重建自动发布入口（路径/URL/target/kind）；不再暴露时移除，
+     * 手动入口保持不变。返回重建前的全部入口用于失败回滚。
+     *
+     * @param array<string,mixed> $settings
+     * @return list<array<string,mixed>>
+     */
+    private function refreshAutoPublishEntries(array $settings): array
+    {
+        $registry = $this->publishRegistry();
+        $old = $registry->all();
+        $kept = [];
+        foreach ($old as $entry) {
+            if (empty($entry['auto_publish'])) {
+                $kept[] = $entry;
+                continue;
+            }
+            $channel = (string)($entry['channel'] ?? '');
+            $tvlist = $this->tvlistPath($channel);
+            if ($channel === '' || !is_file($tvlist)) {
+                continue;
+            }
+            try {
+                $config = (new ConfigLoader())->loadFile($tvlist);
+            } catch (\Throwable $e) {
+                continue;
+            }
+            if ($this->channelPublishPolicy($config) !== 'auto') {
+                continue;
+            }
+            $channelId = \Streaming\Kernel\ChannelId::isValid((string)($entry['channel_id'] ?? ''))
+                ? (string)$entry['channel_id'] : $this->channelIdFor($channel);
+            $exposure = \Streaming\Kernel\PublishMapping::exposureForChannel($this->config, $settings, $channelId, $config->data);
+            $targets = \Streaming\Kernel\PublishMapping::outputs($this->config, $config->data, $channelId, $settings);
+            $outputName = (string)($entry['output'] ?? '');
+            $chosen = null;
+            $chosenOutput = null;
+            foreach ((array)($exposure['outputs'] ?? []) as $index => $outExp) {
+                if (empty($outExp['exposed']) || empty($outExp['urls'])) {
+                    continue;
+                }
+                if ($outputName !== '' && (string)($outExp['name'] ?? '') !== $outputName) {
+                    continue;
+                }
+                if (!is_array($targets[(int)$index] ?? null)) {
+                    continue;
+                }
+                $chosen = (int)$index;
+                $chosenOutput = $outExp;
+                break;
+            }
+            if ($chosen === null || !is_array($chosenOutput)) {
+                continue;
+            }
+            $outInfo = $targets[$chosen];
+            $kind = strtoupper((string)($chosenOutput['kind'] ?? 'HLS'));
+            $suffix = $kind === 'DASH' ? 'manifest.mpd' : (!empty($outInfo['abr']) ? 'master.m3u8' : 'playlist.m3u8');
+            $defaultBase = \Streaming\Kernel\PublishSettings::basePath((string)$settings['defaultPath'], $channelId);
+            $chosenUrl = '';
+            foreach ((array)$chosenOutput['urls'] as $candidate) {
+                if (str_starts_with((string)$candidate, $defaultBase . '/')) {
+                    $chosenUrl = (string)$candidate;
+                    break;
+                }
+            }
+            if ($chosenUrl === '') {
+                $chosenUrl = (string)($chosenOutput['urls'][0] ?? '');
+            }
+            if ($chosenUrl === '') {
+                continue;
+            }
+            $path = str_ends_with($chosenUrl, '/' . $suffix)
+                ? substr($chosenUrl, 0, -strlen('/' . $suffix)) : $defaultBase;
+            $kept[] = array_merge($entry, [
+                'channel_id' => $channelId,
+                'output' => (string)($chosenOutput['name'] ?? $outputName),
+                'kind' => $kind,
+                'path' => $path,
+                'url' => $chosenUrl,
+                'target' => (string)($chosenOutput['target'] ?? ''),
+                'segment' => (string)($outInfo['segment'] ?? ''),
+                'updated_at' => time(),
+            ]);
+        }
+        $registry->save($kept);
+        return $old;
     }
 
     /**
@@ -1571,22 +2380,129 @@ final class ControlServer
      */
     private function applyPublishMapping(): array
     {
+        return $this->withPublishLock(fn (): array => $this->applyPublishMappingLocked());
+    }
+
+    private function applyPublishMappingLocked(): array
+    {
         $registry = $this->publishRegistry();
         $settings = \Streaming\Kernel\PublishSettings::resolve($registry->settings());
         $synced = $this->syncPublish($registry->all(), true, true, true);
-        if (($synced['pending'] ?? false) === true) {
-            $synced['finalizer_pid'] = $this->spawnFinalizer($registry->all(), true, (string)($synced['backup'] ?? ''), 'mapping', $settings);
+        $deferred = $this->deferFinalize($registry, $synced, $settings, 'mapping');
+        $synced = $deferred['synced'];
+        $pending = $deferred['pending'];
+        $finalizerError = $deferred['error'];
+        if ($pending) {
+            $this->store->addEvent(null, '', 'publish.mapping_pending', null, 'applying', 'control', 'defaultPath=' . $settings['defaultPath'] . ' groups=' . (int)($synced['groups'] ?? 0));
+        } elseif ($finalizerError !== '') {
+            $this->store->addEvent(null, '', 'publish.apply_failed', 'applying', 'failed', 'control', 'code=publish.apply_failed ' . $finalizerError);
+        } else {
+            $this->store->addEvent(null, '', 'publish.mapping_applied', null, 'applied', 'control', 'defaultPath=' . $settings['defaultPath'] . ' aliases=' . count($settings['aliases']) . ' groups=' . (int)($synced['groups'] ?? 0));
         }
-        $registry->saveMappingState([
-            'applied' => ($synced['pending'] ?? false) !== true,
-            'pending' => ($synced['pending'] ?? false) === true,
-            'at' => time(),
-            'stream_port' => (int)$settings['port'],
-            'stream_site' => (string)($synced['stream_site'] ?? ''),
-            'groups' => (int)($synced['groups'] ?? 0),
-        ]);
-        $this->store->addEvent(null, '', 'publish.mapping_applied', null, 'applied', 'control', 'defaultPath=' . $settings['defaultPath'] . ' aliases=' . count($settings['aliases']) . ' groups=' . (int)($synced['groups'] ?? 0));
         return ['settings' => $settings, 'digest' => \Streaming\Kernel\PublishSettings::digest($settings), 'apply' => $synced];
+    }
+
+    /**
+     * 2026-12-25：延迟应用的统一收尾——先写 pending mapping_state，再启动 finalizer；
+     * 无法启动 finalizer 时立即写失败状态（不留下“发布中”）。非 pending 直接写已应用/失败。
+     *
+     * @param array<string,mixed> $synced
+     * @param array<string,mixed> $publishSettings
+     * @return array{pending:bool,error:string,pid:string,synced:array<string,mixed>}
+     */
+    private function deferFinalize(\Streaming\Kernel\PublishRegistry $registry, array $synced, array $publishSettings, string $id, bool $selfTest = true): array
+    {
+        // 与 finalizer 共用同一把发布锁：pending/代次/入口状态写入与 finalizer 的检查-写入互斥。
+        return $this->withPublishLock(function () use ($registry, $synced, $publishSettings, $id, $selfTest): array {
+            $pending = ($synced['pending'] ?? false) === true;
+            $error = '';
+            $pid = '';
+            if ($pending) {
+                $registry->saveMappingState([
+                    'applied' => false, 'pending' => true, 'at' => time(),
+                    'error' => '', 'error_code' => '',
+                    'stream_port' => (int)($publishSettings['port'] ?? 0),
+                    'stream_site' => (string)($synced['stream_site'] ?? ''),
+                    'groups' => (int)($synced['groups'] ?? 0),
+                ]);
+                $pid = $this->spawnFinalizer($registry->all(), $selfTest, (string)($synced['backup'] ?? ''), $id, $publishSettings);
+                if ($pid === '') {
+                    $pending = false;
+                    $error = '无法启动发布生效任务（缺少发布服务组件或生效脚本）';
+                    // 启动失败时恢复 defer 写入前的原始片段，避免留下未生效的新映射。
+                    try {
+                        $this->restorePublishBackup((string)($synced['backup'] ?? ''));
+                    } catch (\Throwable $e) {
+                        $error .= '；恢复原站点片段失败：' . $e->getMessage();
+                    }
+                    $synced['pending'] = false;
+                    $synced['applied'] = false;
+                    $synced['finalizer_error'] = $error;
+                } else {
+                    $synced['finalizer_pid'] = $pid;
+                }
+            }
+            if (!$pending) {
+                $registry->saveMappingState([
+                    'applied' => $error === '',
+                    'pending' => false,
+                    'at' => time(),
+                    'error' => $error,
+                    'error_code' => $error !== '' ? 'publish.apply_failed' : '',
+                    'stream_port' => (int)($publishSettings['port'] ?? 0),
+                    'stream_site' => (string)($synced['stream_site'] ?? ''),
+                    'groups' => (int)($synced['groups'] ?? 0),
+                ]);
+            }
+            return ['pending' => $pending, 'error' => $error, 'pid' => $pid, 'synced' => $synced];
+        });
+    }
+
+    private int $publishLockDepth = 0;
+
+    /**
+     * 与 finalizer 共用的发布锁（var/state/publish-finalize.lock）。
+     *
+     * @template T
+     * @param callable():T $fn
+     * @return T
+     */
+    private function withPublishLock(callable $fn): mixed
+    {
+        if ($this->publishLockDepth > 0) {
+            // 同一请求内嵌套调用（如 autoPublishChannel -> applyPublishMapping -> deferFinalize）不重复加锁。
+            return $fn();
+        }
+        $root = rtrim((string)($this->config['paths']['root'] ?? ''), '/\\');
+        $lockFile = $root . '/var/state/publish-finalize.lock';
+        if (!is_dir(dirname($lockFile))) {
+            @mkdir(dirname($lockFile), 0700, true);
+        }
+        $lock = @fopen($lockFile, 'c');
+        if (is_resource($lock)) {
+            @flock($lock, LOCK_EX);
+        }
+        $this->publishLockDepth = 1;
+        try {
+            return $fn();
+        } finally {
+            $this->publishLockDepth = 0;
+            if (is_resource($lock)) {
+                @flock($lock, LOCK_UN);
+                @fclose($lock);
+            }
+        }
+    }
+
+    /**
+     * 恢复 defer 阶段的原始站点片段/规则（finalizer 启动失败或回滚时使用）。
+     */
+    private function restorePublishBackup(string $backup): void
+    {
+        if ($backup === '' || !is_dir($backup)) {
+            return;
+        }
+        (new \Streaming\Kernel\PublishAccessSync($this->config))->restoreBackup($backup);
     }
 
     /**
@@ -1625,17 +2541,10 @@ final class ControlServer
      */
     private function publishEntries(array $entries, ?array $publishSettings = null): array
     {
-        $publishSettings = $publishSettings !== null
-            ? $publishSettings
-            : \Streaming\Kernel\PublishSettings::resolve($this->publishRegistry()->settings());
-        $base = $this->enrichPublishEntries($entries);
-        $mappingEntries = \Streaming\Kernel\PublishMapping::mappingEntries(
-            $this->config,
-            $publishSettings,
-            $this->publishChannelList(),
-            $base
-        );
-        return $this->enrichPublishEntries(array_merge($base, $mappingEntries));
+        // 2026-12-25：与 finalizer 共用构建器；自动入口由当前设置重新派生（不再把旧自动入口当 base），
+        // 手动入口与访问策略继承仍来自注册表。构建器会过滤手动删除自动入口后的抑制频道。
+        return (new \Streaming\Kernel\PublishEntryBuilder($this->config, $this->store, $this->publishRegistry()))
+            ->build($entries, $publishSettings, true);
     }
 
     /**
@@ -1651,16 +2560,18 @@ final class ControlServer
         );
         // R2/P2-6：finalize 用与 defer 同步相同的完整 entries 渲染与清理规则，避免删掉仍被片段引用的 rules。
         $entries = $this->publishEntries($entries, $publishSettings);
-        $publish = is_array($this->config['publish'] ?? null) ? $this->config['publish'] : [];
-        $frankenphp = (string)($publish['caddy_bin'] ?? '');
+        $publish = \Streaming\Kernel\PublishLayout::effectivePublish($this->config);
+        $frankenphp = (string)$publish['caddy_bin'];
         $root = rtrim((string)($this->config['paths']['root'] ?? ''), '/\\');
         $script = $root . '/bin/tva-publish-finalize';
         if ($backup === '' || !is_file($frankenphp) || !is_file($script)) {
             return '';
         }
+        // 2026-12-25：每次调度递增发布代次；finalizer 写回状态前校验代次，避免旧任务覆盖新 pending。
+        $generation = $this->publishRegistry()->bumpGeneration();
         $payload = (string)json_encode(
             ['id' => $id, 'entries' => $entries, 'self_test' => $selfTest, 'backup' => $backup,
-                'publish_settings' => $publishSettings],
+                'publish_settings' => $publishSettings, 'generation' => $generation],
             JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
         );
         $log = $root . '/var/log/publish-finalize.log';
@@ -1927,7 +2838,7 @@ final class ControlServer
     private function profileReferences(): array
     {
         $refs = [];
-        foreach (glob(rtrim((string)$this->config['paths']['tvlist'], '/\\') . '/*.tvlist') ?: [] as $file) {
+        foreach (\Streaming\Kernel\ChannelName::tvlistFiles((string)$this->config['paths']['tvlist']) as $file) {
             foreach (file($file, FILE_IGNORE_NEW_LINES) ?: [] as $line) {
                 if (preg_match('/^#outputs\.\d+\.profile\s+(.+)$/', trim($line), $m) !== 1) {
                     continue;
@@ -1952,14 +2863,17 @@ final class ControlServer
     private function safeChannelName(string $channel): string
     {
         $channel = trim($channel);
-        if ($channel === '' || preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/', $channel) !== 1) {
-            throw new ControlError('channel.invalid', '频道名只能包含字母、数字、点、下划线和短横线', 422);
+        if (!\Streaming\Kernel\ChannelName::isValid($channel)) {
+            throw new ControlError('channel.invalid', '频道名只能包含字母、数字、点、下划线和短横线，且以字母或数字开头，最长 128 字符', 422);
         }
         return $channel;
     }
 
     private function tvlistPath(string $channel): string
     {
+        if (!\Streaming\Kernel\ChannelName::isValid($channel)) {
+            throw new ControlError('channel.invalid', '频道名不合法', 422);
+        }
         return rtrim((string)$this->config['paths']['tvlist'], '/\\') . DIRECTORY_SEPARATOR . $channel . '.tvlist';
     }
 

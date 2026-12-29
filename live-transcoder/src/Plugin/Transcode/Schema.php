@@ -44,6 +44,8 @@ final class Schema
             // T4-77：输出记录设置（频道级覆盖全局）；inherit 表示继承全局 log_ffmpeg_level / log_ffmpeg_full。
             new ConfigField('log.ffmpegLevel', 'enum', 'inherit', false, ['inherit', 'error', 'warning', 'info', 'verbose', 'debug', 'trace'], null, null, null, '转码日志级别', 'log'),
             new ConfigField('log.fullOutput', 'enum', 'inherit', false, ['inherit', 'true', 'false'], null, null, null, '保存完整输出', 'log'),
+            // 2026-12-25：频道级发布策略。auto=保存/改发布路径后自动创建发布入口并应用映射；none=只处理，不发布。
+            new ConfigField('publish.policy', 'enum', 'auto', false, ['auto', 'none'], null, null, null, '发布策略', 'output'),
             new ConfigField('health.stallTimeout', 'int', 10, false, null, 1, 300, null, 'stall 阈值（秒）', 'resilience'),
         ]);
     }

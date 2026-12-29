@@ -122,6 +122,29 @@ final class View
         return self::layout('插件', 'plugins', $body, $ctx + ['crumb' => '插件', 'sub' => '签名插件安装与卸载']);
     }
 
+    /**
+     * 应用版本：读取发布包根目录 VERSION（缺失时回落 0.0.0），避免侧栏硬编码过期版本。
+     */
+    private static function appVersion(): string
+    {
+        $file = dirname(__DIR__, 2) . '/VERSION';
+        $version = is_file($file) ? trim((string)@file_get_contents($file)) : '';
+        return $version !== '' ? $version : '0.0.0';
+    }
+
+    /**
+     * 2026-12-28：静态资源版本参数（内容哈希）——部署后浏览器立即取新 app.js/app.css，避免旧缓存导致图卡停在“连接中”。
+     */
+    private static function assetUrl(string $path): string
+    {
+        $file = dirname(__DIR__, 2) . '/public' . $path;
+        if (!is_file($file)) {
+            return $path;
+        }
+        $hash = @hash_file('sha256', $file);
+        return $path . ($hash !== false ? '?v=' . substr($hash, 0, 12) : '');
+    }
+
     public static function layout(string $title, string $active, string $body, array $ctx = []): string
     {
         $csrf = self::e($ctx['csrf'] ?? '');
@@ -191,7 +214,7 @@ final class View
 <meta name="app-base" content="/admin">
 <title>' . self::e($title) . ' · Live Transcoder</title>
 <script>try{var m=localStorage.getItem("tva_ui_mode");document.documentElement.className=(m==="advanced"?"mode-advanced":"mode-simple");}catch(e){document.documentElement.className="mode-simple";}</script>
-<link rel="stylesheet" href="/assets/app.css">
+<link rel="stylesheet" href="' . self::assetUrl('/assets/app.css') . '">
 <link rel="icon" href="data:,">
 </head>
 <body data-page="' . self::e($active) . '"' . self::capAttr((array)($ctx['caps'] ?? [])) . '>
@@ -209,7 +232,7 @@ final class View
       ' . $navHtml . '
     </nav>
     <div class="sidebar-foot">
-      live-transcoder 0.1<br>
+      live-transcoder ' . self::e(self::appVersion()) . '<br>
       <a href="/legacy">兼容模式（旧版界面）</a>
     </div>
   </aside>
@@ -234,7 +257,7 @@ final class View
 </div>
 <div class="toast" id="toast" aria-live="polite"></div>
 <div id="modal-root"></div>
-<script src="/assets/app.js"></script>
+<script src="' . self::assetUrl('/assets/app.js') . '"></script>
 </body>
 </html>';
     }
@@ -249,7 +272,7 @@ final class View
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>登录 · Live Transcoder</title>
-<link rel="stylesheet" href="/assets/app.css">
+<link rel="stylesheet" href="' . self::assetUrl('/assets/app.css') . '">
 <link rel="icon" href="data:,">
 </head>
 <body class="login-body">
@@ -323,11 +346,39 @@ final class View
      *
      * @param array<string,mixed> $data
      */
+    /**
+     * 2026-12-28：主机资源图卡骨架（实际曲线由 app.js 自绘 SVG 更新）。
+     */
+    private static function hostChartCard(string $key, string $title, string $subtitle, string $unit, string $color): string
+    {
+        return '<article class="host-chart-card" data-host-metric="' . self::e($key) . '" data-host-unit="' . self::e($unit) . '" style="--host-color:' . self::e($color) . '">'
+            . '<header class="host-chart-head"><div><div class="host-chart-title"><span class="host-legend-dot"></span>' . self::e($title) . '</div>'
+            . '<div class="host-chart-sub">' . self::e($subtitle) . '</div></div>'
+            . '<div class="host-chart-now"><strong data-host-current>—</strong><span data-host-current-unit>' . self::e($unit) . '</span></div></header>'
+            . '<div class="host-chart-canvas" data-host-canvas><svg class="host-svg" viewBox="0 0 720 170" preserveAspectRatio="none" aria-hidden="true"></svg>'
+            . '<div class="host-chart-empty" data-host-empty hidden></div></div>'
+            . '<footer class="host-chart-foot"><span data-host-meta>峰值 — · 均值 —</span><span data-host-note></span></footer></article>';
+    }
+
     public static function dashboard(array $data, array $ctx): string
     {
         $stats = $data['stats'] ?? [];
         $events = $data['events'] ?? [];
         $channels = $data['channels'] ?? [];
+        $hostSeries = is_array($data['hostSeries'] ?? null) ? $data['hostSeries'] : null;
+        $hostJson = json_encode(
+            $hostSeries ?? [],
+            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP
+        ) ?: '{}';
+        $hostRanges = ['5m' => '5 分钟', '30m' => '30 分钟', '1h' => '1 小时', '6h' => '6 小时', '24h' => '24 小时'];
+        $hostRangeHtml = '';
+        foreach ($hostRanges as $rangeKey => $rangeLabel) {
+            $hostRangeHtml .= '<button type="button" class="host-range' . ($rangeKey === '30m' ? ' active' : '') . '" data-host-range="' . $rangeKey . '">' . $rangeLabel . '</button>';
+        }
+        $hostCards = self::hostChartCard('cpu', 'CPU 使用率', '处理器', '%', '#0ea5e9')
+            . self::hostChartCard('memory', '内存使用率', '物理内存', '%', '#8b5cf6')
+            . self::hostChartCard('network', '网络吞吐', 'rx / tx 聚合（排除 lo）', 'B/s', '#10b981')
+            . self::hostChartCard('gpu', 'GPU 使用率', '显存与利用率', '%', '#f59e0b');
 
         $rows = '';
         foreach (array_slice($channels, 0, 8) as $channel) {
@@ -350,6 +401,19 @@ final class View
   <div class="kpi gray"><div class="kpi-label">已停止</div><div class="kpi-value">' . (int)($stats['stopped'] ?? 0) . '</div><div class="kpi-foot">当前停止</div></div>
   <div class="kpi"><div class="kpi-label">任务运行</div><div class="kpi-value">' . (int)($stats['tasks_running'] ?? 0) . ' / ' . (int)($stats['tasks_total'] ?? 0) . '</div><div class="kpi-foot">转码任务</div></div>
 </div>
+
+<section class="card host-monitor" id="host-monitor" data-endpoint="/api/v1/host/metrics" data-range="30m" data-sample-seconds="2">
+  <div class="card-hd host-monitor-hd">
+    <div><h3 class="card-title">主机资源</h3><div class="card-sub">CPU / 内存 / 网络 / GPU · Netdata 风格历史曲线（每 2 秒采样，保留 24 小时）</div></div>
+    <div class="host-toolbar"><div class="host-ranges" role="group" aria-label="时间范围">' . $hostRangeHtml . '</div><span class="host-live" id="host-live"><span class="host-live-dot"></span>连接中…</span></div>
+  </div>
+  <div class="card-bd">
+    <div class="host-charts" id="host-charts">' . $hostCards . '</div>
+    <div class="host-empty" id="host-empty" hidden></div>
+    <div class="host-tooltip" id="host-tooltip" hidden></div>
+  </div>
+</section>
+<script type="application/json" id="host-series-init">' . $hostJson . '</script>
 
 <div class="grid-2">
   <section class="card">
@@ -408,10 +472,12 @@ final class View
                 : self::eventKindLabel((string)($lastEvent['kind'] ?? '')) . ' · ' . self::formatAge((int)($lastEvent['at'] ?? 0));
             $maskedSource = self::maskSource($channel['source'] ?? '');
             $sourceHtml = '<span class="source-url" title="' . self::e($maskedSource) . '">' . self::e($maskedSource ?: '—') . '</span>';
+            $publish = is_array($channel['publish'] ?? null) ? $channel['publish'] : null;
             $rows .= '<tr data-status="' . self::e($key) . '" data-quality="' . self::e((string)($quality['state'] ?? 'none')) . '" data-search="' . self::e(strtolower($name . ' ' . $maskedSource)) . '">'
                 . '<td><a class="name" href="/channels/' . rawurlencode($name) . '">' . self::e($name) . '</a>'
                 . '<div class="sub">' . ($channelId !== '' ? '#' . self::e($channelId) : '') . '<span class="adv-only">' . ($channelId !== '' ? ' · ' : '') . self::e($type) . '</span>'
-                . (!empty($channel['publish_custom']) ? ' · 自定义输出目录，未通过服务访问提供' : '') . '</div></td>'
+                . (!empty($channel['publish_custom']) ? ' · 自定义输出目录，未通过服务访问提供' : '')
+                . ($publish !== null ? ' · ' . self::publishPill($publish) : '') . '</div></td>'
                 . '<td>' . self::statePill((string)$channel['observed']) . '<div class="sub">' . self::e(self::comboInfo((string)$channel['desired'], (string)$channel['observed'])['text']) . '</div></td>'
                 . '<td>' . self::qualityCell($quality) . '</td>'
                 . '<td class="adv-only">' . self::e($type ?: '—') . '</td>'
@@ -426,8 +492,6 @@ final class View
                 . '<td class="adv-only">' . self::e($lastEventText) . '</td>'
                 . '<td class="right"><div class="row-actions">'
                 . self::actionButtons($name, (string)$channel['observed'], (string)$channel['desired'])
-                . '<a class="btn btn-sm simple-only" href="/channels/' . rawurlencode($name) . '?tab=config">编辑</a>'
-                . '<a class="btn btn-sm adv-only" href="/channels/' . rawurlencode($name) . '/edit">编辑</a>'
                 . '<a class="btn btn-sm" href="/channels/' . rawurlencode($name) . '">详情</a></div></td></tr>';
         }
         if ($rows === '') {
@@ -549,12 +613,13 @@ final class View
         if ($advanced) {
             // T4-85/T4-89：展开高级配置（原完整步骤向导），带入已填的 5 项。
             $values = [
-                'channel' => $prefillName, 'type' => 'transcode', 'enabled' => 'false', 'desc' => $prefillDesc,
+                'channel' => $prefillName, 'type' => 'transcode', 'enabled' => 'true', 'desc' => $prefillDesc,
+                'publishPolicy' => 'auto',
                 'channel_id' => $prefillId,
                 'inputs' => [['url' => $prefillUrl !== '' ? $prefillUrl : 'rtsp://127.0.0.1/live/new-channel', 'proto' => 'auto', 'priority' => '10']],
                 'outputs' => [[
                     'name' => 'hls', 'type' => 'hls', 'profile' => $prefillProfile,
-                    'pathMode' => 'follow', 'target' => '', 'segment' => '2', 'list' => '6',
+                    'pathMode' => 'follow', 'target' => '', 'segment' => '10', 'list' => '6',
                     'deleteThreshold' => $useMemoryDefault ? '1' : '3',
                     'storageMode' => $useMemoryDefault ? 'memory' : 'disk',
                     'storageMount' => '',
@@ -567,7 +632,7 @@ final class View
                     'maxAge' => $useMemoryDefault ? '10m' : '0',
                 ],
             ];
-            $template = "#type transcode\n#enabled false\n"
+            $template = "#type transcode\n#enabled true\n"
                 . ($prefillDesc !== '' ? "#description {$prefillDesc}\n" : '')
                 . '#inputs.0.url ' . ($prefillUrl !== '' ? $prefillUrl : 'rtsp://127.0.0.1/live/new-channel') . "\n"
                 . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile " . $prefillProfile . "\n"
@@ -593,12 +658,16 @@ final class View
   <div class="page-actions"><a class="btn" href="/channels">返回</a></div>
 </div>
 <section class="card" id="quick-create-card">
-  <div class="card-hd"><div><h3 class="card-title">快速配置</h3><div class="card-sub">频道名 → 频道 ID → 输入地址 → 编码配置 → 描述</div></div><span class="pill info">5 项</span></div>
+  <div class="card-hd"><div><h3 class="card-title">快速配置</h3><div class="card-sub">频道名 → 描述 → 频道 ID → 输入地址 → 编码配置</div></div><span class="pill info">5 项</span></div>
   <div class="card-bd">
     <form id="quick-create-form" autocomplete="off">
       <div class="form-grid">
         <div class="field"><label for="new-channel-name">频道名 *</label>
-          <input id="new-channel-name" name="name" type="text" value="' . self::e($prefillName) . '" required pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" placeholder="例如 cctv1"></div>
+          <input id="new-channel-name" name="name" type="text" value="' . self::e($prefillName) . '" required pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" placeholder="例如 cctv1">
+          <div class="hint">仅字母、数字、点、下划线、短横线，且以字母或数字开头；不支持中文和空格；最长 128 字符</div></div>
+        <div class="field full"><label for="new-channel-desc">描述</label>
+          <input id="new-channel-desc" name="description" type="text" value="' . self::e($prefillDesc) . '" maxlength="200" placeholder="可选，最多 200 字">
+          <div class="hint">位于频道名下方；仅备注与展示，不影响运行、不改动其他配置</div></div>
         <div class="field"><label for="new-channel-id">频道 ID</label>
           <div class="config-actions">
             <input id="new-channel-id" type="text" value="' . self::e($prefillId) . '" placeholder="4–12 位小写字母或数字" pattern="[a-z0-9]{4,12}">
@@ -611,16 +680,13 @@ final class View
         <div class="field"><label for="new-channel-profile">编码配置 *</label>
           <select id="new-channel-profile">' . $profileOptions . '</select>
           <div class="hint"><a href="/profiles">管理编码参数</a></div></div>
-        <div class="field"><label for="new-channel-desc">描述</label>
-          <input id="new-channel-desc" name="description" type="text" value="' . self::e($prefillDesc) . '" maxlength="200" placeholder="可选，最多 200 字">
-          <div class="hint">仅备注与展示，不影响运行、不改动其他配置</div></div>
       </div>
       <div class="inline-note" id="quick-storage-hint" style="margin-top:8px">' . $quickStorageHint . '</div>
       <div class="config-actions" style="margin-top:14px">
         <button class="btn btn-primary" type="submit" data-action="quick-create">创建频道</button>
         <button class="btn" type="button" data-action="quick-expand-advanced">展开高级配置</button>
         <a class="btn" href="/channels">取消</a>
-        <span class="hint">创建后默认停用；不会自动发布</span>
+        <span class="hint">创建后默认启用并自动启动，同时自动发布；启动或发布失败都会保留频道并提示重试</span>
       </div>
       <div id="quick-create-result"></div>
     </form>
@@ -734,7 +800,7 @@ final class View
                 'type' => (string)($row['type'] ?? 'hls'),
                 'profile' => (string)($row['profile'] ?? ''),
                 'target' => (string)($row['path'] ?? ($row['url'] ?? '')),
-                'segment' => (string)($row['segment'] ?? '2'),
+                'segment' => (string)($row['segment'] ?? '10'),
                 'list' => (string)($row['list'] ?? '6'),
                 'deleteThreshold' => (string)($row['deleteThreshold'] ?? ''),
                 // T4-81：输出级存储（memory/disk、mount、root）回填到向导。
@@ -753,7 +819,7 @@ final class View
             ];
         }
         if ($outList === []) {
-            $outList[] = ['name' => 'hls', 'type' => 'hls', 'profile' => '', 'target' => '', 'segment' => '2', 'list' => '6', 'deleteThreshold' => '', 'storageMode' => '', 'storageMount' => '', 'storageRoot' => '', 'pathMode' => ''];
+            $outList[] = ['name' => 'hls', 'type' => 'hls', 'profile' => '', 'target' => '', 'segment' => '10', 'list' => '6', 'deleteThreshold' => '', 'storageMode' => '', 'storageMount' => '', 'storageRoot' => '', 'pathMode' => ''];
         }
 
         $enabled = $map['enabled'] ?? 'false';
@@ -763,6 +829,7 @@ final class View
             'type' => $map['type'] ?? 'transcode',
             'enabled' => in_array(strtolower($enabled), ['true', 'yes', 'on'], true) ? 'true' : 'false',
             'desc' => $desc,
+            'publishPolicy' => strtolower(trim((string)($map['publish.policy'] ?? 'auto'))) === 'none' ? 'none' : 'auto',
             'inputs' => $inList,
             'outputs' => $outList,
             // W70/T4-46：存储类型/根目录/配额/保留期回填到向导。
@@ -784,6 +851,7 @@ final class View
     {
         $isEdit = $mode === 'edit';
         $title = $isEdit ? '编辑频道' : '新建频道';
+        $publishPolicy = (string)($v['publishPolicy'] ?? 'auto') === 'none' ? 'none' : 'auto';
         $submitLabel = $isEdit ? '保存并校验' : '创建频道';
         $action = $isEdit ? 'config-save' : 'create-channel';
         $hidden = $isEdit
@@ -864,21 +932,29 @@ final class View
       <div class="wizard-pane active" data-pane="0">
         <div class="form-grid">
           <div class="field"><label for="new-channel-name">频道名</label>
-            <input id="new-channel-name" name="channel" type="text" value="' . self::e((string)$v['channel']) . '"' . $nameReadonly . ' placeholder="例如 cctv1" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" required></div>
+            <input id="new-channel-name" name="channel" type="text" value="' . self::e((string)$v['channel']) . '"' . $nameReadonly . ' placeholder="例如 cctv1" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" required>
+            <div class="hint">仅字母、数字、点、下划线、短横线，且以字母或数字开头；不支持中文和空格；最长 128 字符</div></div>
+          <div class="field full"><label for="wiz-desc">描述（可选，最多 200 字，仅展示）</label>
+            <input id="wiz-desc" type="text" value="' . self::e((string)$v['desc']) . '" maxlength="200" placeholder="可选">
+            <div class="hint">位于频道名下方；仅备注与展示，不影响运行</div></div>
           <div class="field"><label for="new-channel-id">频道 ID</label>
             <div class="config-actions">
               <input id="new-channel-id" type="text" value="' . self::e((string)($v['channel_id'] ?? '')) . '"' . $idReadonly . ' placeholder="4–12 位小写字母或数字" pattern="[a-z0-9]{4,12}">
               ' . ($isEdit ? '' : '<button class="btn" type="button" data-action="suggest-channel-id">重新生成</button>') . '
             </div>
             <div class="hint">' . ($isEdit
-                ? '创建后不可修改；发布地址 /live/' . self::e((string)($v['channel_id'] ?? '')) . '/'
+                ? '创建后不可修改；发布地址按服务访问缺省路径 + 频道 ID 生成'
                 : '默认按频道名派生，可修改；创建后不可变') . '</div></div>
           <div class="field"><label for="wiz-type">插件类型</label>
             <select id="wiz-type"><option value="transcode"' . ($v['type'] === 'transcode' ? ' selected' : '') . '>transcode</option><option value="hls"' . ($v['type'] === 'hls' ? ' selected' : '') . '>hls（legacy）</option></select></div>
           <div class="field"><label for="wiz-enabled">启用状态</label>
-            <select id="wiz-enabled"><option value="false"' . ($v['enabled'] !== 'true' ? ' selected' : '') . '>停用（推荐，创建后手动启动）</option><option value="true"' . ($v['enabled'] === 'true' ? ' selected' : '') . '>启用</option></select></div>
-          <div class="field"><label for="wiz-desc">描述（可选，最多 200 字，仅展示）</label>
-            <input id="wiz-desc" type="text" value="' . self::e((string)$v['desc']) . '" maxlength="200" placeholder="可选"></div>
+            <select id="wiz-enabled"><option value="true"' . ($v['enabled'] === 'true' ? ' selected' : '') . '>启用（默认，创建后自动启动）</option><option value="false"' . ($v['enabled'] !== 'true' ? ' selected' : '') . '>停用（创建后不自动启动）</option></select></div>
+          <div class="field"><label for="wiz-publish-policy">发布策略</label>
+            <select id="wiz-publish-policy" data-original="' . self::e($publishPolicy) . '">
+              <option value="auto"' . ($publishPolicy === 'auto' ? ' selected' : '') . '>自动发布（默认，保存后创建发布入口并应用映射）</option>
+              <option value="none"' . ($publishPolicy === 'none' ? ' selected' : '') . '>只处理，不发布</option>
+            </select>
+            <div class="hint">选择“仅处理，不发布”（只处理，不发布）时不创建/不应用发布映射；之后可在此改为自动发布并保存。</div></div>
         </div>
       </div>
 
@@ -972,12 +1048,23 @@ final class View
         }
         $combo = self::comboInfo($desired, $observed, $attempts);
         $channelId = (string)($channel['channel_id'] ?? '');
+        $publishState = is_array($data['publish_state'] ?? null) ? $data['publish_state'] : null;
         $idMeta = $channelId === '' ? '' :
             '<span>频道 ID <b class="mono">#' . self::e($channelId) . '</b>'
-            . '<button class="btn btn-sm" type="button" data-action="copy-text" data-copy="' . self::e($channelId) . '">复制</button></span>'
-            . '<span>发布地址 <b class="mono">/live/' . self::e($channelId) . '/</b>'
-            . '<button class="btn btn-sm" type="button" data-action="copy-text" data-copy="/live/' . self::e($channelId) . '/">复制</button>'
-            . '<span class="sub">需在「服务访问」发布后生效</span></span>';
+            . '<button class="btn btn-sm" type="button" data-action="copy-text" data-copy="' . self::e($channelId) . '">复制</button></span>';
+        $publishMeta = '';
+        $publishAction = '';
+        if ($publishState !== null) {
+            $publishUrl = (string)($publishState['url'] ?? '');
+            $publishHint = (string)($publishState['hint'] ?? '');
+            $publishMeta = '<span>发布 ' . self::publishPill($publishState)
+                . ($publishUrl !== '' ? ' <b class="mono">' . self::e(self::maskSource($publishUrl)) . '</b>' : '')
+                . ($publishHint !== '' ? ' <span class="sub">' . self::e($publishHint) . '</span>' : '') . '</span>';
+            if (($publishState['policy'] ?? 'auto') === 'auto' && empty($publishState['published']) && !empty($publishState['retryable'])) {
+                $publishAction = '<button class="btn btn-sm btn-primary" data-action="publish-channel" data-channel="' . self::e($name) . '">'
+                    . (($publishState['state'] ?? '') === 'failed' ? '重试发布' : '发布') . '</button>';
+            }
+        }
 
         // 原型 10 tab；quality 为现状附加 tab（原型健康页含质量检查），保留以免丢失既有能力。
         // T4-78：新增「运行输出」常用入口（高级模式 tab；简单模式经「高级信息」进入）。
@@ -1060,26 +1147,26 @@ final class View
       <span class="pill ' . $combo['cls'] . '">目标 ' . self::e(self::desiredLabel($desired)) . '</span>
       <span class="pill info">' . self::e(self::typeLabel($type)) . '</span>
     </div>
+    ' . ($description !== '' ? '<div class="detail-desc">' . self::e($description) . '</div>' : '') . '
     <div class="detail-meta">
       <span>状态 <b>' . self::e($combo['text']) . '</b></span>
       <span>目标 <b>' . self::e(self::desiredLabel($desired)) . '</b></span>
       <span>实际 <b>' . self::e(self::stateLabel($observed)) . '</b></span>
       ' . $idMeta . '
+      ' . $publishMeta . '
       ' . ($sourceSummary !== '' ? '<span>输入 <b class="mono">' . self::e($sourceSummary) . '</b></span>' : '') . '
       ' . ($profileSummary !== '' ? '<span>编码配置 <b>' . self::e($profileSummary) . '</b></span>' : '') . '
-      ' . ($description !== '' ? '<span>描述 <b>' . self::e($description) . '</b></span>' : '') . '
       ' . (!empty($data['publishExposure']['custom']) ? '<span>自定义输出目录，未通过服务访问提供</span>' : '') . '
-      ' . (!empty($data['publishExposure']['urls'][0]) ? '<span>服务访问 <b>' . self::e(self::maskSource((string)$data['publishExposure']['urls'][0])) . '</b>'
-          . (empty($data['publishSettings']['published']) ? '（未发布时 404 属预期，应用并发布后生效）' : '') . '</span>' : '') . '
     </div>
   </div>
   <div class="page-actions">
     ' . self::actionButtons($name, $observed, $desired)
+    . $publishAction
     . '<a class="btn simple-only" href="/channels/' . rawurlencode($name) . '?tab=config">编辑</a>'
     . '<a class="btn adv-only" href="/channels/' . rawurlencode($name) . '/edit">编辑</a>'
     . '<a class="btn" href="/services">服务访问</a>'
     . '<button class="btn adv-only" data-action="quality-check" data-channel="' . self::e($name) . '">质量检查</button>'
-    . '<button class="btn btn-danger adv-only" data-action="config-delete" data-channel="' . self::e($name) . '">删除频道</button>'
+    . '<button class="btn btn-danger" data-action="config-delete" data-channel="' . self::e($name) . '">删除频道</button>'
     . '</div>
 </div>
 <div class="tabs adv-only">' . $tabHtml . '</div>
@@ -1386,7 +1473,9 @@ final class View
         $levelField = '<div class="field"><label for="rt-log_level">转码日志级别</label>'
             . '<select id="rt-log_level" data-runtime="log_level" data-runtime-type="string">' . $levelOptions . '</select>'
             . '<div class="hint">默认“信息”：记录输入流分析、每秒编码统计与丢包/同步告警，便于判断节目源状态；'
-            . '详细/调试/跟踪更细但日志增长更快，跟踪级别输出量最大，请留意每频道日志上限与保留天数。保存后下一次运行生效，无需重启服务。</div></div>';
+            . '详细/调试/跟踪更细但日志增长更快，跟踪级别输出量最大，请留意每频道日志上限与保留天数。'
+            . '「保存完整输出」为开时，错误/警告会自动提升为信息，保证完整输出含标准转码日志；关闭完整输出才允许只记错误/警告。'
+            . '保存后下一次运行生效，无需重启服务。</div></div>';
         // T4-77/T4-78：全局「保存完整输出」开关（默认开）；保存为 JSON 布尔。
         $currentFull = $runtime['log_ffmpeg_full'] ?? \Streaming\Contract\RuntimeContext::DEFAULT_FFMPEG_LOG_FULL;
         if (!is_bool($currentFull)) {
@@ -1775,7 +1864,7 @@ final class View
         $services = $data['services'] ?? [];
         $modeLabel = static fn (string $mode): string => match ($mode) {
             'frampp-subpath' => 'frampp 子路径',
-            'dedicated-port' => '独立端口',
+            'dedicated-port' => '独立端口（已取消）',
             'none' => '不发布',
             default => $mode,
         };
@@ -1785,11 +1874,34 @@ final class View
             }
             return (string)$value;
         };
+        // 2026-12-28 新口径：固定 18100/18443 双管理端口；流协议 HTTP/HTTPS/都支持；无证书管理界面。
+        $psForLabel = is_array($data['publishSettings']['settings'] ?? null)
+            ? $data['publishSettings']['settings']
+            : \Streaming\Kernel\PublishSettings::resolve([]);
+        $protocolForLabel = (string)($psForLabel['protocol'] ?? 'both');
+        $httpsPortLabel = 18443;
+        $httpsEnabledLabel = $protocolForLabel !== 'http';
+        $protocolLabelText = match ($protocolForLabel) {
+            'http' => '仅 HTTP',
+            'https' => '仅 HTTPS',
+            default => 'HTTP+HTTPS',
+        };
         $rows = '';
+        // 2026-12-25（QA）：自动入口访问策略跟随同频道/同 target 的手动入口时，列表明确标注。
+        $manualTargets = [];
+        foreach ((array)$services as $svc) {
+            if (is_array($svc) && empty($svc['auto_publish']) && (string)($svc['mode'] ?? '') === 'frampp-subpath') {
+                $manualTargets[(string)($svc['channel'] ?? '') . '|' . rtrim((string)($svc['target'] ?? ''), '/\\')] = true;
+            }
+        }
         foreach ($services as $service) {
+            $policyFollow = !empty($service['auto_publish'])
+                && isset($manualTargets[(string)($service['channel'] ?? '') . '|' . rtrim((string)($service['target'] ?? ''), '/\\')]);
+            $deprecatedMode = (string)($service['mode'] ?? '') === 'dedicated-port';
             $status = (string)($service['status'] ?? 'disabled');
-            $unpublished = ($service['published'] ?? true) === false || $status === 'unpublished';
+            $unpublished = $deprecatedMode || ($service['published'] ?? true) === false || $status === 'unpublished';
             $statusPill = match (true) {
+                $deprecatedMode => '<span class="pill bad"><span class="dot"></span>已取消</span>',
                 $unpublished => '<span class="pill idle"><span class="dot"></span>未发布</span>',
                 $status === 'active' => '<span class="pill ok"><span class="dot"></span>active</span>',
                 $status === 'error' => '<span class="pill bad"><span class="dot"></span>error</span>',
@@ -1797,16 +1909,26 @@ final class View
                 default => '<span class="pill idle"><span class="dot"></span>disabled</span>',
             };
             $id = (string)($service['id'] ?? '');
+            $sourceLabel = ($id !== '' && ($service['published'] ?? true) !== false)
+                ? (!empty($service['auto_publish']) ? '自动发布' : '手动')
+                : '';
+            $serviceUrl = (string)($service['url'] ?? '');
+            $httpsUrlHtml = '';
+            if ($httpsEnabledLabel && str_starts_with($serviceUrl, '/')) {
+                $httpsUrlHtml = '<div class="sub">HTTPS：' . self::e(self::maskSource('https://127.0.0.1:18443' . $serviceUrl)) . '</div>';
+            }
             $rows .= '<tr>'
-                . '<td><span class="name">' . self::e($service['channel'] ?? '') . '</span><div class="sub">' . self::e($service['output'] ?? '') . '</div></td>'
+                . '<td><span class="name">' . self::e($service['channel'] ?? '') . '</span><div class="sub">' . self::e($service['output'] ?? '') . ($sourceLabel !== '' ? ' · ' . self::e($sourceLabel) : '') . ($policyFollow ? ' · 策略跟随手动入口' : '') . '</div></td>'
                 . '<td><span class="pill ' . (($service['kind'] ?? '') === 'DASH' ? 'info' : 'idle') . '">' . self::e($service['kind'] ?? '') . '</span></td>'
-                . '<td>' . self::e($modeLabel((string)($service['mode'] ?? ''))) . '<div class="sub">' . self::e((string)($service['path'] ?? ($service['port'] ?? ''))) . '</div></td>'
-                . '<td><span class="source-url" title="' . self::e(self::maskSource($service['url'] ?? '')) . '">' . self::e(self::maskSource($service['url'] ?? '')) . '</span></td>'
+                . '<td>' . self::e($modeLabel((string)($service['mode'] ?? ''))) . '<div class="sub">' . self::e((string)($service['path'] ?? ($service['port'] ?? ''))) . '</div><div class="sub"><span class="pill info">' . self::e($protocolLabelText) . '</span></div></td>'
+                . '<td><span class="source-url" title="' . self::e(self::maskSource($serviceUrl)) . '">' . self::e(self::maskSource($serviceUrl)) . '</span>' . $httpsUrlHtml . '</td>'
                 . '<td><span class="pill idle">' . self::e((string)($service['access'] ?? '')) . '</span>'
                 . ((string)($service['access'] ?? '') === 'custom'
                     ? '<div class="sub">allow ' . self::e($listText($service['allow'] ?? '')) . ' / deny ' . self::e($listText($service['deny'] ?? '')) . '</div>'
                     : '') . '</td>'
-                . '<td>' . $statusPill . ($unpublished ? '<div class="sub">发布后生效</div>' : self::probeMeta($service)) . '</td>'
+                . '<td>' . $statusPill . ($deprecatedMode
+                    ? '<div class="sub">独立端口已取消，请迁移到子路径或删除</div>'
+                    : ($unpublished ? '<div class="sub">发布后生效</div>' : self::probeMeta($service))) . '</td>'
                 . '<td class="right"><div class="row-actions">'
                 . ($id !== ''
                     ? '<button class="btn btn-sm" data-action="publish-edit" data-publish="' . self::e($id) . '">编辑</button>'
@@ -1852,7 +1974,7 @@ final class View
 
         // T4-87：服务访问缺省路径与存储根映射卡。
         $ps = is_array($data['publishSettings'] ?? null) ? $data['publishSettings'] : [];
-        $psSettings = is_array($ps['settings'] ?? null) ? $ps['settings'] : ['defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'port' => 0];
+        $psSettings = is_array($ps['settings'] ?? null) ? $ps['settings'] : \Streaming\Kernel\PublishSettings::resolve([]);
         $psExposure = is_array($ps['exposure'] ?? null) ? $ps['exposure'] : [];
         $aliasHtml = '';
         foreach ((array)($psSettings['aliases'] ?? []) as $i => $alias) {
@@ -1894,7 +2016,7 @@ final class View
             ? '尚未保存映射设置：当前按默认 / 与自动存储根解析；保存并应用后生效（未发布 404 属预期）'
             : (!$psPublished
                 ? '已保存，应用并发布后生效（未发布 404 属预期）'
-                : '已应用并发布；专用流端口：' . ($psPort > 0 ? (string)$psPort : '未启用'));
+                : '已应用并发布；管理端口：HTTP 18100 / HTTPS 18443');
         $psInit = [
             'settings' => $psSettings,
             'digest' => (string)($ps['digest'] ?? ''),
@@ -1916,7 +2038,6 @@ final class View
             . '<option value="auto"' . (((string)($psSettings['root'] ?? 'auto')) === 'auto' ? ' selected' : '') . '>自动（跟随频道输出存储，内存盘优先）</option>'
             . '<option value="custom"' . (((string)($psSettings['root'] ?? 'auto')) !== 'auto' ? ' selected' : '') . '>指定目录</option></select>'
             . '<input id="pub-root-path" type="text" style="margin-top:6px" value="' . self::e((string)($psSettings['root'] ?? 'auto') === 'auto' ? '' : (string)$psSettings['root']) . '" placeholder="绝对目录，如 /dev/shm/streaming2026/live-transcoder"></div>'
-            . '<div class="field"><label for="pub-port">独立流端口（可选）</label><input id="pub-port" type="number" min="0" max="65535" value="' . (int)($psSettings['port'] ?? 0) . '" placeholder="0 关闭"></div>'
             . '</div>'
             . '<div id="pub-alias-list">' . $aliasHtml . '</div>'
             . '<div class="config-actions" style="margin-top:8px">'
@@ -1928,32 +2049,105 @@ final class View
             . $exposureRows . '</tbody></table></div>'
             . '</div></section>';
 
-        $body = '<div class="page-head">'
-            . '<div><h1 class="page-title">服务访问</h1><div class="page-sub">' . count($services) . ' 个入口 · HLS/DASH 静态发布 · 来源 ' . self::e($sourceLabel) . '</div></div>'
-            . '<div class="page-actions"><button class="btn btn-primary" data-action="publish-new">新建访问入口</button></div>'
+        // 2026-12-28 新口径：访问控制与流协议（证书由管理员自行管理，默认自签证书保证 18443 可用；无独立流端口）。
+        $psProtocol = (string)($psSettings['protocol'] ?? 'both');
+        $psAccess = is_array($psSettings['access'] ?? null) ? $psSettings['access'] : [];
+        // 2026-12-29：访问控制列表改为多行文本，每行一个 IP/CIDR（后端仍按空白/逗号拆分）。
+        $aclText = static function ($list): string {
+            return is_array($list) ? implode("\n", array_map('strval', $list)) : (string)$list;
+        };
+        $streamAllow = $aclText($psAccess['stream']['allow'] ?? []);
+        $streamDeny = $aclText($psAccess['stream']['deny'] ?? []);
+        $adminAllow = $aclText($psAccess['admin']['allow'] ?? []);
+        $adminDeny = $aclText($psAccess['admin']['deny'] ?? []);
+        $protocolOptions = '';
+        foreach ([
+            'both' => 'HTTP 与 HTTPS 都支持（默认）',
+            'http' => '仅 HTTP（HTTPS 流返回 403）',
+            'https' => '仅 HTTPS（HTTP 流跳转 HTTPS）',
+        ] as $protoValue => $protoText) {
+            $protocolOptions .= '<option value="' . self::e($protoValue) . '"' . ($psProtocol === $protoValue ? ' selected' : '') . '>' . self::e($protoText) . '</option>';
+        }
+        $aclCard = '<section class="card" id="publish-access-card" style="margin-top:16px">'
+            . '<div class="card-hd"><div><h3 class="card-title">访问控制与流协议</h3><div class="card-sub">管理面固定为 HTTP 18100 与 HTTPS 18443（同一站点，证书由管理员自行管理，默认自签证书）；流协议可选 HTTP / HTTPS / 都支持；允许列表为空表示全部允许，屏蔽列表优先</div></div></div>'
+            . '<div class="card-bd">'
+            . '<div class="form-grid">'
+            . '<div class="field"><label for="pub-protocol">流访问协议</label><select id="pub-protocol">' . $protocolOptions . '</select>'
+            . '<div class="hint">仅作用于流发布路径（静态默认根与例外入口）；管理界面/API 在 18100 与 18443 均可用，不删除、不重载站点片段</div></div>'
+            . '<div class="field"><label for="pub-access-stream-allow">流访问允许列表（每行一个 IP/CIDR，空=全部允许）</label><textarea id="pub-access-stream-allow" class="acl-textarea" rows="4" placeholder="每行一个 IP/CIDR，例如：&#10;10.0.0.0/8&#10;203.0.113.10">' . self::e($streamAllow) . '</textarea><div class="hint">每行一个 IP/CIDR，也支持逗号或空格分隔；允许列表为空=全部允许</div></div>'
+            . '<div class="field"><label for="pub-access-stream-deny">流访问屏蔽列表（优先）</label><textarea id="pub-access-stream-deny" class="acl-textarea" rows="4" placeholder="每行一个 IP/CIDR，例如：&#10;192.0.2.0/24">' . self::e($streamDeny) . '</textarea><div class="hint">每行一个 IP/CIDR，也支持逗号或空格分隔；deny 优先</div></div>'
+            . '<div class="field"><label for="pub-access-admin-allow">管理访问允许列表（每行一个 IP/CIDR，空=全部允许）</label><textarea id="pub-access-admin-allow" class="acl-textarea" rows="4" placeholder="每行一个 IP/CIDR，例如：&#10;10.0.0.0/8">' . self::e($adminAllow) . '</textarea><div class="hint">每行一个 IP/CIDR，也支持逗号或空格分隔；允许列表为空=全部允许</div></div>'
+            . '<div class="field"><label for="pub-access-admin-deny">管理访问屏蔽列表（优先）</label><textarea id="pub-access-admin-deny" class="acl-textarea" rows="4" placeholder="每行一个 IP/CIDR，例如：&#10;198.51.100.0/24">' . self::e($adminDeny) . '</textarea><div class="hint">每行一个 IP/CIDR，也支持逗号或空格分隔；deny 优先</div></div>'
             . '</div>'
-            . $settingsCard
-            . '<script type="application/json" id="publish-init">' . $init . '</script>'
+            . '<div class="config-actions" style="margin-top:8px">'
+            . '<button class="btn btn-primary" type="button" data-action="publish-settings-save">保存访问控制与协议</button>'
+            . '<span class="hint" id="publish-access-hint">屏蔽优先；允许列表为空=全部允许；本机回环与健康探活始终放行；保存后自动应用</span></div>'
+            . '<div class="inline-note" style="margin-top:8px">默认发布静态根 / 例外入口均先应用全局流访问控制，再执行条目自身的 public/intranet/custom 例外策略；管理访问控制作用于 /admin、/api（健康探活除外）与登录入口。</div>'
+            . '</div></section>';
+        $psStatic = is_array($ps['static'] ?? null) ? $ps['static'] : [];
+        $staticNote = '<div class="inline-note" id="pub-static-views" style="margin-top:10px">默认发布静态映射：'
+            . (!empty($psStatic['enabled'])
+                ? '已启用（' . (int)($psStatic['count'] ?? 0) . ' 个默认频道走静态视图，' . (int)($psStatic['exceptions'] ?? 0)
+                    . ' 个例外入口走受管片段；默认访问策略 ' . self::e((string)($psStatic['policy'] ?? 'public')) . '）'
+                : '未启用')
+            . '</div>';
+        // 2026-12-29：服务访问拆为 4 个标签；无 JS 时全部面板仍可读，JS 负责按 hash 切换显示。
+        $servicesTabLabels = [
+            'entries' => '发布入口',
+            'paths' => '缺省路径与存储根',
+            'access' => '访问控制与协议',
+            'test' => '访问测试',
+        ];
+        $tabsHtml = '<div class="tabs" id="services-tabs" role="tablist" data-services-tabs data-tab-default="entries">';
+        foreach ($servicesTabLabels as $tabKey => $tabLabel) {
+            $tabsHtml .= '<a class="tab' . ($tabKey === 'entries' ? ' active' : '') . '" href="#' . $tabKey . '" role="tab"'
+                . ' data-services-tab="' . $tabKey . '" aria-controls="svc-panel-' . $tabKey . '"'
+                . ' aria-selected="' . ($tabKey === 'entries' ? 'true' : 'false') . '">' . self::e($tabLabel) . '</a>';
+        }
+        $tabsHtml .= '</div>';
+
+        $entriesPanel = '<div class="tab-panel" id="svc-panel-entries" data-services-panel="entries" role="tabpanel" aria-label="发布入口">'
+            . '<div class="page-actions" style="margin-bottom:12px"><button class="btn btn-primary" data-action="publish-new">新建访问入口</button></div>'
             . '<div class="kpi-grid" style="grid-template-columns:repeat(4,minmax(0,1fr))">'
             . '<div class="kpi"><div class="kpi-label">入口</div><div class="kpi-value">' . count($services) . '</div><div class="kpi-foot">HLS / DASH</div></div>'
             . '<div class="kpi green"><div class="kpi-label">已发布</div><div class="kpi-value">' . (int)($data['active'] ?? 0) . '</div><div class="kpi-foot">探针通过</div></div>'
-            . '<div class="kpi"><div class="kpi-label">独立端口</div><div class="kpi-value">' . (int)($data['ports'] ?? 0) . '</div><div class="kpi-foot">静态文件服务</div></div>'
+            . '<div class="kpi"><div class="kpi-label">已取消独立端口</div><div class="kpi-value">' . (int)($data['ports'] ?? 0) . '</div><div class="kpi-foot">历史条目需迁移或删除</div></div>'
             . '<div class="kpi gray"><div class="kpi-label">异常</div><div class="kpi-value">' . (int)($data['errors'] ?? 0) . '</div><div class="kpi-foot">探针失败</div></div>'
             . '</div>'
             . '<div class="inline-note">状态来自本机真实探针：HTTP 可访问 + 本地切片新鲜度。规则下发在下一阶段接入。</div>'
             . ($source === 'publish.json'
                 ? ''
                 : '<div class="inline-note warn" style="margin-top:10px">以下入口由频道输出推导，<b>尚未发布</b>：未发布时 /live 地址会返回 404（这是预期行为，不是故障）。点每行右侧「发布」保存并下发映射，几秒后生效；发布后可再用本页状态确认。</div>')
-            . '<section class="card"><div class="card-hd"><div><h3 class="card-title">发布入口</h3><div class="card-sub">输出目录 → frampp 子路径或独立端口</div></div></div>'
+            . '<section class="card"><div class="card-hd"><div><h3 class="card-title">发布入口</h3><div class="card-sub">输出目录 → frampp 子路径（独立端口已取消）</div></div></div>'
             . '<div class="table-wrap"><table><thead><tr><th>频道/输出</th><th>类型</th><th>模式</th><th>访问 URL</th><th>访问策略</th><th>状态</th><th class="right">操作</th></tr></thead><tbody>' . $rows . '</tbody></table></div></section>'
-            . '<section class="card" style="margin-top:16px" data-cap="publish_modes"><div class="card-hd"><div><h3 class="card-title">访问测试</h3><div class="card-sub">deny 优先 · IPv4/CIDR</div></div></div>'
+            . '</div>';
+        $pathsPanel = '<div class="tab-panel" id="svc-panel-paths" data-services-panel="paths" role="tabpanel" aria-label="缺省路径与存储根">'
+            . $settingsCard
+            . $staticNote
+            . '</div>';
+        $accessPanel = '<div class="tab-panel" id="svc-panel-access" data-services-panel="access" role="tabpanel" aria-label="访问控制与协议">'
+            . $aclCard
+            . '</div>';
+        $testPanel = '<div class="tab-panel" id="svc-panel-test" data-services-panel="test" role="tabpanel" aria-label="访问测试">'
+            . '<section class="card" data-cap="publish_modes"><div class="card-hd"><div><h3 class="card-title">访问测试</h3><div class="card-sub">deny 优先 · IPv4/CIDR · 列表支持每行一个，也支持逗号/空格分隔</div></div></div>'
             . '<div class="card-bd"><div class="form-grid">'
-            . '<div class="field"><label>客户端 IP</label><input id="pub-test-ip" type="text" placeholder="10.1.2.9"></div>'
-            . '<div class="field"><label>策略</label><select id="pub-test-policy"><option value="public">public</option><option value="intranet" selected>intranet</option><option value="custom">custom</option></select></div>'
-            . '<div class="field"><label>allow（逗号分隔）</label><input id="pub-test-allow" type="text" placeholder="10.0.0.0/8"></div>'
-            . '<div class="field"><label>deny（优先）</label><input id="pub-test-deny" type="text" placeholder="10.1.2.0/24"></div>'
+            . '<div class="field"><label for="pub-test-ip">客户端 IP</label><input id="pub-test-ip" type="text" placeholder="10.1.2.9"></div>'
+            . '<div class="field"><label for="pub-test-policy">策略</label><select id="pub-test-policy"><option value="public">public</option><option value="intranet" selected>intranet</option><option value="custom">custom</option></select></div>'
+            . '<div class="field"><label for="pub-test-allow">allow（每行一个 IP/CIDR）</label><textarea id="pub-test-allow" class="acl-textarea" rows="3" placeholder="每行一个 IP/CIDR，例如：&#10;10.0.0.0/8"></textarea></div>'
+            . '<div class="field"><label for="pub-test-deny">deny（优先，每行一个 IP/CIDR）</label><textarea id="pub-test-deny" class="acl-textarea" rows="3" placeholder="每行一个 IP/CIDR，例如：&#10;10.1.2.0/24"></textarea></div>'
             . '</div><div class="config-actions"><button class="btn" data-action="publish-test">测试</button>'
-            . '<span class="hint" id="pub-test-result">输入 IP 测试是否被允许</span></div></div></section>';
+            . '<span class="hint" id="pub-test-result">输入 IP 测试是否被允许</span></div></div></section>'
+            . '</div>';
+
+        $body = '<div class="page-head">'
+            . '<div><h1 class="page-title">服务访问</h1><div class="page-sub">' . count($services) . ' 个入口 · 发布入口 / 缺省路径 / 访问控制与协议 / 访问测试 · 来源 ' . self::e($sourceLabel) . '</div></div>'
+            . '</div>'
+            . $tabsHtml
+            . '<script type="application/json" id="publish-init">' . $init . '</script>'
+            . $entriesPanel
+            . $pathsPanel
+            . $accessPanel
+            . $testPanel;
 
         return self::layout('服务访问', 'services', $body, $ctx + ['crumb' => '服务访问', 'sub' => 'HLS/DASH 发布与访问控制']);
     }
@@ -2183,15 +2377,15 @@ final class View
             $profileOptions .= '<option value="' . self::e($profileName) . '" selected>' . self::e($profileName) . '</option>';
         }
         $quickEdit = '<section class="card" style="margin-bottom:16px" id="basic-edit-card">
-  <div class="card-hd"><div><h3 class="card-title">快速修改</h3><div class="card-sub">只改基础字段（输入地址 / 编码配置 / 描述），不重置高级配置</div></div></div>
+  <div class="card-hd"><div><h3 class="card-title">快速修改</h3><div class="card-sub">只改基础字段（描述 / 输入地址 / 编码配置），不重置高级配置</div></div></div>
   <div class="card-bd">
     <form id="basic-edit-form" data-channel="' . self::e($name) . '" data-digest="' . self::e($digest) . '" autocomplete="off">
       <div class="form-grid">
-        <div class="field"><label>频道名</label><input type="text" value="' . self::e($name) . '" readonly></div>
-        <div class="field"><label>频道 ID</label><input type="text" value="' . self::e($channelId) . '" readonly></div>
+        <div class="field"><label for="basic-name">频道名</label><input id="basic-name" type="text" value="' . self::e($name) . '" readonly></div>
+        <div class="field full"><label for="basic-desc">描述</label><input id="basic-desc" type="text" value="' . self::e($description) . '" maxlength="200" placeholder="可选，最多 200 字"></div>
+        <div class="field"><label for="basic-channel-id">频道 ID</label><input id="basic-channel-id" type="text" value="' . self::e($channelId) . '" readonly></div>
         <div class="field full"><label for="basic-input-url">输入地址</label><input id="basic-input-url" type="text" value="' . self::e($sourceUrl) . '" placeholder="rtsp://… / http://… / 本地文件路径"></div>
         <div class="field"><label for="basic-profile">编码配置</label><select id="basic-profile">' . $profileOptions . '</select></div>
-        <div class="field"><label for="basic-desc">描述</label><input id="basic-desc" type="text" value="' . self::e($description) . '" maxlength="200" placeholder="可选，最多 200 字"></div>
       </div>
       <div class="config-actions" style="margin-top:12px">
         <button class="btn btn-primary" type="submit" data-action="basic-save" data-channel="' . self::e($name) . '">保存基础修改</button>
@@ -2662,7 +2856,8 @@ final class View
             . '<div class="card-bd"><div class="form-grid">'
             . '<div class="field"><label for="run-output-level">日志级别</label>'
             . '<select id="run-output-level" data-run-output="level">' . $levelOptions . '</select>'
-            . '<div class="hint">错误 / 警告 / 信息 / 详细 / 调试 / 跟踪（最高程度）；级别越详细日志增长越快。</div></div>'
+            . '<div class="hint">错误 / 警告 / 信息 / 详细 / 调试 / 跟踪（最高程度）；级别越详细日志增长越快。'
+            . '「保存完整输出」为开时，错误/警告会自动提升为信息（保证下载到标准完整输出）；关闭完整输出才按原级别记录。</div></div>'
             . '<div class="field"><label for="run-output-full">保存完整输出</label>'
             . '<select id="run-output-full" data-run-output="full">' . $fullOptions . '</select>'
             . '<div class="hint">开：每次运行的原始输出全量保存，不截断不抽样；关：普通实例日志。</div></div>'
@@ -3005,19 +3200,37 @@ final class View
         return $html;
     }
 
+    private static function publishPill(array $publish): string
+    {
+        $state = (string)($publish['state'] ?? 'unpublished');
+        $label = (string)($publish['label'] ?? '未发布');
+        $cls = match ($state) {
+            'published' => 'ok',
+            'failed' => 'bad',
+            'process_only' => 'idle',
+            'applying' => 'warn',
+            default => 'warn',
+        };
+        $hint = (string)($publish['hint'] ?? '');
+        return '<span class="pill ' . $cls . '"' . ($hint !== '' ? ' title="' . self::e($hint) . '"' : '') . '>' . self::e($label) . '</span>';
+    }
+
     private static function actionButtons(string $name, string $observed, string $desired): string
     {
+        // 2026-12-24：列表每行最多 3 个可见按钮（停止/启动 + 重启或重试 + 详情），
+        // 重试（解除隔离并立即恢复）覆盖重启，二者不同时出现；已停止/停用只给启动。
         $isOn = $desired === 'on';
         $html = '';
         if ($isOn) {
             $html .= '<button class="btn btn-sm" data-action="stop" data-channel="' . self::e($name) . '">停止</button>';
+            // W58：隔离后重启不会自动恢复（避免误绕过熔断），单独给“重试”解除隔离。
+            if (strtoupper($observed) === 'QUARANTINED') {
+                $html .= '<button class="btn btn-sm btn-primary" data-action="retry" data-channel="' . self::e($name) . '" title="清除失败隔离并立即重试">重试</button>';
+            } else {
+                $html .= '<button class="btn btn-sm" data-action="restart" data-channel="' . self::e($name) . '">重启</button>';
+            }
         } else {
             $html .= '<button class="btn btn-sm btn-primary" data-action="start" data-channel="' . self::e($name) . '">启动</button>';
-        }
-        $html .= '<button class="btn btn-sm" data-action="restart" data-channel="' . self::e($name) . '">重启</button>';
-        // W58：隔离后重启不会自动恢复（避免误绕过熔断），单独给“重试”解除隔离。
-        if (strtoupper($observed) === 'QUARANTINED') {
-            $html .= '<button class="btn btn-sm btn-primary" data-action="retry" data-channel="' . self::e($name) . '" title="清除失败隔离并立即重试">重试</button>';
         }
         return $html;
     }

@@ -3,21 +3,22 @@
 declare(strict_types=1);
 
 /**
- * 发布片段延迟生效（T2-22）。
+ * 发布片段延迟生效（T2-22；2026-12-25 加固）。
  *
  * 管理台的 publish.apply / publish.save 由即将被重启的 frankenphp 进程处理，
  * 同步重启会把调用方连接掐断，所以控制面只写片段并校验，然后 detach 本脚本：
- *   重启 frankenphp → 等站点恢复 → 自测访问策略 → 成功清理旧规则 / 失败回滚。
+ * 在发布锁内重建最新入口 → 校验/写片段 → 重启 frankenphp → 等站点恢复 → 自测访问策略；
+ * 成功/失败都写回 mapping_state（含失败原因）与入口 apply_state。
  *
  * 用法：frankenphp php-cli bin/tva-publish-finalize '<json>'
- *   json = {id, entries[], self_test, backup}
+ *   json = {id, entries[], self_test, backup, publish_settings}
+ *   （entries/backup 仅作诊断/兼容；脚本以最新配置重新构建并应用）
  */
 
 require dirname(__DIR__) . '/src/bootstrap.php';
 
 use Streaming\Kernel\App;
-use Streaming\Kernel\PublishAccessException;
-use Streaming\Kernel\PublishAccessSync;
+use Streaming\Kernel\PublishFinalizer;
 use Streaming\Kernel\PublishRegistry;
 
 $raw = (string)($argv[1] ?? '');
@@ -27,81 +28,14 @@ if (!is_array($payload)) {
     exit(2);
 }
 
-$id = (string)($payload['id'] ?? '');
-$entries = is_array($payload['entries'] ?? null) ? array_values(array_filter($payload['entries'], 'is_array')) : [];
-$selfTest = (bool)($payload['self_test'] ?? true);
-$backup = (string)($payload['backup'] ?? '');
-
 $config = App::load();
 $store = App::store($config);
 $registry = new PublishRegistry(rtrim((string)($config['paths']['config'] ?? ''), '/\\') . '/publish.json');
-
-$markEntry = static function (array $fields) use ($registry, $id): void {
-    $entry = $registry->find($id);
-    if ($entry === null) {
-        return;
-    }
-    $registry->upsert(array_merge($entry, $fields));
-};
-
-$sync = new PublishAccessSync($config);
-$publishSettings = is_array($payload['publish_settings'] ?? null) ? $payload['publish_settings'] : null;
-try {
-    $result = $sync->finalize($entries, $selfTest, $backup, $publishSettings);
-    $registry->saveMappingState([
-        'applied' => true,
-        'pending' => false,
-        'at' => time(),
-        'stream_port' => (int)($result['stream_port'] ?? 0),
-        'stream_site' => (string)($result['stream_site'] ?? ''),
-        'groups' => (int)($result['groups'] ?? 0),
-    ]);
-    $markEntry([
-        'apply_state' => 'applied',
-        'applied_at' => time(),
-        'apply_mode' => (string)($result['mode'] ?? ''),
-        'apply_error' => '',
-    ]);
-    $channel = '';
-    foreach ($entries as $entry) {
-        if ((string)($entry['id'] ?? '') === $id) {
-            $channel = (string)($entry['channel'] ?? '');
-            break;
-        }
-    }
-    $store->addEvent(
-        null,
-        $channel,
-        'publish.applied',
-        'applying',
-        'applied',
-        'control',
-        'id=' . $id . ' mode=' . (string)($result['mode'] ?? '') . ' groups=' . (int)($result['groups'] ?? 0)
-    );
-    echo 'applied id=' . $id . ' mode=' . (string)($result['mode'] ?? '') . "\n";
-    exit(0);
-} catch (\Throwable $e) {
-    $code = $e instanceof PublishAccessException ? $e->errorCode : 'publish.apply_failed';
-    $markEntry([
-        'apply_state' => 'failed',
-        'apply_error' => $e->getMessage(),
-    ]);
-    $channel = '';
-    foreach ($entries as $entry) {
-        if ((string)($entry['id'] ?? '') === $id) {
-            $channel = (string)($entry['channel'] ?? '');
-            break;
-        }
-    }
-    $store->addEvent(
-        null,
-        $channel,
-        'publish.apply_failed',
-        'applying',
-        'failed',
-        'control',
-        'code=' . $code . ' ' . $e->getMessage()
-    );
-    fwrite(STDERR, 'failed ' . $code . ': ' . $e->getMessage() . "\n");
+$finalizer = new PublishFinalizer($config, $store, $registry);
+$result = $finalizer->run($payload);
+if (($result['ok'] ?? false) !== true) {
+    fwrite(STDERR, 'failed ' . (string)($result['code'] ?? 'publish.apply_failed') . ': ' . (string)($result['error'] ?? '') . "\n");
     exit(1);
 }
+echo 'applied id=' . (string)($payload['id'] ?? '') . ' mode=' . (string)($result['mode'] ?? '') . "\n";
+exit(0);

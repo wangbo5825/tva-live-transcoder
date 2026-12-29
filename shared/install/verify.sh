@@ -122,16 +122,17 @@ if [ -n "$PHP_BIN" ] && [ -x "$PHP_BIN" ] && [ "$IS_ROOT" -eq 0 ] && [ ! -w "$PR
   add WARN sqlite "非 root 跳过（建议用 root 执行 verify）"
 elif [ -n "$PHP_BIN" ] && [ -x "$PHP_BIN" ]; then
   db="$PREFIX/var/state/.verify-$$.sqlite"
-  msg="$("$PHP_BIN" -r '
+  # 兼容 frankenphp php-cli：register_argc_argv=Off 时 -r 没有 $argv，改用环境变量传参
+  msg="$(TVA_PROBE_DB="$db" "$PHP_BIN" -r '
     try {
-      $p = new PDO("sqlite:" . $argv[1]);
+      $p = new PDO("sqlite:" . getenv("TVA_PROBE_DB"));
       $p->exec("PRAGMA journal_mode=WAL");
       $p->exec("CREATE TABLE t(a)");
       $p->exec("INSERT INTO t VALUES (1)");
       $n = (int)$p->query("SELECT COUNT(*) FROM t")->fetchColumn();
       echo $n === 1 ? "ok" : "bad-count";
     } catch (Throwable $e) { echo "ERR:" . $e->getMessage(); }
-  ' "$db" 2>&1)"
+  ' 2>&1)"
   rm -f "$db" "$db-wal" "$db-shm" 2>/dev/null
   [ "$msg" = "ok" ] && add PASS sqlite "建库/WAL/写入/读回 均正常" || add FAIL sqlite "SQLite 冒烟失败: $msg"
 else
@@ -152,11 +153,12 @@ fi
 # 5) 端口可监听（用 PHP 尝试绑定，不占用已有端口）
 if [ -n "$PORT" ]; then
   if [ -n "$PHP_BIN" ] && [ -x "$PHP_BIN" ]; then
-    r="$("$PHP_BIN" -r '
-      $p = (int)$argv[1];
+    # 兼容 frankenphp php-cli：register_argc_argv=Off 时 -r 没有 $argv，改用环境变量传参
+    r="$(TVA_PROBE_PORT="$PORT" "$PHP_BIN" -r '
+      $p = (int)getenv("TVA_PROBE_PORT");
       $s = @stream_socket_server("tcp://127.0.0.1:" . $p, $e, $m);
       if ($s) { fclose($s); echo "free"; } else { echo "busy:" . $m; }
-    ' "$PORT" 2>&1)"
+    ' 2>&1)"
     case "$r" in
       free) add PASS port "端口 $PORT 可监听" ;;
       busy:*) add WARN port "端口 $PORT 已被占用（$r）；若服务运行中则正常" ;;

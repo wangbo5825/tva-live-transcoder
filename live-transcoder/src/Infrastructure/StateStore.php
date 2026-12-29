@@ -1170,6 +1170,102 @@ final class StateStore
         $this->updateTask($taskId, $fields);
     }
 
+    /**
+     * 2026-12-28：写入一条主机资源采样（CPU/内存/磁盘/网络/GPU）。
+     * $row 使用 host_metrics_samples 列名（HostSeries::rowFromSample 负责由 HostSampler 结果转换）。
+     *
+     * @param array<string,mixed> $row
+     */
+    public function addHostSample(array $row): void
+    {
+        $stmt = $this->pdo->prepare(
+            'INSERT INTO host_metrics_samples
+                (at, cpu_pct, mem_pct, mem_used_bytes, mem_total_bytes, disk_pct,
+                 net_rx_bps, net_tx_bps, net_link_pct, net_link_available,
+                 gpu_pct, gpu_mem_used_mb, gpu_mem_total_mb, gpu_available, extra)
+             VALUES
+                (:at, :cpu_pct, :mem_pct, :mem_used_bytes, :mem_total_bytes, :disk_pct,
+                 :net_rx_bps, :net_tx_bps, :net_link_pct, :net_link_available,
+                 :gpu_pct, :gpu_mem_used_mb, :gpu_mem_total_mb, :gpu_available, :extra)'
+        );
+        $stmt->execute([
+            ':at' => (int)($row['at'] ?? time()),
+            ':cpu_pct' => $row['cpu_pct'] ?? null,
+            ':mem_pct' => $row['mem_pct'] ?? null,
+            ':mem_used_bytes' => $row['mem_used_bytes'] ?? null,
+            ':mem_total_bytes' => $row['mem_total_bytes'] ?? null,
+            ':disk_pct' => $row['disk_pct'] ?? null,
+            ':net_rx_bps' => $row['net_rx_bps'] ?? null,
+            ':net_tx_bps' => $row['net_tx_bps'] ?? null,
+            ':net_link_pct' => $row['net_link_pct'] ?? null,
+            ':net_link_available' => $row['net_link_available'] ?? null,
+            ':gpu_pct' => $row['gpu_pct'] ?? null,
+            ':gpu_mem_used_mb' => $row['gpu_mem_used_mb'] ?? null,
+            ':gpu_mem_total_mb' => $row['gpu_mem_total_mb'] ?? null,
+            ':gpu_available' => $row['gpu_available'] ?? null,
+            ':extra' => is_string($row['extra'] ?? null) ? $row['extra'] : (is_array($row['extra'] ?? null) ? json_encode($row['extra'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) : null),
+        ]);
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    public function listHostSamples(int $since, int $until = 0, int $limit = 0): array
+    {
+        $until = $until > 0 ? $until : time();
+        $limit = max(0, $limit);
+        if ($limit > 0) {
+            $stmt = $this->pdo->prepare(
+                'SELECT * FROM (
+                    SELECT * FROM host_metrics_samples WHERE at >= :since AND at <= :until ORDER BY at DESC, id DESC LIMIT ' . $limit . '
+                 ) ORDER BY at ASC, id ASC'
+            );
+        } else {
+            $stmt = $this->pdo->prepare(
+                'SELECT * FROM host_metrics_samples WHERE at >= :since AND at <= :until ORDER BY at ASC, id ASC'
+            );
+        }
+        $stmt->execute([':since' => $since, ':until' => $until]);
+        return $stmt->fetchAll();
+    }
+
+    /**
+     * @return array<string,mixed>|null
+     */
+    public function latestHostSample(): ?array
+    {
+        $row = $this->pdo->query('SELECT * FROM host_metrics_samples ORDER BY at DESC, id DESC LIMIT 1')->fetch();
+        return $row === false ? null : $row;
+    }
+
+    public function countHostSamples(): int
+    {
+        return (int)$this->pdo->query('SELECT COUNT(*) FROM host_metrics_samples')->fetchColumn();
+    }
+
+    /**
+     * 清理超过保留期的主机采样；超过最大行数时裁剪最旧记录。
+     */
+    public function pruneHostSamples(int $retentionSeconds = 86400, int $maxRows = 50000): int
+    {
+        $deleted = 0;
+        $stmt = $this->pdo->prepare('DELETE FROM host_metrics_samples WHERE at < :cutoff');
+        $stmt->execute([':cutoff' => time() - max(300, $retentionSeconds)]);
+        $deleted += $stmt->rowCount();
+        if ($maxRows > 0) {
+            $count = (int)$this->pdo->query('SELECT COUNT(*) FROM host_metrics_samples')->fetchColumn();
+            if ($count > $maxRows) {
+                $trim = $this->pdo->prepare(
+                    'DELETE FROM host_metrics_samples WHERE id NOT IN (
+                        SELECT id FROM host_metrics_samples ORDER BY at DESC, id DESC LIMIT ' . $maxRows . ')'
+                );
+                $trim->execute();
+                $deleted += $trim->rowCount();
+            }
+        }
+        return $deleted;
+    }
+
     public function healthCheck(): array
     {
         $integrity = $this->pdo->query('PRAGMA quick_check')->fetchColumn();

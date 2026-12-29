@@ -599,9 +599,19 @@ TV;
         . "#outputs.0.type hls\n#outputs.0.profile h264-720\n";
     $autoPlan = $planner->plan($loader->loadString($autoRaw, 'autoout', ''), $mediaCtx);
     $autoProcess = $autoPlan->processes[0];
-    check(($autoProcess->labels['segmentDuration'] ?? '') === '2', 't436 simple mode default segment');
+    check(($autoProcess->labels['segmentDuration'] ?? '') === '10', 't436 simple mode default segment');
     check(str_contains(implode(' ', $autoProcess->argv), 'media-auto/autoout'), 't435 default output path uses channel id');
-    check(str_contains(implode(' ', $autoProcess->argv), '-hls_time 2'), 't436 simple mode argv');
+    check(str_contains(implode(' ', $autoProcess->argv), '-hls_time 10'), 't436 simple mode argv');
+    $explicitSegRaw = "#type transcode\n#hls.simple true\n#inputs.0.url rtsp://x\n"
+        . "#outputs.0.type hls\n#outputs.0.profile h264-720\n#outputs.0.segment 15\n#outputs.0.list 6\n";
+    $explicitSegPlan = $planner->plan($loader->loadString($explicitSegRaw, 'autoseg15', ''), $mediaCtx);
+    $explicitSegProcess = $explicitSegPlan->processes[0];
+    check(
+        ($explicitSegProcess->labels['segmentDuration'] ?? '') === '15'
+            && str_contains(implode(' ', $explicitSegProcess->argv), '-hls_time 15')
+            && !str_contains(implode(' ', $explicitSegProcess->argv), '-hls_time 10'),
+        '2026-12-24 explicit segment 15 overrides default 10'
+    );
     $autoArgv = implode(' ', $autoProcess->argv);
     check(str_contains($autoArgv, '/playlist.m3u8') && !str_contains($autoArgv, 'master.m3u8'), 't435 single hls argv uses playlist.m3u8');
     $autoAlias = null;
@@ -1966,6 +1976,337 @@ TV;
     $archived = glob($tmp . '/tvlist/.archive/api-save.*.tvlist');
     check($archived !== [] && str_contains((string)file_get_contents((string)$archived[0]), '#type transcode'), 'write contract delete archived content');
 
+    // 2026-12-24：删除归档目标唯一化，不覆盖已有归档（同秒删除/重建/再删除）。
+    $archTargetMethod = new ReflectionMethod(\Streaming\Control\ControlServer::class, 'archiveTarget');
+    $archProbeDir = $tmp . '/archive-probe';
+    @mkdir($archProbeDir, 0700, true);
+    $archProbe1 = (string)$archTargetMethod->invoke($server, $archProbeDir, 'archprobe');
+    file_put_contents($archProbe1, "old-1\n");
+    $archProbe2 = (string)$archTargetMethod->invoke($server, $archProbeDir, 'archprobe');
+    file_put_contents($archProbe2, "old-2\n");
+    $archProbe3 = (string)$archTargetMethod->invoke($server, $archProbeDir, 'archprobe');
+    check(
+        $archProbe1 !== $archProbe2 && $archProbe2 !== $archProbe3 && $archProbe3 !== $archProbe1
+            && (string)file_get_contents($archProbe1) === "old-1\n"
+            && (string)file_get_contents($archProbe2) === "old-2\n"
+            && !file_exists($archProbe3),
+        '2026-12-24 archive target never overwrites existing archives',
+        basename($archProbe1) . ',' . basename($archProbe2) . ',' . basename($archProbe3)
+    );
+    $archSameChan = 'archsame';
+    file_put_contents($tmp . '/tvlist/' . $archSameChan . '.tvlist', "#type transcode\n#enabled false\n#inputs.0.url rtsp://127.0.0.1/arch\n");
+    @mkdir($tmp . '/tvlist/.archive', 0700, true);
+    $archSameOld = $tmp . '/tvlist/.archive/' . $archSameChan . '.' . date('YmdHis') . '.tvlist';
+    file_put_contents($archSameOld, "pre-existing\n");
+    $archSameDel = $server->handle([
+        'request_id' => 'req-arch-same-delete', 'actor' => 'test', 'action' => 'config.delete',
+        'payload' => ['channel' => $archSameChan],
+    ]);
+    $archSameNew = (string)($archSameDel['data']['archived_to'] ?? '');
+    check(
+        ($archSameDel['ok'] ?? false) === true && $archSameNew !== ''
+            && $archSameNew !== $archSameOld
+            && (string)@file_get_contents($archSameOld) === "pre-existing\n"
+            && str_contains((string)@file_get_contents($archSameNew), '#type transcode'),
+        '2026-12-24 delete archives to a new file and keeps existing archive',
+        'new=' . basename($archSameNew) . ' code=' . (string)($archSameDel['code'] ?? '')
+    );
+
+    // 2026-12-24：停止确认失败时 ProcessBackend::stop 返回 false 且不关闭句柄。
+    // 用真实子进程 + 非致命信号（0）策略模拟“信号已发但进程仍存活”，不依赖不可杀进程。
+    if (DIRECTORY_SEPARATOR === '/') {
+        $stopNull = '/dev/null';
+        $stopChild = proc_open(
+            ['/bin/sleep', '30'],
+            [0 => ['file', $stopNull, 'r'], 1 => ['file', $stopNull, 'w'], 2 => ['file', $stopNull, 'w']],
+            $stopPipes
+        );
+        $stopChildPid = is_resource($stopChild) ? (int)(proc_get_status($stopChild)['pid'] ?? 0) : 0;
+        $stopFakeHandle = new \Streaming\Infrastructure\ProcessHandle(
+            resource: is_resource($stopChild) ? $stopChild : null,
+            pid: $stopChildPid,
+            pgid: $stopChildPid,
+            startTicks: \Streaming\Infrastructure\ProcessIdentity::startTicks($stopChildPid),
+            bootId: \Streaming\Infrastructure\ProcessIdentity::bootId(),
+            logPath: '',
+            role: 'main',
+            channel: 'stopcheck',
+        );
+        $stopFalse = $backend->stop($stopFakeHandle, new \Streaming\Contract\StopPolicy(0, 20, 0, 20));
+        check(
+            is_resource($stopChild) && $stopChildPid > 0 && $stopFalse === false && $stopFakeHandle->isAlive() === true,
+            '2026-12-24 ProcessBackend stop returns false while process alive'
+        );
+        if (is_resource($stopChild)) {
+            @proc_terminate($stopChild, 9);
+        }
+        $stopFakeHandle->close();
+    } else {
+        check(true, '2026-12-24 ProcessBackend stop returns false while process alive (linux only)');
+    }
+
+    // 2026-12-24：实例未停稳时删除返回 409 config.delete_busy，不归档、不清源池、保留任务与句柄。
+    if (DIRECTORY_SEPARATOR === '/') {
+        $busyChan = 'busydel';
+        file_put_contents($tmp . '/tvlist/' . $busyChan . '.tvlist', "#type transcode\n#enabled false\n#inputs.0.url rtsp://127.0.0.1/busy\n");
+        $store->upsertChannel($busyChan, 'transcode', 'busy-digest', false, $busyChan);
+        $store->syncSources($busyChan, [['url' => 'rtsp://127.0.0.1/busy']]);
+        $store->upsertTask($busyChan . ':main', $busyChan, 'main', 'on', 'busyhash');
+        $busyChild = proc_open(
+            ['/bin/sleep', '30'],
+            [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
+            $busyPipes
+        );
+        $busyPid = is_resource($busyChild) ? (int)(proc_get_status($busyChild)['pid'] ?? 0) : 0;
+        $busyHandle = new \Streaming\Infrastructure\ProcessHandle(
+            resource: is_resource($busyChild) ? $busyChild : null,
+            pid: $busyPid,
+            pgid: $busyPid,
+            startTicks: \Streaming\Infrastructure\ProcessIdentity::startTicks($busyPid),
+            bootId: \Streaming\Infrastructure\ProcessIdentity::bootId(),
+            logPath: '',
+            role: 'main',
+            channel: $busyChan,
+        );
+        $store->updateTask($busyChan . ':main', ['state' => 'RUNNING', 'pid' => $busyPid, 'pgid' => $busyPid]);
+        $busyPolicy = new \Streaming\Contract\StopPolicy(0, 20, 0, 20);
+        $busySupervisor = new \Streaming\Kernel\Supervisor($store, $backend, null, $busyPolicy);
+        $busyServer = new \Streaming\Control\ControlServer(
+            'tcp://127.0.0.1:19996',
+            $store,
+            $engine,
+            $busySupervisor,
+            $context,
+            $controlConfig,
+            null,
+            null,
+        );
+        $busyDel = $busyServer->handle([
+            'request_id' => 'req-busy-delete', 'actor' => 'test', 'action' => 'config.delete',
+            'payload' => ['channel' => $busyChan],
+        ]);
+        $busyArchived = glob($tmp . '/tvlist/.archive/' . $busyChan . '.*.tvlist') ?: [];
+        $busyTaskAfter = $store->getTask($busyChan . ':main');
+        check(
+            ($busyDel['ok'] ?? true) === false && ($busyDel['code'] ?? '') === 'config.delete_busy'
+                && (int)($busyDel['status'] ?? 0) === 409
+                && is_file($tmp . '/tvlist/' . $busyChan . '.tvlist')
+                && $busyArchived === []
+                && count($store->listSources($busyChan)) === 1
+                && (string)($busyTaskAfter['state'] ?? '') === 'RUNNING'
+                && (int)($busyTaskAfter['pid'] ?? 0) === $busyPid
+                && $busyHandle->isAlive() === true,
+            '2026-12-24 delete busy returns 409 without archiving or source cleanup',
+            'code=' . (string)($busyDel['code'] ?? '') . ' archived=' . count($busyArchived)
+        );
+        // 已登记句柄（spawn 后）在 stop false 时保留，且 stopChannel 报告 stuck。
+        $busyHandlesProp = new ReflectionProperty(\Streaming\Kernel\Supervisor::class, 'handles');
+        $busyHandlesProp->setValue($busySupervisor, [$busyChan . ':main' => $busyHandle]);
+        $busyStopResult = $busySupervisor->stopChannel($busyChan);
+        $busyHandlesAfter = (array)$busyHandlesProp->getValue($busySupervisor);
+        $busyTaskAfterStop = $store->getTask($busyChan . ':main');
+        check(
+            isset($busyHandlesAfter[$busyChan . ':main'])
+                && in_array('main:' . $busyPid, (array)($busyStopResult['stuck'] ?? []), true)
+                && (string)($busyTaskAfterStop['state'] ?? '') === 'RUNNING'
+                && (int)($busyTaskAfterStop['pid'] ?? 0) === $busyPid,
+            '2026-12-24 stop false keeps registered handle/task and reports stuck'
+        );
+        if (is_resource($busyChild)) {
+            @proc_terminate($busyChild, 9);
+        }
+        $busyHandle->close();
+        $store->deleteTask($busyChan . ':main');
+        $store->syncSources($busyChan, []);
+        @unlink($tmp . '/tvlist/' . $busyChan . '.tvlist');
+        $store->pdo()->exec("DELETE FROM channels WHERE name = '" . $busyChan . "'");
+    } else {
+        check(true, '2026-12-24 delete busy returns 409 without archiving (linux only)');
+    }
+
+    // 2026-12-24：删除顺序必须是“停全部实例 → 检查 stuck → 归档”，避免先归档后停失败。
+    $ctrlDeleteSrc = (string)@file_get_contents($root . '/src/Control/ControlServer.php');
+    $ctrlDeleteStart = strpos($ctrlDeleteSrc, 'private function deleteConfig');
+    $ctrlDeleteSlice = $ctrlDeleteStart === false ? '' : substr($ctrlDeleteSrc, $ctrlDeleteStart);
+    $ctrlStopPos = strpos($ctrlDeleteSlice, 'stopChannel($channel)');
+    $ctrlBusyPos = strpos($ctrlDeleteSlice, 'config.delete_busy');
+    $ctrlRenamePos = strpos($ctrlDeleteSlice, '@rename($path, $target)');
+    check(
+        $ctrlStopPos !== false && $ctrlBusyPos !== false && $ctrlRenamePos !== false
+            && $ctrlStopPos < $ctrlBusyPos && $ctrlBusyPos < $ctrlRenamePos,
+        '2026-12-24 delete stops and checks stuck before archiving'
+    );
+
+    // 2026-12-24：归档后的清理失败返回 config.delete_partial（区分于归档前失败），重试删除明确 404。
+    $partChan = 'partdel';
+    file_put_contents($tmp . '/tvlist/' . $partChan . '.tvlist', "#type transcode\n#enabled false\n#inputs.0.url rtsp://127.0.0.1/part\n");
+    $store->pdo()->exec(
+        "CREATE TRIGGER tva_force_cleanup_fail BEFORE INSERT ON task_events "
+        . "WHEN NEW.kind = 'config.deleted' BEGIN SELECT RAISE(ABORT, 'forced cleanup failure'); END"
+    );
+    $partDel = $server->handle([
+        'request_id' => 'req-partial-delete', 'actor' => 'test', 'action' => 'config.delete',
+        'payload' => ['channel' => $partChan],
+    ]);
+    $store->pdo()->exec('DROP TRIGGER IF EXISTS tva_force_cleanup_fail');
+    $partArchived = glob($tmp . '/tvlist/.archive/' . $partChan . '.*.tvlist') ?: [];
+    $partRetry = $server->handle([
+        'request_id' => 'req-partial-delete-retry', 'actor' => 'test', 'action' => 'config.delete',
+        'payload' => ['channel' => $partChan],
+    ]);
+    check(
+        ($partDel['ok'] ?? true) === false && ($partDel['code'] ?? '') === 'config.delete_partial'
+            && str_contains((string)($partDel['message'] ?? ''), '配置已归档为')
+            && !is_file($tmp . '/tvlist/' . $partChan . '.tvlist') && $partArchived !== []
+            && ($partRetry['code'] ?? '') === 'config.not_found',
+        '2026-12-24 post-archive cleanup failure is reported as partial, not retryable config-preserved',
+        'code=' . (string)($partDel['code'] ?? '') . ' retry=' . (string)($partRetry['code'] ?? '')
+    );
+
+    // 2026-12-24：删除成功清理源池与内存输出；磁盘输出目录、发布入口保留。
+    $delCfgDir = $tmp . '/del-config';
+    @mkdir($delCfgDir, 0700, true);
+    $delPublishFile = $delCfgDir . '/publish.json';
+    file_put_contents($delPublishFile, (string)json_encode([
+        'entries' => [[
+            'id' => 'pub-del', 'channel' => 'memdel', 'channel_id' => 'memdel', 'output' => 'hls',
+            'kind' => 'HLS', 'mode' => 'frampp-subpath', 'url' => '', 'access' => 'intranet',
+        ]],
+        'updated_at' => time(),
+    ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+    $delCfg = $controlConfig;
+    $delCfg['paths']['config'] = $delCfgDir;
+    $delCfg['storage'] = [
+        'tmpfs' => ['serviceRoot' => 'svc-del', 'preferMount' => ''],
+        'memorySweepSeconds' => 15,
+        'memoryHotInterval' => 1,
+    ];
+    $delServer = new \Streaming\Control\ControlServer(
+        'tcp://127.0.0.1:19997',
+        $store,
+        $engine,
+        $supervisor,
+        $context,
+        $delCfg,
+        static function (array $entries, bool $selfTest): array {
+            return ['applied' => true, 'mode' => 'access_filter', 'groups' => count($entries), 'site' => '/tmp/fake-del.caddy', 'rules' => [], 'backup' => ''];
+        },
+        null,
+    );
+    $delMemMount = $tmp . '/mem-del-mount';
+    $delMemDir = $delMemMount . '/svc-del/memdel';
+    @mkdir($delMemDir, 0700, true);
+    file_put_contents($delMemDir . '/seg.ts', 'mem');
+    $delDiskDir = $tmp . '/memdel-disk';
+    @mkdir($delDiskDir, 0700, true);
+    file_put_contents($delDiskDir . '/seg.ts', 'disk');
+    file_put_contents(
+        $tmp . '/tvlist/memdel.tvlist',
+        "#type transcode\n#id memdel\n#enabled false\n#inputs.0.url rtsp://127.0.0.1/memdel\n"
+        . "#outputs.0.name hlsmem\n#outputs.0.type hls\n#outputs.0.profile h264-360\n"
+        . "#outputs.0.storage.mode memory\n#outputs.0.storage.mount {$delMemMount}\n#outputs.0.storage.root {$delMemDir}\n"
+        . "#outputs.1.name hlsdisk\n#outputs.1.type hls\n#outputs.1.profile h264-360\n#outputs.1.path {$delDiskDir}\n"
+    );
+    $store->upsertChannel('memdel', 'transcode', 'memdel-digest', false, 'memdel');
+    $store->syncSources('memdel', [['url' => 'rtsp://127.0.0.1/memdel']]);
+    $delMemResp = $delServer->handle([
+        'request_id' => 'req-del-memory', 'actor' => 'test', 'action' => 'config.delete',
+        'payload' => ['channel' => 'memdel'],
+    ]);
+    $delPubJson = json_decode((string)@file_get_contents($delPublishFile), true);
+    $delMemArchived = (string)($delMemResp['data']['archived_to'] ?? '');
+    check(
+        ($delMemResp['ok'] ?? false) === true
+            && !is_dir($delMemDir) && !file_exists($delMemDir . '/seg.ts')
+            && is_file($delDiskDir . '/seg.ts')
+            && $store->listSources('memdel') === []
+            && (($delPubJson['entries'] ?? null) === [])
+            && (int)($delMemResp['data']['publish']['removed'] ?? 0) >= 1
+            && !is_file($tmp . '/tvlist/memdel.tvlist')
+            && $delMemArchived !== '' && is_file($delMemArchived),
+        '2026-12-24 delete clears source pool and memory output, keeps disk output, removes publish entry',
+        'code=' . (string)($delMemResp['code'] ?? '') . ' mem=' . (is_dir($delMemDir) ? 'left' : 'gone')
+            . ' disk=' . (is_file($delDiskDir . '/seg.ts') ? 'kept' : 'gone')
+            . ' sources=' . count($store->listSources('memdel'))
+    );
+    if ($delMemArchived !== '') {
+        @unlink($delMemArchived);
+    }
+    $store->pdo()->exec("DELETE FROM channels WHERE name = 'memdel'");
+
+    // 2026-12-24：频道名校验（中文/空格/开头短横线拒绝）与非法 tvlist 文件跳过、路径边界。
+    $badNameRaw = "#type transcode\n#enabled false\n#inputs.0.url rtsp://127.0.0.1/namecheck\n";
+    $badNameAllRejected = true;
+    foreach (['坏 频道', 'bad name', '-badname'] as $badIdx => $badName) {
+        $badNameResp = $server->handle([
+            'request_id' => 'req-bad-name-' . $badIdx, 'actor' => 'test', 'action' => 'config.save',
+            'payload' => ['channel' => $badName, 'raw' => $badNameRaw, 'if_digest' => ''],
+        ]);
+        if (($badNameResp['ok'] ?? true) !== false || ($badNameResp['code'] ?? '') !== 'channel.invalid'
+            || (int)($badNameResp['status'] ?? 0) !== 422) {
+            $badNameAllRejected = false;
+            break;
+        }
+    }
+    check($badNameAllRejected, '2026-12-24 config save rejects chinese/space/leading-hyphen channel names');
+
+    $invalidTvDir = $tmp . '/tvlist-invalid';
+    @mkdir($invalidTvDir, 0700, true);
+    foreach (['bad name', '坏文件', '-dash', str_repeat('a', 129)] as $invalidName) {
+        file_put_contents($invalidTvDir . '/' . $invalidName . '.tvlist', $badNameRaw);
+    }
+    file_put_contents($invalidTvDir . '/good-name.tvlist', $badNameRaw);
+    $nameFilesBase = array_map(
+        static fn (string $f): string => basename($f),
+        \Streaming\Kernel\ChannelName::tvlistFiles($invalidTvDir)
+    );
+    $badLoadRejected = false;
+    try {
+        (new \Streaming\Kernel\ConfigLoader())->loadFile($invalidTvDir . '/bad name.tvlist');
+    } catch (\Throwable $e) {
+        $badLoadRejected = str_contains($e->getMessage(), '频道文件名不合法');
+    }
+    check(
+        $nameFilesBase === ['good-name.tvlist'] && $badLoadRejected,
+        '2026-12-24 invalid tvlist filenames are skipped and rejected by loader',
+        implode(',', $nameFilesBase)
+    );
+    $nameStore = StateStore::open($tmp . '/name-skip.sqlite');
+    $nameEngine = new \Streaming\Kernel\ReconcileEngine(
+        store: $nameStore,
+        loader: new \Streaming\Kernel\ConfigLoader(),
+        planner: $planner,
+        preflight: new \Streaming\Kernel\PreflightRunner(),
+        supervisor: new \Streaming\Kernel\Supervisor($nameStore, new ProcessBackend($tmp . '/name-skip-logs', $tmp . '/name-skip-media')),
+        context: $context,
+        tvlistDir: $invalidTvDir,
+        skipPreflight: true,
+    );
+    $nameEngine->reconcileOnce(0);
+    check(
+        $nameStore->getChannel('bad name') === null && $nameStore->getChannel('坏文件') === null
+            && $nameStore->getChannel('good-name') !== null,
+        '2026-12-24 reconcile skips invalid tvlist files and keeps valid ones'
+    );
+    $planBadNameRejected = false;
+    try {
+        $engine->planRaw('../escape', "#type transcode\n", false);
+    } catch (\Throwable $e) {
+        $planBadNameRejected = str_contains($e->getMessage(), '频道名');
+    }
+    check($planBadNameRejected, '2026-12-24 planRaw rejects invalid channel name path');
+    $spawnBadNameRejected = false;
+    if (DIRECTORY_SEPARATOR === '/') {
+        try {
+            $backend->spawn(new ProcessSpec(role: 'main', binary: '/bin/true', argv: ['/bin/true']), '../escape');
+        } catch (\Throwable $e) {
+            $spawnBadNameRejected = str_contains($e->getMessage(), '频道名不合法');
+        }
+    } else {
+        $spawnBadNameRejected = true;
+    }
+    check($spawnBadNameRejected, '2026-12-24 process backend rejects invalid channel name for log directory');
+
     $healthDir = $tmp . '/hls';
     @mkdir($healthDir, 0700, true);
     file_put_contents($healthDir . '/playlist.m3u8', "#EXTM3U\n");
@@ -3236,7 +3577,7 @@ TV;
         $fPortBad = $e->getMessage();
     }
     check(str_contains($fPortBad, '1024-65535'), 'w90 dedicated port outside 1024-65535 rejected');
-    // 旧 dedicated-port 入口保留，且端口冲突被拒绝。
+    // 独立端口发布已取消：手动创建/保存 dedicated-port 明确拒绝（422 publish.deprecated）。
     $fOldDed = $cReq('publish.save', ['channel' => 'pubd', 'output' => '', 'kind' => 'HLS', 'mode' => 'dedicated-port', 'port' => 18105, 'access' => 'public']);
     $fOldDedEntry = $cReq('publish.settings', []);
     $fDigestNow = (string)($fOldDedEntry['data']['digest'] ?? '');
@@ -3245,10 +3586,10 @@ TV;
     $fPortMgmt = $cReq('publish.settings.save', ['defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'port' => 18100, 'if_digest' => $fDigestNow]);
     $fPortLow = $cReq('publish.settings.save', ['defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'port' => 80, 'if_digest' => $fDigestNow]);
     check(
-        ($fOldDed['ok'] ?? false) === true && (string)($fLegendState['mode'] ?? '') === 'dedicated-port' && (int)($fLegendState['port'] ?? 0) === 18105
-            && ($fPortConflict['status'] ?? 0) === 409
-            && ($fPortMgmt['status'] ?? 0) === 422 && ($fPortLow['status'] ?? 0) === 422,
-        'w90 legacy dedicated-port entry preserved and publish.port conflicts rejected',
+        ($fOldDed['ok'] ?? true) === false && ($fOldDed['code'] ?? '') === 'publish.deprecated' && ($fOldDed['status'] ?? 0) === 422
+            && ($fPortConflict['ok'] ?? false) === true && !array_key_exists('port', (array)($fPortConflict['data']['settings'] ?? []))
+            && ($fPortMgmt['ok'] ?? false) === true && ($fPortLow['ok'] ?? false) === true,
+        'w90 dedicated-port save rejected and publish.port removed/ignored',
         json_encode([
             'oldDed' => ['ok' => $fOldDed['ok'] ?? null, 'code' => $fOldDed['code'] ?? null, 'message' => $fOldDed['message'] ?? null, 'id' => $fOldDed['data']['entry']['id'] ?? null],
             'legend' => array_intersect_key((array)($fLegendState ?? []), ['id' => 1, 'mode' => 1, 'port' => 1]),
@@ -3260,10 +3601,10 @@ TV;
     $fPortSave = $cReq('publish.settings.save', ['defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'port' => 18101, 'if_digest' => $fDigestNow]);
     $fPortGet = $cReq('publish.settings', []);
     check(
-        ($fPortSave['ok'] ?? false) === true && (int)($fPortSave['data']['settings']['port'] ?? 0) === 18101
+        ($fPortSave['ok'] ?? false) === true && !array_key_exists('port', (array)($fPortSave['data']['settings'] ?? []))
             && ($fPortGet['data']['published'] ?? false) === true
-            && (int)($fPortGet['data']['mappingState']['stream_port'] ?? 0) === 18101,
-        'w90 publish.port saved, applied and exposed in mapping state',
+            && (int)($fPortGet['data']['mappingState']['stream_port'] ?? -1) === 0,
+        'w90 publish.port removed from settings and mapping state',
         json_encode(['save' => ['ok' => $fPortSave['ok'] ?? null, 'code' => $fPortSave['code'] ?? null, 'message' => $fPortSave['message'] ?? null], 'settings' => $fPortGet['data']['settings'] ?? null, 'mapping' => $fPortGet['data']['mappingState'] ?? [], 'published' => $fPortGet['data']['published'] ?? null], JSON_UNESCAPED_UNICODE)
     );
     $fReg = new \Streaming\Kernel\PublishRegistry($cTmp . '/config/publish.json');
@@ -3282,7 +3623,9 @@ TV;
             && str_contains($fPageUnpublished, '已保存，应用并发布后生效')
             && str_contains($fPageUnpublished, '未发布 404 属预期')
             && str_contains($fPagePublished, '已应用并发布')
-            && str_contains($fPagePublished, '专用流端口：18101'),
+            && str_contains($fPagePublished, '管理端口：HTTP 18100 / HTTPS 18443')
+            && !str_contains($fPagePublished, '专用流端口')
+            && !str_contains($fPagePublished, 'id="pub-port"'),
         'w90 publish status hints unified across settings card/API'
     );
     $fAppJsW90 = (string)file_get_contents($root . '/public/assets/app.js');
@@ -3293,7 +3636,7 @@ TV;
     $fViewSrcW90 = (string)file_get_contents($root . '/src/Http/View.php');
     check(
         str_contains($fViewSrcW90, '跟随服务访问的内存输出留空时自动派生默认配额')
-            && str_contains($fViewSrcW90, '未发布时 404 属预期，应用并发布后生效'),
+            && str_contains($fViewSrcW90, '重试发布') && str_contains($fViewSrcW90, 'wiz-publish-policy'),
         'w90 view hints derived quota and publish state'
     );
     // 访问策略沿用：新映射入口默认 intranet，同频道同目录旧 entry 沿用其 access/allow/deny。
@@ -3511,7 +3854,7 @@ TV;
         'tasks' => [],
     ], $viewCtx);
     check(
-        str_contains($idDetailHtml, '频道 ID') && str_contains($idDetailHtml, '/live/mychid/')
+        str_contains($idDetailHtml, '频道 ID') && str_contains($idDetailHtml, '#mychid')
             && str_contains($idDetailHtml, 'data-copy="mychid"'),
         't431 channel detail shows id and publish url'
     );
@@ -3564,6 +3907,40 @@ TV;
             && !in_array('-hide_banner', $t477SpecInherit->argv, true)
             && $t477SpecInherit->logLevel === 'info' && $t477SpecInherit->logFull === true,
         't477 inherit uses global info + full output'
+    );
+    // 2026-12-24：升级后 runtime.json 可能仍是 0.6.x 默认 warning；完整输出开启时至少按 info 记录，
+    // 避免 ffmpeg 只写少量告警（旧实测约百字节）导致“下载完整日志”内容过少。
+    $t477WarnCtx = new \Streaming\Contract\RuntimeContext(
+        root: $root, paths: $t477Paths, ffmpeg: PHP_BINARY, ffprobe: PHP_BINARY,
+        capabilities: null, logFfmpegLevel: 'warning', logFfmpegFull: true,
+    );
+    $t477WarnSpec = $planner->plan($t477CfgInherit, $t477WarnCtx)->processes[0];
+    $t477WarnAt = array_search('-loglevel', $t477WarnSpec->argv, true);
+    check(
+        $t477WarnAt !== false && $t477WarnSpec->argv[$t477WarnAt + 1] === 'info'
+            && !in_array('-hide_banner', $t477WarnSpec->argv, true)
+            && $t477WarnSpec->logLevel === 'info' && $t477WarnSpec->logFull === true,
+        '2026-12-24 full output raises legacy warning to info'
+    );
+    $t477WarnNoFullCtx = new \Streaming\Contract\RuntimeContext(
+        root: $root, paths: $t477Paths, ffmpeg: PHP_BINARY, ffprobe: PHP_BINARY,
+        capabilities: null, logFfmpegLevel: 'warning', logFfmpegFull: false,
+    );
+    $t477WarnNoFullSpec = $planner->plan($t477CfgInherit, $t477WarnNoFullCtx)->processes[0];
+    $t477WarnNoFullAt = array_search('-loglevel', $t477WarnNoFullSpec->argv, true);
+    check(
+        $t477WarnNoFullAt !== false && $t477WarnNoFullSpec->argv[$t477WarnNoFullAt + 1] === 'warning'
+            && in_array('-hide_banner', $t477WarnNoFullSpec->argv, true)
+            && $t477WarnNoFullSpec->logLevel === 'warning' && $t477WarnNoFullSpec->logFull === false,
+        '2026-12-24 full output off keeps explicit warning level'
+    );
+    $t477CfgWarn = $loader->loadString($t477Raw . "#log.ffmpegLevel warning\n", 't477log', '');
+    $t477CfgWarnSpec = $planner->plan($t477CfgWarn, $t477InfoCtx)->processes[0];
+    $t477CfgWarnAt = array_search('-loglevel', $t477CfgWarnSpec->argv, true);
+    check(
+        $t477CfgWarnAt !== false && $t477CfgWarnSpec->argv[$t477CfgWarnAt + 1] === 'info'
+            && $t477CfgWarnSpec->logLevel === 'info' && $t477CfgWarnSpec->logFull === true,
+        '2026-12-24 channel warning is raised to info while full output is on'
     );
     $t477At2 = array_search('-loglevel', $t477SpecOverride->argv, true);
     check(
@@ -4581,18 +4958,75 @@ TV;
     check(!\Streaming\Kernel\PublishFragment::withinRoot($tmp . '/outside', $tmp . '/caddy/map-media'), 't445 target outside media root rejected');
     @mkdir($tmp . '/outside', 0700, true);
     $linkCreated = @symlink($tmp . '/outside', $tmp . '/caddy/map-media/link');
-    check(!$linkCreated || \Streaming\Kernel\PublishFragment::containsSymlink($tmp . '/caddy/map-media'), 't445 symlink in output dir detected');
-    check(!$linkCreated || !\Streaming\Kernel\PublishFragment::withinRoot($tmp . '/caddy/map-media/link', $tmp . '/caddy/map-media'), 't445 symlink escape rejected');
+    check($linkCreated && \Streaming\Kernel\PublishFragment::containsSymlink($tmp . '/caddy/map-media'), 't445 symlink in output dir detected');
+    check($linkCreated && !\Streaming\Kernel\PublishFragment::withinRoot($tmp . '/caddy/map-media/link', $tmp . '/caddy/map-media'), 't445 symlink escape rejected');
     // T4-35：单码率兼容别名（master.m3u8 -> playlist.m3u8）在输出目录内，不应被当作越权链接拒绝。
     $aliasDir = $tmp . '/caddy/alias-media';
     @mkdir($aliasDir, 0700, true);
     file_put_contents($aliasDir . '/playlist.m3u8', "#EXTM3U\n");
     $aliasLink = @symlink('playlist.m3u8', $aliasDir . '/master.m3u8');
-    check(!$aliasLink || !\Streaming\Kernel\PublishFragment::containsSymlink($aliasDir), 't435 master.m3u8 alias accepted in publish dir');
+    check($aliasLink && !\Streaming\Kernel\PublishFragment::containsSymlink($aliasDir), 't435 master.m3u8 alias accepted in publish dir');
     $danglingDir = $tmp . '/caddy/dangling-media';
     @mkdir($danglingDir, 0700, true);
-    $danglingLink = @symlink('missing.m3u8', $danglingDir . '/master.m3u8');
-    check(!$danglingLink || \Streaming\Kernel\PublishFragment::containsSymlink($danglingDir), 't435 dangling alias rejected');
+    $danglingLink = @symlink('playlist.m3u8', $danglingDir . '/master.m3u8');
+    check($danglingLink && !\Streaming\Kernel\PublishFragment::containsSymlink($danglingDir), 't435 dangling same-dir alias accepted');
+    // 2026-12-28：兼容别名只允许单段相对文件名；以下越界/多段/反斜杠/中间链接/自指全部拒绝。
+    $aliasOutside = $tmp . '/caddy/alias-outside';
+    @mkdir($aliasOutside, 0700, true);
+    file_put_contents($aliasOutside . '/real.txt', 'secret');
+    $escapeCases = [
+        'relative-outside' => static fn (string $dir): bool => @symlink('../alias-outside/real.txt', $dir . '/foo.m3u8'),
+        'absolute-outside' => static fn (string $dir): bool => @symlink($aliasOutside . '/real.txt', $dir . '/foo.m3u8'),
+        'directory-outside' => static fn (string $dir): bool => @symlink('../alias-outside', $dir . '/bar'),
+        'dangling-escape' => static fn (string $dir): bool => @symlink('../alias-outside/missing.m3u8', $dir . '/foo.m3u8'),
+        'windows-drive-relative' => static fn (string $dir): bool => @symlink('C:x', $dir . '/foo.m3u8'),
+    ];
+    foreach ($escapeCases as $escapeName => $makeLink) {
+        $escapeDir = $tmp . '/caddy/escape-' . $escapeName;
+        @mkdir($escapeDir, 0700, true);
+        $escapeLink = $makeLink($escapeDir);
+        check($escapeLink && \Streaming\Kernel\PublishFragment::containsSymlink($escapeDir), 't435 escaping symlink rejected: ' . $escapeName);
+    }
+    // QA 绕过：反斜杠目录名 + ..；中间 symlink + ..；a\b/.. 指向目录自身；目标随后创建仍拒绝。
+    $bsDir = $tmp . '/caddy/escape-backslash';
+    @mkdir($bsDir . '/a\\b', 0700, true);
+    $bsLink = @symlink('a\\b/../../outside/missing.m3u8', $bsDir . '/master.m3u8');
+    $bsBefore = \Streaming\Kernel\PublishFragment::containsSymlink($bsDir);
+    @mkdir($tmp . '/caddy/outside', 0700, true);
+    file_put_contents($tmp . '/caddy/outside/missing.m3u8', 'LEAK');
+    $bsAfter = \Streaming\Kernel\PublishFragment::containsSymlink($bsDir);
+    check($bsLink && $bsBefore && $bsAfter, 't435 backslash+dotdot dangling escape rejected before and after target creation');
+    $midDir = $tmp . '/caddy/escape-mid';
+    @mkdir($midDir, 0700, true);
+    $midLink = @symlink($aliasOutside, $midDir . '/mid');
+    $midAlias = @symlink('mid/../outside/later2.txt', $midDir . '/master.m3u8');
+    $midBefore = \Streaming\Kernel\PublishFragment::containsSymlink($midDir);
+    @unlink($midDir . '/mid');
+    $midAfterRemove = \Streaming\Kernel\PublishFragment::containsSymlink($midDir);
+    @mkdir($tmp . '/caddy/outside', 0700, true);
+    file_put_contents($tmp . '/caddy/outside/later2.txt', 'LEAK2');
+    $midAfter = \Streaming\Kernel\PublishFragment::containsSymlink($midDir);
+    check($midLink && $midAlias && $midBefore && $midAfterRemove && $midAfter, 't435 intermediate symlink with dotdot dangling escape rejected');
+    $selfDir = $tmp . '/caddy/escape-self-dir';
+    @mkdir($selfDir . '/a\\b', 0700, true);
+    $selfDirLink = @symlink('a\\b/..', $selfDir . '/master.m3u8');
+    check($selfDirLink && \Streaming\Kernel\PublishFragment::containsSymlink($selfDir), 't435 alias pointing to output directory itself rejected');
+    $selfLinkDir = $tmp . '/caddy/escape-self-link';
+    @mkdir($selfLinkDir, 0700, true);
+    $selfLink = @symlink('master.m3u8', $selfLinkDir . '/master.m3u8');
+    check($selfLink && \Streaming\Kernel\PublishFragment::containsSymlink($selfLinkDir), 't435 self-referencing alias rejected');
+    $lateDir = $tmp . '/caddy/escape-late';
+    @mkdir($lateDir, 0700, true);
+    $lateLink = @symlink('../alias-outside/late.txt', $lateDir . '/foo.m3u8');
+    $lateBefore = \Streaming\Kernel\PublishFragment::containsSymlink($lateDir);
+    file_put_contents($aliasOutside . '/late.txt', 'LEAK3');
+    $lateAfter = \Streaming\Kernel\PublishFragment::containsSymlink($lateDir);
+    check($lateLink && $lateBefore && $lateAfter, 't435 dangling escape still rejected after target appears');
+    $chainDir = $tmp . '/caddy/escape-chain';
+    @mkdir($chainDir, 0700, true);
+    $chainA = @symlink('b.m3u8', $chainDir . '/master.m3u8');
+    $chainB = @symlink('../alias-outside/real.txt', $chainDir . '/b.m3u8');
+    check($chainA && $chainB && \Streaming\Kernel\PublishFragment::containsSymlink($chainDir), 't435 symlink chain escaping output dir rejected');
 
     $probeUrl = '';
     $captureProbeHttp = static function (string $url) use (&$probeUrl): array {
@@ -5853,7 +6287,7 @@ TV;
         $idDetail = httpRequest('GET', $httpBase . '/admin/channels/mych', [], null, $jar);
         check(
             $idDetail['status'] === 200 && str_contains($idDetail['body'], '频道 ID')
-                && str_contains($idDetail['body'], '/live/mychid/') && str_contains($idDetail['body'], '#mychid'),
+                && str_contains($idDetail['body'], '#mychid') && str_contains($idDetail['body'], '发布'),
             't431 http detail shows id and publish url',
             'status=' . $idDetail['status']
         );
@@ -5914,9 +6348,9 @@ TV;
         $quickRaw = (string)@file_get_contents($httpRoot . '/config/tvlist/quick1.tvlist');
         check(
             str_contains($quickRaw, '#description 快速创建测试') && str_contains($quickRaw, '#outputs.0.type hls')
-                && str_contains($quickRaw, '#outputs.0.profile h264-360') && str_contains($quickRaw, '#outputs.0.segment 2')
+                && str_contains($quickRaw, '#outputs.0.profile h264-360') && str_contains($quickRaw, '#outputs.0.segment 10')
                 && str_contains($quickRaw, '#outputs.0.list 6') && str_contains($quickRaw, '#hls.initTime 1s')
-                && str_contains($quickRaw, '#enabled false') && !str_contains($quickRaw, '#publish')
+                && str_contains($quickRaw, '#enabled true') && !str_contains($quickRaw, '#publish')
                 && !str_contains($quickRaw, '#preview.enabled true'),
             'w74 http quick create writes standard tvlist with defaults',
             $quickRaw
@@ -6071,7 +6505,7 @@ TV;
                 && str_contains($afterPatchRaw, '#inputs.0.url rtmp://127.0.0.1/live/q2')
                 && str_contains($afterPatchRaw, '#outputs.0.profile h264-720')
                 && str_contains($afterPatchRaw, '#description 新描述')
-                && str_contains($afterPatchRaw, '#outputs.0.segment 2') && str_contains($afterPatchRaw, '#hls.initTime 1s')
+                && str_contains($afterPatchRaw, '#outputs.0.segment 10') && str_contains($afterPatchRaw, '#hls.initTime 1s')
                 && substr_count($afterPatchRaw, '#description ') === 1,
             'w74 http basic patch url/profile keeps other lines',
             'status=' . $patchUrl['status'] . ' body=' . substr($patchUrl['body'], 0, 200)
@@ -6121,6 +6555,12 @@ TV;
         }
 
         // T4-77 HTTP：运行输出接口（真实请求，断言 JSON 可解析且无 PHP 警告）。
+        $badRouteResp = httpRequest('GET', $httpBase . '/api/v1/channels/bad%20name', $apiHeaders);
+        check(
+            $badRouteResp['status'] === 422 && !httpBodyLeaksInternal($badRouteResp['body']),
+            '2026-12-24 http channel route rejects invalid name',
+            'status=' . $badRouteResp['status']
+        );
         $t477HttpStore = StateStore::open($httpRoot . '/var/state/transcoder.sqlite');
         $t477HttpStore->upsertChannel('runch', 'transcode', 'runch-digest', true);
         $t477HttpStore->setDesiredState('runch', 'on');
@@ -6292,6 +6732,44 @@ TV;
         );
         $t477MissingDl = httpRequest('GET', $httpBase . '/api/v1/channels/runch/runs/' . $t477MissingRun . '/log?download=1', $apiHeaders);
         check($t477MissingDl['status'] === 404 && !httpBodyLeaksInternal($t477MissingDl['body']), 't477 http missing log download 404');
+        // 2026-12-24：故障快照的“下载完整日志”必须返回原日志全文（不是首尾快照，也不截断）。
+        // 使用独立任务，避免改变 runch 的“最新运行”断言。
+        $t477HttpStore->upsertTask('incdl:main', 'incdl', 'main', 'on', 'incdl-hash');
+        $t477IncidentLogDir = $httpRoot . '/var/log/instances/incdl';
+        @mkdir($t477IncidentLogDir, 0700, true);
+        $t477IncidentLog = $t477IncidentLogDir . '/main.incident.log';
+        $t477IncidentContent = '';
+        for ($t477I = 0; $t477I < 2000; $t477I++) {
+            $t477IncidentContent .= 'incident line ' . $t477I . ' ' . str_repeat('x', 60) . "\n";
+        }
+        file_put_contents($t477IncidentLog, $t477IncidentContent);
+        $t477IncidentRun = $t477HttpStore->startRun('incdl:main', 1, 5009, 5009, 0, 'boot', 'h9', $t477IncidentLog, [], 'info', true);
+        $t477HttpStore->finishRun($t477IncidentRun, 'EXITED', 1, null);
+        $t477IncidentId = (new \Streaming\Kernel\IncidentRecorder($t477HttpStore))->capture('incdl', ['id' => 'incdl:main'], 'task.exited', 1, null);
+        $t477IncidentDl = httpRequest('GET', $httpBase . '/api/v1/incidents/' . $t477IncidentId . '/download', $apiHeaders);
+        check(
+            $t477IncidentDl['status'] === 200 && $t477IncidentDl['body'] === $t477IncidentContent
+                && strlen($t477IncidentDl['body']) > 65536
+                && str_contains((string)($t477IncidentDl['headers']['content-disposition'] ?? ''), 'attachment'),
+            '2026-12-24 http incident download returns full log (not snapshot)',
+            'status=' . $t477IncidentDl['status'] . ' len=' . strlen($t477IncidentDl['body'])
+                . ' want=' . strlen($t477IncidentContent)
+        );
+        // 2026-12-24：运行输出下载同样必须返回 158,890 字节原日志全文（不只覆盖 incident 路径）。
+        $t477RunDlDir = $httpRoot . '/var/log/instances/rundl';
+        @mkdir($t477RunDlDir, 0700, true);
+        $t477RunDlLog = $t477RunDlDir . '/main.big.log';
+        file_put_contents($t477RunDlLog, $t477IncidentContent);
+        $t477HttpStore->upsertTask('rundl:main', 'rundl', 'main', 'on', 'rundl-hash');
+        $t477RunDlId = $t477HttpStore->startRun('rundl:main', 1, 5010, 5010, 0, 'boot', 'h10', $t477RunDlLog, [], 'info', true);
+        $t477RunDlResp = httpRequest('GET', $httpBase . '/api/v1/channels/rundl/runs/' . $t477RunDlId . '/log?download=1', $apiHeaders);
+        check(
+            $t477RunDlResp['status'] === 200 && $t477RunDlResp['body'] === $t477IncidentContent
+                && strlen($t477RunDlResp['body']) === 158890
+                && str_contains((string)($t477RunDlResp['headers']['content-disposition'] ?? ''), 'attachment'),
+            '2026-12-24 http run log download returns full 158890-byte file',
+            'status=' . $t477RunDlResp['status'] . ' len=' . strlen($t477RunDlResp['body'])
+        );
         foreach (['offset=-1' => 400, 'limit=abc' => 400, 'limit=0' => 400, 'limit=99999999' => 400] as $t477Query => $t477Code) {
             $t477BadResp = httpRequest('GET', $httpBase . '/api/v1/channels/runch/runs/' . $t477PlainRun . '/log?' . $t477Query, $apiHeaders);
             check($t477BadResp['status'] === $t477Code && !httpBodyLeaksInternal($t477BadResp['body']), 't477 http bad log param 400 ' . $t477Query);
@@ -6844,7 +7322,8 @@ TV;
     $envSh = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/check-env.sh');
     check(
         str_contains($siteSh, 'live-recorder|recorder) PORT=18300')
-            && str_contains($envSh, 'live-recorder|recorder) PORT_BASE=18300'),
+            && str_contains($envSh, 'live-recorder|recorder)')
+            && str_contains($envSh, 'PORT_BASE=18300'),
         'w41 site and check-env know recorder port range'
     );
     $verifySh = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/verify.sh');
@@ -6856,6 +7335,110 @@ TV;
     check(str_contains($verifySh, 'bin/tvarec'), 'verify CLI candidates include tvarec');
     $initDirsSh = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/init-dirs.sh');
     check(str_contains($initDirsSh, 'var/recordings'), 'init-dirs creates var/recordings for recorder');
+
+    // W115：frampp PHP CLI（frankenphp php-cli）register_argc_argv=Off，`php -r` 里没有 $argv；
+    // 安装/验收/升级脚本的 SQLite 与端口探针改用环境变量传参，显式端口段优先，dry-run 不得报安装成功。
+    check(
+        !preg_match('/\$argv\s*\[/', $envSh) && str_contains($envSh, 'TVA_PROBE_DB'),
+        'w115 check-env sqlite probe uses env not $argv'
+    );
+    check(
+        str_contains($envSh, 'PORT_BASE_SET=1') && str_contains($envSh, 'PORT_END_SET=1')
+            && str_contains($envSh, '[ "$PORT_BASE_SET" -eq 1 ] || PORT_BASE=18100')
+            && str_contains($envSh, '[ "$PORT_END_SET" -eq 1 ] || PORT_END=18199'),
+        'w115 check-env honors explicit port range'
+    );
+    check(
+        !preg_match('/\$argv\s*\[/', $verifySh) && str_contains($verifySh, 'TVA_PROBE_DB')
+            && str_contains($verifySh, 'TVA_PROBE_PORT'),
+        'w115 verify sqlite/port probes use env not $argv'
+    );
+    check(
+        !preg_match('/\$argv\s*\[/', $upgradeSh) && str_contains($upgradeSh, 'TVA_PROBE_DB')
+            && str_contains($upgradeSh, 'TVA_PROBE_DST'),
+        'w115 upgrade backup/integrity probes use env not $argv'
+    );
+    check(
+        str_contains($installSh, '[DRY-RUN]') && str_contains($installSh, '试运行结束（--dry-run）')
+            && strpos($installSh, 'if [ "$DRY" -eq 1 ]; then')
+                < strpos($installSh, 'echo "安装完成：PASS，FAIL=0"'),
+        'w115 install dry-run does not claim installation success'
+    );
+    if (DIRECTORY_SEPARATOR === '/') {
+        // 真实执行 check-env / verify：用 php-cli 包装器（frankenphp 需 php-cli 子命令）验证探针。
+        $w115Php = phpCliBinary();
+        $w115Wrap = $tmp . '/w115-php';
+        if (preg_match('/^php(\d+(\.\d+)*)?$/', strtolower(basename($w115Php))) === 1) {
+            file_put_contents($w115Wrap, "#!/bin/sh\nexec '" . $w115Php . "' \"\$@\"\n");
+        } else {
+            file_put_contents($w115Wrap, "#!/bin/sh\nexec '" . $w115Php . "' php-cli \"\$@\"\n");
+        }
+        chmod($w115Wrap, 0755);
+        $w115Bin = $tmp . '/w115-bin';
+        @mkdir($w115Bin, 0700, true);
+        file_put_contents($w115Bin . '/ss', "#!/bin/sh\nexit 0\n");
+        chmod($w115Bin . '/ss', 0755);
+        $w115EnvOut = [];
+        @exec('env PATH=' . escapeshellarg($w115Bin . ':' . (string)getenv('PATH'))
+            . ' bash ' . escapeshellarg(dirname(__DIR__, 2) . '/shared/install/check-env.sh')
+            . ' --subsystem live-transcoder --php ' . escapeshellarg($w115Wrap)
+            . ' --port-base 18700 --port-end 18799 --json 2>/dev/null', $w115EnvOut, $w115EnvRc);
+        $w115EnvJson = json_decode(implode("\n", $w115EnvOut), true);
+        $w115EnvRes = [];
+        foreach ((array)($w115EnvJson['results'] ?? []) as $w115Row) {
+            $w115EnvRes[(string)($w115Row['key'] ?? '')] = $w115Row;
+        }
+        check(
+            ($w115EnvRes['sqlite']['level'] ?? '') === 'PASS',
+            'w115 check-env sqlite probe passes with php-cli',
+            implode(' ', $w115EnvOut)
+        );
+        check(
+            ($w115EnvRes['ports']['level'] ?? '') === 'PASS'
+                && str_contains((string)($w115EnvRes['ports']['message'] ?? ''), '18700-18799'),
+            'w115 check-env explicit port range takes effect',
+            implode(' ', $w115EnvOut)
+        );
+        $w115Prefix = $tmp . '/w115prefix';
+        @mkdir($w115Prefix . '/var/state', 0700, true);
+        @mkdir($w115Prefix . '/var/log', 0700, true);
+        @mkdir($w115Prefix . '/bin', 0700, true);
+        file_put_contents($w115Prefix . '/bin/tvatask', "<?php\necho \"用法: tvatask <command>\\n\";\n");
+        chmod($w115Prefix . '/bin/tvatask', 0755);
+        $w115Port = freePort();
+        $w115VerifyOut = [];
+        @exec('env TVA_PHP=' . escapeshellarg($w115Wrap)
+            . ' bash ' . escapeshellarg(dirname(__DIR__, 2) . '/shared/install/verify.sh')
+            . ' --subsystem live-transcoder --prefix ' . escapeshellarg($w115Prefix)
+            . ' --port ' . $w115Port . ' --php ' . escapeshellarg($w115Wrap)
+            . ' --json 2>/dev/null', $w115VerifyOut, $w115VerifyRc);
+        $w115VerifyJson = json_decode(implode("\n", $w115VerifyOut), true);
+        $w115VerifyRes = [];
+        foreach ((array)($w115VerifyJson['results'] ?? []) as $w115Row) {
+            $w115VerifyRes[(string)($w115Row['key'] ?? '')] = $w115Row;
+        }
+        check(
+            ($w115VerifyRes['sqlite']['level'] ?? '') === 'PASS'
+                && ($w115VerifyRes['port']['level'] ?? '') === 'PASS',
+            'w115 verify sqlite/port probes pass with php-cli',
+            implode(' ', $w115VerifyOut)
+        );
+        // 真实执行 install.sh --dry-run：不写前缀、不报“安装完成：PASS”。
+        $w115DryPrefix = $tmp . '/w115-dry';
+        $w115DryOut = [];
+        @exec('env -u FRAMPP_HOME -u TVA_PHP bash '
+            . escapeshellarg(dirname(__DIR__, 2) . '/shared/install/install.sh')
+            . ' --dry-run --subsystem live-transcoder --prefix ' . escapeshellarg($w115DryPrefix)
+            . ' --no-site --supervisor none 2>&1', $w115DryOut, $w115DryRc);
+        $w115DryText = implode("\n", $w115DryOut);
+        check(
+            $w115DryRc === 0 && str_contains($w115DryText, '试运行')
+                && !str_contains($w115DryText, '安装完成：PASS')
+                && !is_dir($w115DryPrefix),
+            'w115 install --dry-run reports no verification and writes nothing',
+            $w115DryText
+        );
+    }
 
     // W45：upgrade.sh 支持多子系统（状态库 / 配置目录与扩展名 / 未知子系统不默认 transcoder）。
     $upgradeSh2 = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/upgrade.sh');
@@ -7123,7 +7706,7 @@ TV;
         !str_contains($w58Published, 'data-action="publish-publish"') && str_contains($w58Published, 'data-action="publish-edit"'),
         'w58 published entries show edit not publish'
     );
-    check(str_contains($w58View, '需在「服务访问」发布后生效'), 'w58 channel page hints publish step');
+    check(str_contains($w58View, '重试发布') && str_contains($w58View, 'wiz-publish-policy'), 'w58 channel page hints auto publish/retry');
     $w58Install = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/build-package.sh');
     check(
         str_contains($w58Install, '/live/<频道ID>/') && str_contains($w58Install, '默认不会自动发布'),
@@ -8760,6 +9343,21 @@ TV;
             && !str_contains($w74QuickHtml, 'wizard-pane'),
         'w74 quick config is default new-channel page (5 fields)'
     );
+    // 2026-12-24：描述紧跟频道名（整行）→ 频道 ID → 输入地址 → 编码配置；频道名下方有规则提示。
+    $quickNamePos = strpos($w74QuickHtml, 'id="new-channel-name"');
+    $quickDescPos = strpos($w74QuickHtml, 'id="new-channel-desc"');
+    $quickIdPos = strpos($w74QuickHtml, 'id="new-channel-id"');
+    $quickUrlPos = strpos($w74QuickHtml, 'id="new-channel-url"');
+    $quickProfilePos = strpos($w74QuickHtml, 'id="new-channel-profile"');
+    check(
+        $quickNamePos !== false && $quickDescPos !== false && $quickIdPos !== false
+            && $quickUrlPos !== false && $quickProfilePos !== false
+            && $quickNamePos < $quickDescPos && $quickDescPos < $quickIdPos
+            && $quickIdPos < $quickUrlPos && $quickUrlPos < $quickProfilePos
+            && str_contains($w74QuickHtml, 'class="field full"><label for="new-channel-desc">')
+            && str_contains($w74QuickHtml, '不支持中文和空格'),
+        '2026-12-24 quick form order name -> description -> id -> url -> profile with name hint'
+    );
     $w74AdvHtml = \Streaming\Http\View::newChannel($w74Ctx + [
         'advanced' => true,
         'prefill' => ['name' => 'abc', 'channel_id' => 'abc1', 'url' => 'rtsp://10.0.0.1/x', 'profile' => 'h264-360', 'description' => '预填描述'],
@@ -8767,8 +9365,19 @@ TV;
     check(
         str_contains($w74AdvHtml, 'wizard-pane') && str_contains($w74AdvHtml, 'value="abc"')
             && str_contains($w74AdvHtml, 'value="abc1"') && str_contains($w74AdvHtml, 'rtsp://10.0.0.1/x')
-            && str_contains($w74AdvHtml, '预填描述') && str_contains($w74AdvHtml, '#description 预填描述'),
+            && str_contains($w74AdvHtml, '预填描述') && str_contains($w74AdvHtml, '#description 预填描述')
+            && str_contains($w74AdvHtml, '"segment":"10"'),
         'w74 advanced config prefilled from quick 5 fields'
+    );
+    $advNamePos = strpos($w74AdvHtml, 'id="new-channel-name"');
+    $advDescPos = strpos($w74AdvHtml, 'id="wiz-desc"');
+    $advIdPos = strpos($w74AdvHtml, 'id="new-channel-id"');
+    check(
+        $advNamePos !== false && $advDescPos !== false && $advIdPos !== false
+            && $advNamePos < $advDescPos && $advDescPos < $advIdPos
+            && str_contains($w74AdvHtml, 'class="field full"><label for="wiz-desc">')
+            && str_contains($w74AdvHtml, '不支持中文和空格'),
+        '2026-12-24 advanced form description follows name and shows name rule'
     );
     $w74ListHtml = \Streaming\Http\View::channels(['channels' => [[
         'name' => 'demo', 'channel_id' => 'demo1', 'type' => 'transcode', 'desired' => 'on', 'observed' => 'RUNNING',
@@ -8817,6 +9426,15 @@ TV;
             && str_contains($w74DetailHtml, 'rtsp://10.0.0.1/x') && str_contains($w74DetailHtml, 'h264-360'),
         'w74 detail basic view blocks and advanced info entry'
     );
+    $detailDescPos = strpos($w74DetailHtml, '<div class="detail-desc">频道描述</div>');
+    $detailMetaPos = strpos($w74DetailHtml, '<div class="detail-meta">');
+    check(
+        $detailDescPos !== false && $detailMetaPos !== false && $detailDescPos < $detailMetaPos
+            && !str_contains($w74DetailHtml, '<span>描述 <b>'),
+        '2026-12-24 detail shows description under channel name, not in meta row'
+    );
+    $w74NoDescHtml = \Streaming\Http\View::channelDetail(array_merge($w74DetailData, ['description' => '']), $w74Ctx);
+    check(!str_contains($w74NoDescHtml, 'detail-desc'), '2026-12-24 detail omits empty description block');
     check(
         str_contains($w74DetailHtml, 'data-action="svc-history-next"') && str_contains($w74DetailHtml, '查看事件')
             && str_contains($w74DetailHtml, '/channels/demo?tab=events')
@@ -8825,9 +9443,92 @@ TV;
         'w75 detail history links events/next page and mode-aware edit links'
     );
     check(
-        str_contains($w74ListHtml, 'class="btn btn-sm simple-only" href="/channels/demo?tab=config">编辑</a>')
-            && str_contains($w74ListHtml, 'class="btn btn-sm adv-only" href="/channels/demo/edit">编辑</a>'),
-        'w75 channel list edit link follows mode'
+        !str_contains($w74ListHtml, 'href="/channels/demo?tab=config">编辑</a>')
+            && !str_contains($w74ListHtml, 'href="/channels/demo/edit">编辑</a>')
+            && str_contains($w74ListHtml, 'href="/channels/demo">详情</a>')
+            && str_contains($w74DetailHtml, 'class="btn btn-danger" data-action="config-delete" data-channel="demo"'),
+        'w75 list has no edit; edit and delete are on detail'
+    );
+    // 2026-12-24：列表行操作最多 3 个，重试出现时不显示重启，详情始终可见；简单/高级模式详情头部都有删除。
+    $opsBase = [
+        'name' => 'opsrow', 'channel_id' => 'ops1', 'type' => 'transcode', 'enabled' => true, 'digest' => 'd',
+        'source' => 'rtsp://x', 'outputs' => [], 'quality' => null, 'description' => '',
+        'recent_update' => ['state' => 'normal', 'age_ms' => 800],
+        'cache' => ['bytes' => 0, 'quota' => 0, 'ratio' => 0, 'kind' => 'disk'],
+        'uptime_seconds' => 120, 'restarts' => 0, 'last_event' => null, 'bitrate_kbps' => 600,
+    ];
+    $opsListHtml = \Streaming\Http\View::channels(['channels' => [
+        array_merge($opsBase, ['name' => 'opsrun', 'observed' => 'RUNNING', 'desired' => 'on']),
+        array_merge($opsBase, ['name' => 'opsquar', 'observed' => 'QUARANTINED', 'desired' => 'on']),
+        array_merge($opsBase, ['name' => 'opsstop', 'observed' => 'STOPPED', 'desired' => 'off']),
+        array_merge($opsBase, ['name' => 'opsfail', 'observed' => 'FAILED', 'desired' => 'on']),
+    ]], $w74Ctx);
+    $opsRow = static function (string $html, string $name): string {
+        if (preg_match('#<tr[^>]*>(?:(?!</tr>).)*?href="/channels/' . preg_quote($name, '#') . '".*?</tr>#s', $html, $m) !== 1) {
+            return '';
+        }
+        return $m[0];
+    };
+    $opsRunRow = $opsRow($opsListHtml, 'opsrun');
+    $opsQuarRow = $opsRow($opsListHtml, 'opsquar');
+    $opsStopRow = $opsRow($opsListHtml, 'opsstop');
+    $opsFailRow = $opsRow($opsListHtml, 'opsfail');
+    $opsCount = static function (string $row): int {
+        return substr_count($row, 'data-action="') + (str_contains($row, '>详情</a>') ? 1 : 0);
+    };
+    check(
+        $opsRunRow !== '' && $opsCount($opsRunRow) === 3
+            && str_contains($opsRunRow, 'data-action="stop"') && str_contains($opsRunRow, 'data-action="restart"')
+            && !str_contains($opsRunRow, 'data-action="retry"') && !str_contains($opsRunRow, '编辑')
+            && str_contains($opsRunRow, '>详情</a>'),
+        '2026-12-24 running row has stop/restart/detail only',
+        'row=' . substr($opsRunRow, 0, 600)
+    );
+    check(
+        $opsQuarRow !== '' && $opsCount($opsQuarRow) === 3
+            && str_contains($opsQuarRow, 'data-action="stop"') && str_contains($opsQuarRow, 'data-action="retry"')
+            && !str_contains($opsQuarRow, 'data-action="restart"') && str_contains($opsQuarRow, '>详情</a>'),
+        '2026-12-24 quarantined row uses retry instead of restart',
+        'row=' . substr($opsQuarRow, 0, 600)
+    );
+    check(
+        $opsStopRow !== '' && $opsCount($opsStopRow) === 2
+            && str_contains($opsStopRow, 'data-action="start"') && str_contains($opsStopRow, '>详情</a>')
+            && !str_contains($opsStopRow, 'data-action="stop"') && !str_contains($opsStopRow, 'data-action="restart"')
+            && !str_contains($opsStopRow, '编辑'),
+        '2026-12-24 stopped row has start/detail only',
+        'row=' . substr($opsStopRow, 0, 600)
+    );
+    check(
+        $opsFailRow !== '' && $opsCount($opsFailRow) === 3
+            && str_contains($opsFailRow, 'data-action="stop"') && str_contains($opsFailRow, 'data-action="restart"')
+            && str_contains($opsFailRow, '>详情</a>'),
+        '2026-12-24 failed row still shows stop/restart/detail',
+        'row=' . substr($opsFailRow, 0, 600)
+    );
+    check(
+        str_contains($w74DetailHtml, 'data-action="stop"') && str_contains($w74DetailHtml, 'data-action="restart"')
+            && str_contains($w74DetailHtml, 'class="btn simple-only" href="/channels/demo?tab=config">编辑</a>')
+            && str_contains($w74DetailHtml, 'class="btn adv-only" href="/channels/demo/edit">编辑</a>'),
+        '2026-12-24 detail keeps edit entry and action buttons'
+    );
+    $t2026AppJs = (string)@file_get_contents($root . '/public/assets/app.js');
+    check(
+        str_contains($t2026AppJs, 'openDeleteChannelDialog')
+            && str_contains($t2026AppJs, 'data-delete-confirm')
+            && str_contains($t2026AppJs, '正在删除…')
+            && str_contains($t2026AppJs, '当前无运行实例')
+            && str_contains($t2026AppJs, '频道已删除并归档')
+            && !str_contains($t2026AppJs, '确定删除频道 ')
+            && str_contains($t2026AppJs, 'openDeleteChannelDialog(target)'),
+        '2026-12-24 delete uses in-page confirmation dialog'
+    );
+    check(
+        str_contains($t2026AppJs, 'config.delete_partial')
+            && str_contains($t2026AppJs, '配置已归档')
+            && str_contains($t2026AppJs, '请求结果未知')
+            && str_contains($t2026AppJs, 'config.not_found'),
+        '2026-12-24 delete dialog distinguishes archived-with-cleanup-failure from retryable failure'
     );
     $w74EmptyDetail = \Streaming\Http\View::channelDetail(
         array_merge($w74DetailData, ['service_summary' => null, 'update_history' => []]),
@@ -8845,12 +9546,31 @@ TV;
             && str_contains($w74CfgHtml, 'basic-save') && str_contains($w74CfgHtml, '高级配置'),
         'w74 config tab has quick basic edit'
     );
+    $cfgNamePos = strpos($w74CfgHtml, 'id="basic-name"');
+    $cfgDescPos = strpos($w74CfgHtml, 'id="basic-desc"');
+    $cfgIdPos = strpos($w74CfgHtml, 'id="basic-channel-id"');
+    $cfgUrlPos = strpos($w74CfgHtml, 'id="basic-input-url"');
+    $cfgProfilePos = strpos($w74CfgHtml, 'id="basic-profile"');
+    check(
+        $cfgNamePos !== false && $cfgDescPos !== false && $cfgIdPos !== false
+            && $cfgUrlPos !== false && $cfgProfilePos !== false
+            && $cfgNamePos < $cfgDescPos && $cfgDescPos < $cfgIdPos
+            && $cfgIdPos < $cfgUrlPos && $cfgUrlPos < $cfgProfilePos
+            && str_contains($w74CfgHtml, 'class="field full"><label for="basic-desc">'),
+        '2026-12-24 quick edit order name -> description -> id -> url -> profile'
+    );
     $w74AppJs2 = (string)@file_get_contents($root . '/public/assets/app.js');
     check(
         str_contains($w74AppJs2, 'toggle-ui-mode') && str_contains($w74AppJs2, 'quick-create-form')
             && str_contains($w74AppJs2, 'basic-edit-form') && str_contains($w74AppJs2, 'service-summary')
             && str_contains($w74AppJs2, 'update-history') && str_contains($w74AppJs2, 'tva_ui_mode'),
         'w74 app.js wires mode toggle, quick create, basic edit and service refresh'
+    );
+    check(
+        str_contains($w74AppJs2, 'channelNameError') && str_contains($w74AppJs2, 'CHANNEL_NAME_RE')
+            && str_contains($w74AppJs2, 'setFieldError') && str_contains($w74AppJs2, '不支持中文和空格')
+            && str_contains($w74AppJs2, 'segment: "10"') && str_contains($w74AppJs2, 'row.segment || "10"'),
+        '2026-12-24 app.js validates channel name and defaults segment to 10'
     );
     check(
         str_contains($w74AppJs2, 'svc-history-next') && str_contains($w74AppJs2, '/edit">进入高级配置</a>')
@@ -9060,6 +9780,2481 @@ TV;
         $w55PurgeSup->stopChannel('pd');
         check(is_file($w55Dir . '/playlist.m3u8'), 'w55 plain stop does not purge output');
     }
+
+    // ===== 2026-12-25：频道默认自动发布 / 只处理不发布 / 失败重试 / 发布路径探测 =====
+    $autoBase = $tmp . '/auto-publish';
+    foreach (['config', 'tvlist', 'media/root'] as $autoDir) {
+        @mkdir($autoBase . '/' . $autoDir, 0700, true);
+    }
+    $autoConfig = $controlConfig;
+    $autoConfig['paths']['config'] = $autoBase . '/config';
+    $autoConfig['paths']['tvlist'] = $autoBase . '/tvlist';
+    $autoConfig['paths']['media'] = $autoBase . '/media';
+    $autoConfig['paths']['logs'] = $autoBase . '/logs';
+    $autoConfig['storage'] = [
+        'tmpfs' => ['serviceRoot' => 'svc-auto', 'preferMount' => ''],
+        'memorySweepSeconds' => 15,
+        'memoryHotInterval' => 1,
+    ];
+    $autoRoot = $autoBase . '/media/root';
+    $autoRegistry = new \Streaming\Kernel\PublishRegistry($autoBase . '/config/publish.json');
+    $autoRegistry->saveSettings(['defaultPath' => '/', 'root' => $autoRoot, 'aliases' => [], 'port' => 0]);
+    $autoContext = new \Streaming\Contract\RuntimeContext(
+        root: $root,
+        paths: [
+            'root' => $root,
+            'config' => $autoBase . '/config',
+            'encoding_params' => $root . '/config/encoding-params',
+            'tvlist' => $autoBase . '/tvlist',
+            'media' => $autoBase . '/media',
+            'logs' => $autoBase . '/logs',
+        ],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: null,
+        storage: $autoConfig['storage'],
+    );
+    $autoSup = new \Streaming\Kernel\Supervisor($store, $backend);
+    $autoEngine = new \Streaming\Kernel\ReconcileEngine(
+        store: $store,
+        loader: new \Streaming\Kernel\ConfigLoader(),
+        planner: $planner,
+        preflight: new \Streaming\Kernel\PreflightRunner(),
+        supervisor: $autoSup,
+        context: $autoContext,
+        tvlistDir: $autoBase . '/tvlist',
+        skipPreflight: true,
+    );
+    $autoSyncCalls = [];
+    $autoSyncFail = false;
+    $autoSync = static function (array $entries, bool $selfTest) use (&$autoSyncCalls, &$autoSyncFail): array {
+        $autoSyncCalls[] = $entries;
+        if ($autoSyncFail) {
+            throw new \RuntimeException('forced publish failure');
+        }
+        return [
+            'applied' => true, 'mode' => 'access_filter', 'groups' => count($entries),
+            'site' => '/tmp/fake-auto.caddy', 'rules' => [], 'backup' => '',
+        ];
+    };
+    $autoServer = new \Streaming\Control\ControlServer(
+        'tcp://127.0.0.1:19995', $store, $autoEngine, $autoSup, $autoContext, $autoConfig, $autoSync, null
+    );
+    $autoRaw = "#type transcode\n#enabled false\n#inputs.0.url rtsp://127.0.0.1/live/auto\n"
+        . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+        . "#outputs.0.pathMode follow\n#outputs.0.storage.mode disk\n#storage.maxBytes 1048576\n";
+    $autoSave = $autoServer->handle([
+        'request_id' => 'auto-pub-save', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'autopub', 'raw' => $autoRaw, 'if_digest' => ''],
+    ]);
+    $autoChannelId = (string)($autoSave['data']['channel_id'] ?? '');
+    $autoEntry = null;
+    foreach ($autoRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === 'autopub' && !empty($candidateEntry['auto_publish'])) {
+            $autoEntry = $candidateEntry;
+            break;
+        }
+    }
+    $autoMapping = $autoRegistry->mappingState();
+    check(
+        ($autoSave['ok'] ?? false) === true
+            && ($autoSave['data']['publish']['attempted'] ?? false) === true
+            && ($autoSave['data']['publish']['ok'] ?? false) === true
+            && ($autoSave['data']['publish']['url'] ?? '') === '/' . $autoChannelId . '/playlist.m3u8'
+            && is_array($autoEntry) && ($autoEntry['path'] ?? '') === '/' . $autoChannelId
+            && ($autoEntry['auto_publish'] ?? false) === true
+            && ($autoMapping['applied'] ?? false) === true
+            && $autoSyncCalls !== [],
+        '2026-12-25 new channel auto creates publish entry and applies mapping',
+        json_encode(['publish' => $autoSave['data']['publish'] ?? null, 'entry' => $autoEntry, 'mapping' => $autoMapping], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    // 只处理不发布：不创建入口、不应用映射，状态从策略字段返回。
+    $autoNoneRaw = $autoRaw . "#publish.policy none\n";
+    $autoCallsBeforeNone = count($autoSyncCalls);
+    $autoNoneSave = $autoServer->handle([
+        'request_id' => 'auto-none-save', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'autonone', 'raw' => $autoNoneRaw, 'if_digest' => ''],
+    ]);
+    $autoNoneEntries = array_values(array_filter(
+        $autoRegistry->all(),
+        static fn (array $e): bool => ($e['channel'] ?? '') === 'autonone'
+    ));
+    $autoKernel = new \Streaming\Http\HttpKernel(
+        $autoConfig, $store, $autoEngine,
+        new \Streaming\Control\ControlClient('tcp://127.0.0.1:19994'), $autoContext, null, null
+    );
+    $autoMapMethod = new ReflectionMethod($autoKernel, 'publishMappingData');
+    $autoStateMethod = new ReflectionMethod($autoKernel, 'publishStateFor');
+    $autoMapNone = (array)$autoMapMethod->invoke($autoKernel);
+    $stateNone = (array)$autoStateMethod->invoke(
+        $autoKernel, 'autonone', $autoMapNone['exposure']['autonone'] ?? null, 'none'
+    );
+    $autoMapPub = (array)$autoMapMethod->invoke($autoKernel);
+    $statePub = (array)$autoStateMethod->invoke(
+        $autoKernel, 'autopub', $autoMapPub['exposure']['autopub'] ?? null, 'auto'
+    );
+    check(
+        ($autoNoneSave['ok'] ?? false) === true
+            && ($autoNoneSave['data']['publish']['attempted'] ?? true) === false
+            && ($autoNoneSave['data']['publish']['policy'] ?? '') === 'none'
+            && ($autoNoneSave['data']['publish']['state'] ?? '') === 'process_only'
+            && $autoNoneEntries === [] && count($autoSyncCalls) === $autoCallsBeforeNone
+            && ($stateNone['policy'] ?? '') === 'none' && ($stateNone['state'] ?? '') === 'process_only'
+            && ($stateNone['label'] ?? '') === '未发布（只处理，不发布）' && ($stateNone['published'] ?? true) === false,
+        '2026-12-25 process-only policy skips publish and reports state',
+        json_encode(['save' => $autoNoneSave['data']['publish'] ?? null, 'entries' => count($autoNoneEntries), 'state' => $stateNone], JSON_UNESCAPED_UNICODE)
+    );
+    check(
+        ($stateNone['policy'] ?? '') === 'none' && ($stateNone['state'] ?? '') === 'process_only'
+            && ($stateNone['status'] ?? '') === 'unpublished'
+            && ($stateNone['label'] ?? '') === '未发布（只处理，不发布）' && ($stateNone['published'] ?? true) === false,
+        '2026-12-25 process-only state exposes policy/status/reason fields',
+        json_encode(array_intersect_key($stateNone, array_flip(['policy', 'status', 'label', 'reason', 'entryId', 'hint'])), JSON_UNESCAPED_UNICODE)
+    );
+    $autoCallsBeforeMap = count($autoSyncCalls);
+    $autoApplyResp = $autoServer->handle([
+        'request_id' => 'auto-apply-mapping-skip-none', 'actor' => 'test', 'action' => 'publish.apply_mapping',
+        'payload' => [],
+    ]);
+    $autoLastSync = $autoSyncCalls[count($autoSyncCalls) - 1] ?? [];
+    $autoNoneMapped = false;
+    foreach ((array)$autoLastSync as $syncEntry) {
+        if (is_array($syncEntry) && ($syncEntry['channel'] ?? '') === 'autonone') {
+            $autoNoneMapped = true;
+            break;
+        }
+    }
+    check(
+        ($autoApplyResp['ok'] ?? false) === true && count($autoSyncCalls) > $autoCallsBeforeMap && !$autoNoneMapped,
+        '2026-12-25 global mapping apply excludes process-only channels',
+        json_encode(['noneMapped' => $autoNoneMapped, 'entries' => count((array)$autoLastSync)], JSON_UNESCAPED_UNICODE)
+    );
+    check(
+        ($statePub['state'] ?? '') === 'published' && ($statePub['status'] ?? '') === 'published'
+            && ($statePub['published'] ?? false) === true
+            && ($statePub['label'] ?? '') === '已发布'
+            && ($statePub['url'] ?? '') === '/' . $autoChannelId . '/playlist.m3u8',
+        '2026-12-25 auto-published channel state is published',
+        json_encode($statePub, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    // 高级模式将策略从只处理改为自动发布后，保存即自动发布。
+    $autoNoneToAuto = $autoServer->handle([
+        'request_id' => 'auto-none-to-auto', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'autonone', 'raw' => $autoRaw, 'if_digest' => (string)($autoNoneSave['data']['digest'] ?? '')],
+    ]);
+    $autoNoneAutoEntry = null;
+    foreach ($autoRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === 'autonone' && !empty($candidateEntry['auto_publish'])) {
+            $autoNoneAutoEntry = $candidateEntry;
+            break;
+        }
+    }
+    check(
+        ($autoNoneToAuto['ok'] ?? false) === true
+            && ($autoNoneToAuto['data']['publish']['ok'] ?? false) === true
+            && is_array($autoNoneAutoEntry)
+            && count($autoSyncCalls) > $autoCallsBeforeNone,
+        '2026-12-25 changing policy from process-only to auto publishes on save',
+        json_encode($autoNoneToAuto['data']['publish'] ?? $autoNoneToAuto['code'] ?? null, JSON_UNESCAPED_UNICODE)
+    );
+    // 切回“只处理，不发布”：移除自动入口并重新应用映射。
+    $autoCallsBeforeBackNone = count($autoSyncCalls);
+    $autoBackNone = $autoServer->handle([
+        'request_id' => 'auto-auto-to-none', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'autonone', 'raw' => $autoNoneRaw, 'if_digest' => (string)($autoNoneToAuto['data']['digest'] ?? '')],
+    ]);
+    $autoBackEntries = array_values(array_filter(
+        $autoRegistry->all(),
+        static fn (array $e): bool => ($e['channel'] ?? '') === 'autonone'
+    ));
+    $autoBackLastSync = $autoSyncCalls[count($autoSyncCalls) - 1] ?? [];
+    $autoBackMapped = false;
+    foreach ((array)$autoBackLastSync as $syncEntry) {
+        if (is_array($syncEntry) && ($syncEntry['channel'] ?? '') === 'autonone') {
+            $autoBackMapped = true;
+            break;
+        }
+    }
+    check(
+        ($autoBackNone['ok'] ?? false) === true
+            && ($autoBackNone['data']['publish']['ok'] ?? false) === true
+            && ($autoBackNone['data']['publish']['policy'] ?? '') === 'none'
+            && ($autoBackNone['data']['publish']['status'] ?? '') === 'unpublished'
+            && (int)($autoBackNone['data']['publish']['removed'] ?? 0) >= 1
+            && $autoBackEntries === [] && count($autoSyncCalls) > $autoCallsBeforeBackNone && !$autoBackMapped,
+        '2026-12-25 switching auto to process-only removes auto entry and applies mapping',
+        json_encode(['publish' => $autoBackNone['data']['publish'] ?? null, 'left' => count($autoBackEntries), 'mapped' => $autoBackMapped], JSON_UNESCAPED_UNICODE)
+    );
+    // 编辑发布路径（输出目录变化）触发自动重新发布，入口 target 跟随更新。
+    $autoMovedTarget = $autoRoot . '/' . $autoChannelId . '-moved';
+    $autoMovedRaw = "#type transcode\n#enabled false\n#inputs.0.url rtsp://127.0.0.1/live/auto\n"
+        . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+        . "#outputs.0.pathMode custom\n#outputs.0.path {$autoMovedTarget}\n#outputs.0.storage.mode disk\n#storage.maxBytes 1048576\n";
+    $autoCallsBeforeMoved = count($autoSyncCalls);
+    $autoMovedSave = $autoServer->handle([
+        'request_id' => 'auto-moved-save', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'autopub', 'raw' => $autoMovedRaw, 'if_digest' => (string)($autoSave['data']['digest'] ?? '')],
+    ]);
+    $autoMovedEntry = $autoRegistry->find((string)($autoEntry['id'] ?? ''));
+    check(
+        ($autoMovedSave['ok'] ?? false) === true
+            && ($autoMovedSave['data']['publish']['ok'] ?? false) === true
+            && is_array($autoMovedEntry) && ($autoMovedEntry['target'] ?? '') === $autoMovedTarget
+            && count($autoSyncCalls) > $autoCallsBeforeMoved,
+        '2026-12-25 output path edit re-applies auto publish with new target',
+        json_encode(['publish' => $autoMovedSave['data']['publish'] ?? null, 'entry' => $autoMovedEntry], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    // 删除频道自动移除发布入口并重新应用。
+    $autoDelSave = $autoServer->handle([
+        'request_id' => 'auto-del-save', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'autodel', 'raw' => $autoRaw, 'if_digest' => ''],
+    ]);
+    $autoDelEntry = null;
+    foreach ($autoRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === 'autodel' && !empty($candidateEntry['auto_publish'])) {
+            $autoDelEntry = $candidateEntry;
+            break;
+        }
+    }
+    $autoCallsBeforeDel = count($autoSyncCalls);
+    $autoDelResp = $autoServer->handle([
+        'request_id' => 'auto-del-delete', 'actor' => 'test', 'action' => 'config.delete',
+        'payload' => ['channel' => 'autodel'],
+    ]);
+    $autoDelLeft = array_values(array_filter(
+        $autoRegistry->all(),
+        static fn (array $e): bool => ($e['channel'] ?? '') === 'autodel'
+    ));
+    $autoDelLastSync = $autoSyncCalls[count($autoSyncCalls) - 1] ?? [];
+    $autoDelMapped = false;
+    foreach ((array)$autoDelLastSync as $syncEntry) {
+        if (is_array($syncEntry) && ($syncEntry['channel'] ?? '') === 'autodel') {
+            $autoDelMapped = true;
+            break;
+        }
+    }
+    check(
+        ($autoDelSave['ok'] ?? false) === true && is_array($autoDelEntry)
+            && ($autoDelResp['ok'] ?? false) === true
+            && (int)($autoDelResp['data']['publish']['removed'] ?? 0) >= 1
+            && !is_file($autoBase . '/tvlist/autodel.tvlist')
+            && $autoDelLeft === [] && count($autoSyncCalls) > $autoCallsBeforeDel && !$autoDelMapped,
+        '2026-12-25 deleting channel removes publish entry and re-applies mapping',
+        json_encode(['delete' => $autoDelResp['data']['publish'] ?? null, 'left' => count($autoDelLeft), 'mapped' => $autoDelMapped], JSON_UNESCAPED_UNICODE)
+    );
+    // 自动发布失败：频道仍保存、清理半写入口、记录失败事件；修复后 publish.channel 重试成功。
+    $autoSyncFail = true;
+    $autoFailSave = $autoServer->handle([
+        'request_id' => 'auto-fail-save', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'autofail', 'raw' => $autoRaw, 'if_digest' => ''],
+    ]);
+    $autoFailEntries = array_values(array_filter(
+        $autoRegistry->all(),
+        static fn (array $e): bool => ($e['channel'] ?? '') === 'autofail'
+    ));
+    $autoFailMap = (array)$autoMapMethod->invoke($autoKernel);
+    $autoFailState = (array)$autoStateMethod->invoke(
+        $autoKernel, 'autofail', $autoFailMap['exposure']['autofail'] ?? null, 'auto'
+    );
+    $autoFailEvents = array_column($store->listEvents('autofail', 20), 'kind');
+    check(
+        ($autoFailSave['ok'] ?? false) === true
+            && is_file($autoBase . '/tvlist/autofail.tvlist')
+            && ($autoFailSave['data']['publish']['attempted'] ?? false) === true
+            && ($autoFailSave['data']['publish']['ok'] ?? true) === false
+            && ($autoFailSave['data']['publish']['retryable'] ?? false) === true
+            && $autoFailEntries === []
+            && ($autoFailState['state'] ?? '') === 'failed' && ($autoFailState['label'] ?? '') === '未发布 · 发布失败'
+            && str_contains((string)($autoFailState['error'] ?? ''), 'forced publish failure')
+            && in_array('publish.auto_failed', $autoFailEvents, true),
+        '2026-12-25 auto publish failure keeps channel and reports failure',
+        json_encode(['publish' => $autoFailSave['data']['publish'] ?? null, 'state' => $autoFailState, 'events' => $autoFailEvents], JSON_UNESCAPED_UNICODE)
+    );
+    $autoSyncFail = false;
+    $autoRetry = $autoServer->handle([
+        'request_id' => 'auto-fail-retry', 'actor' => 'test', 'action' => 'publish.channel',
+        'payload' => ['channel' => 'autofail'],
+    ]);
+    $autoRetryEntry = null;
+    foreach ($autoRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === 'autofail' && !empty($candidateEntry['auto_publish'])) {
+            $autoRetryEntry = $candidateEntry;
+            break;
+        }
+    }
+    check(
+        ($autoRetry['ok'] ?? false) === true
+            && ($autoRetry['data']['ok'] ?? false) === true
+            && is_array($autoRetryEntry)
+            && in_array('publish.auto_published', array_column($store->listEvents('autofail', 20), 'kind'), true),
+        '2026-12-25 publish.channel retry succeeds after failure',
+        json_encode($autoRetry['data'] ?? $autoRetry['code'] ?? null, JSON_UNESCAPED_UNICODE)
+    );
+    // policy=none 同步清理抛错（仅事件路径）：必须落盘失败状态，刷新后仍可见原因/可重试。
+    $autoNoneFailRaw = $autoRaw . "#publish.policy none\n";
+    $autoNoneFailSave = $autoServer->handle([
+        'request_id' => 'auto-nonefail-save', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'autononefail', 'raw' => $autoRaw, 'if_digest' => ''],
+    ]);
+    $autoNoneFailEntry = null;
+    foreach ($autoRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === 'autononefail' && !empty($candidateEntry['auto_publish'])) {
+            $autoNoneFailEntry = $candidateEntry;
+        }
+    }
+    $autoSyncFail = true;
+    $autoNoneFailGenBefore = $autoRegistry->generation();
+    $autoNoneFailSwitch = $autoServer->handle([
+        'request_id' => 'auto-nonefail-switch', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'autononefail', 'raw' => $autoNoneFailRaw, 'if_digest' => (string)($autoNoneFailSave['data']['digest'] ?? '')],
+    ]);
+    $autoSyncFail = false;
+    $autoNoneFailGenAfter = $autoRegistry->generation();
+    $autoNoneFailMapping = $autoRegistry->mappingState();
+    $autoNoneFailEntryAfter = $autoRegistry->find((string)($autoNoneFailEntry['id'] ?? ''));
+    $autoNoneFailState = (array)$autoStateMethod->invoke(
+        $autoKernel, 'autononefail', ['urls' => ['/autononefail/playlist.m3u8']], 'none'
+    );
+    check(
+        ($autoNoneFailSave['ok'] ?? false) === true
+            && ($autoNoneFailSwitch['ok'] ?? false) === true
+            && ($autoNoneFailSwitch['data']['publish']['ok'] ?? true) === false
+            && str_contains((string)($autoNoneFailMapping['error'] ?? ''), 'forced publish failure')
+            && ($autoNoneFailMapping['pending'] ?? true) === false
+            && is_array($autoNoneFailEntryAfter)
+            && ($autoNoneFailEntryAfter['apply_state'] ?? '') === 'failed'
+            && ($autoNoneFailState['status'] ?? '') === 'error'
+            && ($autoNoneFailState['state'] ?? '') === 'failed'
+            && str_contains((string)($autoNoneFailState['reason'] ?? ''), 'forced publish failure')
+            && ($autoNoneFailState['retryable'] ?? false) === true
+            && $autoNoneFailGenAfter === $autoNoneFailGenBefore,
+        '2026-12-25 sync cleanup failure for process-only persists error state and does not bump generation',
+        json_encode([
+            'publish' => $autoNoneFailSwitch['data']['publish'] ?? $autoNoneFailSwitch['code'] ?? null,
+            'mapping' => $autoNoneFailMapping, 'entry' => $autoNoneFailEntryAfter, 'state' => $autoNoneFailState,
+            'gen' => [$autoNoneFailGenBefore, $autoNoneFailGenAfter],
+        ], JSON_UNESCAPED_UNICODE)
+    );
+    $autoNoneFailRetry = $autoServer->handle([
+        'request_id' => 'auto-nonefail-retry', 'actor' => 'test', 'action' => 'publish.channel',
+        'payload' => ['channel' => 'autononefail'],
+    ]);
+    $autoNoneFailFinalState = (array)$autoStateMethod->invoke(
+        $autoKernel, 'autononefail', ['urls' => []], 'none'
+    );
+    $autoNoneFailEntryGone = true;
+    foreach ($autoRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === 'autononefail' && !empty($candidateEntry['auto_publish'])) {
+            $autoNoneFailEntryGone = false;
+        }
+    }
+    check(
+        ($autoNoneFailRetry['ok'] ?? false) === true
+            && ($autoNoneFailRetry['data']['ok'] ?? false) === true
+            && ($autoNoneFailRetry['data']['policy'] ?? '') === 'none'
+            && $autoNoneFailEntryGone
+            && ($autoRegistry->mappingState()['error'] ?? 'x') === ''
+            && ($autoNoneFailFinalState['state'] ?? '') === 'process_only',
+        '2026-12-25 process-only retry cleans auto entry and clears failure state',
+        json_encode(['retry' => $autoNoneFailRetry['data'] ?? $autoNoneFailRetry['code'] ?? null, 'state' => $autoNoneFailFinalState], JSON_UNESCAPED_UNICODE)
+    );
+    // 列表/详情发布状态与重试/高级配置提示；向导发布策略控件；JS 入口。
+    $autoListRow = [
+        'name' => 'autopub', 'channel_id' => $autoChannelId, 'type' => 'transcode',
+        'desired' => 'off', 'observed' => 'STOPPED', 'enabled' => true, 'digest' => 'd',
+        'source' => 'rtsp://127.0.0.1/live/auto', 'outputs' => [], 'quality' => null, 'description' => '',
+        'recent_update' => ['state' => 'normal', 'age_ms' => 0],
+        'cache' => ['bytes' => 0, 'quota' => 0, 'ratio' => 0, 'kind' => 'disk'],
+        'uptime_seconds' => null, 'restarts' => 0, 'last_event' => null, 'bitrate_kbps' => null,
+        'publish' => $statePub,
+    ];
+    $autoListHtml = \Streaming\Http\View::channels(['channels' => [$autoListRow, array_merge($autoListRow, ['name' => 'autonone', 'publish' => $stateNone])]], ['csrf' => 'c', 'user' => 'admin', 'online' => true]);
+    $autoNoneListHtml = \Streaming\Http\View::channels(['channels' => [array_merge($autoListRow, ['name' => 'autonone', 'publish' => $stateNone])]], ['csrf' => 'c', 'user' => 'admin', 'online' => true]);
+    $autoFailDetailHtml = \Streaming\Http\View::channelDetail(array_merge($w74DetailData, [
+        'name' => 'autofail',
+        'publish_state' => $autoFailState,
+        'publishExposure' => ['urls' => ['/autofail-id/playlist.m3u8'], 'custom' => false],
+    ]), $w74Ctx);
+    $autoNoneDetailHtml = \Streaming\Http\View::channelDetail(array_merge($w74DetailData, [
+        'name' => 'autonone',
+        'publish_state' => $stateNone,
+        'publishExposure' => ['urls' => ['/autonone-id/playlist.m3u8'], 'custom' => false],
+    ]), $w74Ctx);
+    $autoJs = (string)@file_get_contents($root . '/public/assets/app.js');
+    check(
+        str_contains($autoListHtml, '已发布') && str_contains($autoNoneListHtml, '只处理，不发布')
+            && str_contains($autoFailDetailHtml, '发布失败') && str_contains($autoFailDetailHtml, '重试发布')
+            && str_contains($autoFailDetailHtml, 'data-action="publish-channel"')
+            && str_contains($autoNoneDetailHtml, '只处理，不发布')
+            && str_contains($autoNoneDetailHtml, '高级配置将发布策略改为自动发布')
+            && str_contains($w74AdvHtml, 'id="wiz-publish-policy"') && str_contains($w74AdvHtml, '只处理，不发布')
+            && str_contains($w74QuickHtml, '创建后默认启用并自动启动')
+            && str_contains($autoJs, 'wiz-publish-policy') && str_contains($autoJs, 'publish-channel')
+            && str_contains($autoJs, '未发布 · 发布失败') && str_contains($autoJs, '已发布（启动后可访问）')
+            && str_contains($autoJs, '重试发布'),
+        '2026-12-25 publish state shown in list/detail and wired in wizard/JS',
+        json_encode(['list' => str_contains($autoListHtml, '已发布'), 'detail' => str_contains($autoFailDetailHtml, '重试发布')], JSON_UNESCAPED_UNICODE)
+    );
+    $autoSvcHtml = \Streaming\Http\View::services([
+        'services' => [
+            [
+                'id' => 'auto-svc', 'channel' => 'autopub', 'output' => 'hls', 'kind' => 'HLS',
+                'mode' => 'frampp-subpath', 'path' => '/autopub', 'url' => '/autopub/playlist.m3u8',
+                'access' => 'intranet', 'status' => 'active', 'published' => true, 'auto_publish' => true,
+                'probe' => ['state' => 'valid', 'http_status' => 200],
+            ],
+            [
+                'id' => 'man-svc', 'channel' => 'manual1', 'output' => 'hls', 'kind' => 'HLS',
+                'mode' => 'frampp-subpath', 'path' => '/manual1', 'url' => '/manual1/playlist.m3u8',
+                'access' => 'intranet', 'status' => 'active', 'published' => true,
+                'probe' => ['state' => 'valid', 'http_status' => 200],
+            ],
+        ],
+        'source' => 'publish.json', 'total' => 2, 'active' => 2, 'ports' => 0, 'errors' => 0,
+    ], ['csrf' => 'c', 'user' => 'admin', 'online' => true]);
+    check(
+        str_contains($autoSvcHtml, '自动发布') && str_contains($autoSvcHtml, '手动'),
+        '2026-12-25 services page marks auto-publish vs manual entries'
+    );
+    $autoPolicySvcHtml = \Streaming\Http\View::services([
+        'services' => [
+            [
+                'id' => 'auto-policy', 'channel' => 'autopub', 'output' => 'hls', 'kind' => 'HLS',
+                'mode' => 'frampp-subpath', 'path' => '/autopub', 'url' => '/autopub/playlist.m3u8',
+                'access' => 'public', 'status' => 'active', 'published' => true, 'auto_publish' => true,
+                'target' => '/tmp/target-autopub', 'probe' => ['state' => 'valid', 'http_status' => 200],
+            ],
+            [
+                'id' => 'man-policy', 'channel' => 'autopub', 'output' => 'hls', 'kind' => 'HLS',
+                'mode' => 'frampp-subpath', 'path' => '/live/autopub', 'url' => '/live/autopub/playlist.m3u8',
+                'access' => 'public', 'status' => 'active', 'published' => true,
+                'target' => '/tmp/target-autopub', 'probe' => ['state' => 'valid', 'http_status' => 200],
+            ],
+        ],
+        'source' => 'publish.json', 'total' => 2, 'active' => 2, 'ports' => 0, 'errors' => 0,
+    ], ['csrf' => 'c', 'user' => 'admin', 'online' => true]);
+    check(
+        str_contains($autoPolicySvcHtml, '策略跟随手动入口')
+            && str_contains($autoJs, '此处修改不会生效')
+            && str_contains($autoJs, 'manualConflict'),
+        '2026-12-25 UI marks auto entry policy as following manual entry and disables conflicting edit',
+        json_encode(['row' => str_contains($autoPolicySvcHtml, '策略跟随手动入口'), 'modal' => str_contains($autoJs, '此处修改不会生效')], JSON_UNESCAPED_UNICODE)
+    );
+
+    // 发布路径探测：标准/旧布局与环境变量覆盖；默认不依赖代码里写死的 tva-transcoder.caddy。
+    $layoutOldHome = getenv('TVA_FRAMPP_HOME');
+    $layoutOldSite = getenv('TVA_CADDY_SITE');
+    $layoutFakeHome = $tmp . '/layout-frampp';
+    @mkdir($layoutFakeHome . '/etc/caddy.d', 0700, true);
+    file_put_contents($layoutFakeHome . '/etc/Caddyfile', "# fake\n");
+    file_put_contents($layoutFakeHome . '/etc/caddy.d/live-transcoder.caddy', "# live site\n");
+    putenv('TVA_FRAMPP_HOME=' . $layoutFakeHome);
+    putenv('TVA_CADDY_SITE');
+    $layoutResolved = \Streaming\Kernel\PublishLayout::resolve($root);
+    $layoutSync = new \Streaming\Kernel\PublishAccessSync(['paths' => ['root' => $root], 'publish' => []]);
+    check(
+        ($layoutResolved['frampp_home'] ?? '') === $layoutFakeHome
+            && ($layoutResolved['site_fragment'] ?? '') === $layoutFakeHome . '/etc/caddy.d/live-transcoder.caddy'
+            && $layoutSync->siteFile() === $layoutFakeHome . '/etc/caddy.d/live-transcoder.caddy'
+            && ($layoutResolved['caddyfile'] ?? '') === $layoutFakeHome . '/etc/Caddyfile',
+        '2026-12-25 publish layout detects live-transcoder.caddy and env override',
+        json_encode(['layout' => $layoutResolved, 'site' => $layoutSync->siteFile()], JSON_UNESCAPED_SLASHES)
+    );
+    if ($layoutOldHome === false) {
+        putenv('TVA_FRAMPP_HOME');
+    } else {
+        putenv('TVA_FRAMPP_HOME=' . $layoutOldHome);
+    }
+    if ($layoutOldSite === false) {
+        putenv('TVA_CADDY_SITE');
+    } else {
+        putenv('TVA_CADDY_SITE=' . $layoutOldSite);
+    }
+    $layoutAppSrc = (string)@file_get_contents($root . '/config/app.php');
+    $layoutClassSrc = (string)@file_get_contents($root . '/src/Kernel/PublishLayout.php');
+    // 2026-12-25（QA）：/opt/frampp 标准布局分支与安全校验；受保护 config/app.php 不再内嵌探测。
+    $layoutCand = $tmp . '/layout-cand';
+    @mkdir($layoutCand . '/etc/caddy.d', 0700, true);
+    file_put_contents($layoutCand . '/etc/Caddyfile', "# fake std\n");
+    $layoutSite = $layoutCand . '/etc/caddy.d/live-transcoder.caddy';
+    file_put_contents($layoutSite, "http://:18100 {\n\troot * " . $root . "/public\n}\n");
+    $layoutStd = \Streaming\Kernel\PublishLayout::resolve($root, 18100, [$layoutCand]);
+    $layoutPort = \Streaming\Kernel\PublishLayout::resolve($root, 18199, [$layoutCand]);
+    $layoutMismatchCand = $tmp . '/layout-other';
+    @mkdir($layoutMismatchCand . '/etc/caddy.d', 0700, true);
+    file_put_contents($layoutMismatchCand . '/etc/caddy.d/live-transcoder.caddy', "http://:18100 {\n\troot * /some/other/prefix/public\n}\n");
+    $layoutMismatch = \Streaming\Kernel\PublishLayout::resolve($root, 18100, [$layoutMismatchCand]);
+    $layoutNone = \Streaming\Kernel\PublishLayout::resolve($root, 18100, [$tmp . '/layout-no-such']);
+    $layoutLegacyHome = dirname($root) . '/tva_run/frampp';
+    $layoutOldCfg = [
+        'paths' => ['root' => $root],
+        'publish' => [
+            'frampp_home' => $layoutLegacyHome,
+            'site_fragment' => $layoutLegacyHome . '/etc/caddy.d/tva-transcoder.caddy',
+            'caddyfile' => $layoutLegacyHome . '/etc/Caddyfile',
+            'caddy_bin' => $layoutLegacyHome . '/modules/frankenphp/frankenphp',
+            'frampp_bin' => $layoutLegacyHome . '/bin/frampp',
+            'port' => 18100,
+        ],
+    ];
+    $layoutOldSync = new \Streaming\Kernel\PublishAccessSync($layoutOldCfg, null, null, null, [$layoutCand]);
+    check(
+        ($layoutStd['frampp_home'] ?? '') === $layoutCand
+            && ($layoutStd['site_fragment'] ?? '') === $layoutSite
+            && ($layoutPort['frampp_home'] ?? '') === $layoutLegacyHome
+            && ($layoutMismatch['frampp_home'] ?? '') === $layoutLegacyHome
+            && ($layoutNone['frampp_home'] ?? '') === $layoutLegacyHome
+            && $layoutOldSync->siteFile() === $layoutSite
+            && str_contains($layoutClassSrc, '/opt/frampp')
+            && str_contains($layoutClassSrc, 'fragmentMatches')
+            && !str_contains($layoutAppSrc, 'PublishLayout::resolve'),
+        '2026-12-25 publish layout detects standard /opt/frampp installation when env unset',
+        json_encode([
+            'std' => $layoutStd, 'portMismatch' => $layoutPort['frampp_home'] ?? '',
+            'rootMismatch' => $layoutMismatch['frampp_home'] ?? '', 'none' => $layoutNone['frampp_home'] ?? '',
+            'oldSyncSite' => $layoutOldSync->siteFile(),
+        ], JSON_UNESCAPED_SLASHES)
+    );
+    // ===== 2026-12-25 QA 复核修复：异步发布失败状态 / 设置变更重建 / 管理边界 / 状态语义 =====
+    // A. 真实 defer→pending→finalizer 失败/成功（注入站点组件，走 PublishFinalizer 状态机）。
+    $finRoot = $tmp . '/finalizer';
+    foreach (['config', 'var/state', 'var/state/caddy', 'public', 'media', 'tvlist'] as $finDir) {
+        @mkdir($finRoot . '/' . $finDir, 0700, true);
+    }
+    $finSite = $finRoot . '/site.caddy';
+    file_put_contents($finSite, "http://:18100 {\n\troute {\n\t\trespond \"ok\"\n\t}\n}\n");
+    $finCaddy = $finRoot . '/caddy-bin';
+    $finFrampp = $finRoot . '/frampp-bin';
+    file_put_contents($finCaddy, "#!/bin/sh\n");
+    file_put_contents($finFrampp, "#!/bin/sh\n");
+    $finConfig = [
+        'paths' => [
+            'root' => $finRoot,
+            'config' => $finRoot . '/config',
+            'tvlist' => $finRoot . '/tvlist',
+            'media' => $finRoot . '/media',
+            'logs' => $finRoot . '/logs',
+            'state' => $finRoot . '/state.sqlite',
+        ],
+        'storage' => ['tmpfs' => ['serviceRoot' => 'svc-fin', 'preferMount' => '']],
+        'publish' => [
+            'site_fragment' => $finSite,
+            'caddyfile' => $finRoot . '/Caddyfile',
+            'caddy_bin' => $finCaddy,
+            'frampp_bin' => $finFrampp,
+            'rules_dir' => $finRoot . '/var/state/caddy',
+            'port' => 18100,
+        ],
+    ];
+    $finStore = \Streaming\Infrastructure\StateStore::open($finRoot . '/state.sqlite');
+    $finStore->upsertChannel('finchan', 'transcode', 'd', true, 'finchan');
+    $finRegistry = new \Streaming\Kernel\PublishRegistry($finRoot . '/config/publish.json');
+    $finEntry = [
+        'id' => 'auto-fin', 'channel' => 'finchan', 'channel_id' => 'finchan', 'output' => 'hls',
+        'kind' => 'HLS', 'mode' => 'frampp-subpath', 'path' => '/finchan',
+        'url' => '/finchan/playlist.m3u8', 'target' => $finRoot . '/media/finchan',
+        'access' => 'intranet', 'allow' => [], 'deny' => [], 'status' => 'pending',
+        'auto_publish' => true, 'apply_state' => 'applying',
+    ];
+    $finRegistry->upsert($finEntry);
+    $finRegistry->saveMappingState(['applied' => false, 'pending' => true, 'at' => time(), 'error' => '', 'error_code' => '']);
+    $finRegistry->bumpGeneration();
+    $finRestartExit = 1;
+    $finRun = static function (array $command) use (&$finRestartExit): array {
+        if (in_array('validate', $command, true)) {
+            return ['exit' => 0, 'out' => '', 'err' => ''];
+        }
+        return ['exit' => $finRestartExit, 'out' => '', 'err' => 'forced restart failure'];
+    };
+    $finHttp = static function (string $url): array {
+        return ['status' => 200, 'body' => ''];
+    };
+    $finNoSleep = static function (int $us): void {};
+    $finSync = new \Streaming\Kernel\PublishAccessSync($finConfig, $finRun, $finHttp, $finNoSleep);
+    $finBuilder = static function () use ($finEntry): array {
+        return [$finEntry];
+    };
+    $finOriginalSite = (string)file_get_contents($finSite);
+    $finFinalizer = new \Streaming\Kernel\PublishFinalizer($finConfig, $finStore, $finRegistry, $finSync, $finBuilder);
+    // 先把 defer 阶段走一遍：只写片段+校验并返回 pending（真实控制面路径）。
+    $finDeferred = $finSync->sync([$finEntry], false, true);
+    check(
+        ($finDeferred['pending'] ?? false) === true && ($finDeferred['applied'] ?? true) === false
+            && str_contains((string)file_get_contents($finSite), \Streaming\Kernel\PublishFragment::REGION_BEGIN),
+        '2026-12-25 deferred publish sync returns pending before finalizer',
+        json_encode($finDeferred, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    $finFail = $finFinalizer->run(['id' => 'mapping', 'self_test' => false, 'backup' => (string)($finDeferred['backup'] ?? '')]);
+    $finMapFail = $finRegistry->mappingState();
+    $finEntryFail = $finRegistry->find('auto-fin');
+    $finSiteAfterFail = (string)file_get_contents($finSite);
+    $finKernel = new \Streaming\Http\HttpKernel(
+        $finConfig, $finStore, $autoEngine,
+        new \Streaming\Control\ControlClient('tcp://127.0.0.1:19994'), $autoContext, null, null
+    );
+    $finStateMethod = new ReflectionMethod($finKernel, 'publishStateFor');
+    $finStateFail = (array)$finStateMethod->invoke($finKernel, 'finchan', ['urls' => ['/finchan/playlist.m3u8']], 'auto');
+    check(
+        ($finFail['ok'] ?? true) === false
+            && ($finMapFail['applied'] ?? true) === false
+            && ($finMapFail['pending'] ?? true) === false
+            && str_contains((string)($finMapFail['error'] ?? ''), '发布服务未能重新加载')
+            && ($finEntryFail['apply_state'] ?? '') === 'failed'
+            && str_contains((string)($finEntryFail['apply_error'] ?? ''), '发布服务未能重新加载')
+            && $finSiteAfterFail === $finOriginalSite
+            && !str_contains($finSiteAfterFail, \Streaming\Kernel\PublishFragment::REGION_BEGIN)
+            && ($finStateFail['status'] ?? '') === 'error'
+            && ($finStateFail['state'] ?? '') === 'failed'
+            && str_contains((string)($finStateFail['reason'] ?? ''), '发布服务未能重新加载')
+            && ($finStateFail['retryable'] ?? false) === true,
+        '2026-12-25 finalizer failure restores original site and updates failure state',
+        json_encode(['run' => $finFail, 'mapping' => $finMapFail, 'entry' => $finEntryFail, 'state' => $finStateFail, 'siteRestored' => $finSiteAfterFail === $finOriginalSite], JSON_UNESCAPED_UNICODE)
+    );
+    $finRestartExit = 0;
+    $finSuccessful = $finFinalizer->run(['id' => 'mapping', 'self_test' => false, 'backup' => (string)($finDeferred['backup'] ?? '')]);
+    $finMapOk = $finRegistry->mappingState();
+    $finEntryOk = $finRegistry->find('auto-fin');
+    $finSiteAfterOk = (string)file_get_contents($finSite);
+    $finStateOk = (array)$finStateMethod->invoke($finKernel, 'finchan', ['urls' => ['/finchan/playlist.m3u8']], 'auto');
+    check(
+        ($finSuccessful['ok'] ?? false) === true
+            && str_contains($finSiteAfterOk, \Streaming\Kernel\PublishFragment::REGION_BEGIN)
+            && ($finMapOk['applied'] ?? false) === true
+            && ($finMapOk['pending'] ?? true) === false
+            && ($finMapOk['error'] ?? 'x') === ''
+            && ($finEntryOk['apply_state'] ?? '') === 'applied'
+            && ($finStateOk['status'] ?? '') === 'published'
+            && ($finStateOk['state'] ?? '') === 'published'
+            && ($finStateOk['published'] ?? false) === true,
+        '2026-12-25 finalizer success clears failure and restores published state',
+        json_encode(['mapping' => $finMapOk, 'entry' => $finEntryOk, 'state' => $finStateOk, 'siteMapped' => str_contains($finSiteAfterOk, \Streaming\Kernel\PublishFragment::REGION_BEGIN)], JSON_UNESCAPED_UNICODE)
+    );
+    // 自测失败同样必须恢复发布前原始片段（restart 成功但访问策略自测失败）。
+    file_put_contents($finSite, $finOriginalSite);
+    $finRegistry->saveMappingState(['applied' => false, 'pending' => true, 'at' => time(), 'error' => '', 'error_code' => '']);
+    $finRegistry->bumpGeneration();
+    $finDeferredSelf = $finSync->sync([$finEntry], false, true);
+    $finHttp403 = static function (string $url): array {
+        return ['status' => 403, 'body' => ''];
+    };
+    $finSelfSync = new \Streaming\Kernel\PublishAccessSync($finConfig, $finRun, $finHttp403, $finNoSleep);
+    $finSelfFail = (new \Streaming\Kernel\PublishFinalizer($finConfig, $finStore, $finRegistry, $finSelfSync, $finBuilder))
+        ->run(['id' => 'mapping', 'self_test' => true, 'backup' => (string)($finDeferredSelf['backup'] ?? '')]);
+    $finSiteAfterSelfFail = (string)file_get_contents($finSite);
+    $finMapSelfFail = $finRegistry->mappingState();
+    check(
+        ($finSelfFail['ok'] ?? true) === false
+            && $finSiteAfterSelfFail === $finOriginalSite
+            && !str_contains($finSiteAfterSelfFail, \Streaming\Kernel\PublishFragment::REGION_BEGIN)
+            && ($finMapSelfFail['pending'] ?? true) === false
+            && str_contains((string)($finMapSelfFail['error'] ?? ''), '自测失败'),
+        '2026-12-25 finalizer self-test failure restores original site',
+        json_encode(['run' => $finSelfFail, 'mapping' => $finMapSelfFail, 'siteRestored' => $finSiteAfterSelfFail === $finOriginalSite], JSON_UNESCAPED_UNICODE)
+    );
+    // Spawn 失败：恢复原始站点片段，返回失败状态（不能报已发布）。
+    $spawnBase = $tmp . '/spawnfail';
+    foreach (['config', 'tvlist', 'media/root', 'var/state'] as $spawnDir) {
+        @mkdir($spawnBase . '/' . $spawnDir, 0700, true);
+    }
+    $spawnSite = $spawnBase . '/site.caddy';
+    $spawnOriginal = "http://:18100 {\n\troute {\n\t\trespond \"ok\"\n\t}\n}\n";
+    file_put_contents($spawnSite, $spawnOriginal);
+    $spawnBackup = $spawnBase . '/orig-backup';
+    @mkdir($spawnBackup, 0700, true);
+    file_put_contents($spawnBackup . '/site.caddy', $spawnOriginal);
+    $spawnRegistry = new \Streaming\Kernel\PublishRegistry($spawnBase . '/config/publish.json');
+    $spawnRegistry->saveSettings(['defaultPath' => '/', 'root' => $spawnBase . '/media/root', 'aliases' => [], 'port' => 0]);
+    $spawnConfig = $autoConfig;
+    $spawnConfig['paths']['config'] = $spawnBase . '/config';
+    $spawnConfig['paths']['tvlist'] = $spawnBase . '/tvlist';
+    $spawnConfig['paths']['media'] = $spawnBase . '/media';
+    $spawnConfig['paths']['logs'] = $spawnBase . '/logs';
+    $spawnConfig['paths']['root'] = $spawnBase;
+    $spawnConfig['publish'] = array_merge(is_array($autoConfig['publish'] ?? null) ? $autoConfig['publish'] : [], [
+        'site_fragment' => $spawnSite,
+        'caddy_bin' => $spawnBase . '/missing-caddy',
+        'frampp_bin' => $spawnBase . '/missing-frampp',
+        'rules_dir' => $spawnBase . '/var/state/caddy',
+        'port' => 18100,
+    ]);
+    $spawnSync = static function (array $entries, bool $selfTest, array $publishSettings) use ($spawnSite, $spawnBackup, $spawnOriginal): array {
+        // 模拟 defer 已写入新片段（带映射区），原始片段保存在 backup。
+        file_put_contents($spawnSite, "http://:18100 {\n\troute {\n\t\t# " . \Streaming\Kernel\PublishFragment::REGION_BEGIN . "\n\t\trespond \"new\"\n\t}\n}\n");
+        return [
+            'pending' => true, 'applied' => false, 'mode' => 'access_filter',
+            'groups' => count($entries), 'backup' => $spawnBackup, 'stream_site' => '',
+        ];
+    };
+    $spawnServer = new \Streaming\Control\ControlServer(
+        'tcp://127.0.0.1:19991', $store, $autoEngine, $autoSup, $autoContext, $spawnConfig, $spawnSync, null
+    );
+    $spawnGenBefore = $spawnRegistry->generation();
+    $spawnSave = $spawnServer->handle([
+        'request_id' => 'spawn-fail-save', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'spawnfail', 'raw' => $autoRaw, 'if_digest' => ''],
+    ]);
+    $spawnState = $spawnRegistry->mappingState();
+    $spawnEntry = null;
+    foreach ($spawnRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === 'spawnfail' && !empty($candidateEntry['auto_publish'])) {
+            $spawnEntry = $candidateEntry;
+        }
+    }
+    $spawnSiteAfter = (string)file_get_contents($spawnSite);
+    check(
+        ($spawnSave['ok'] ?? false) === true
+            && ($spawnSave['data']['publish']['ok'] ?? true) === false
+            && ($spawnSave['data']['publish']['status'] ?? '') === 'error'
+            && ($spawnSave['data']['publish']['state'] ?? '') === 'failed'
+            && str_contains((string)($spawnSave['data']['publish']['reason'] ?? ''), '无法启动发布生效任务')
+            && is_file($spawnBase . '/tvlist/spawnfail.tvlist')
+            && $spawnSiteAfter === $spawnOriginal
+            && !str_contains($spawnSiteAfter, \Streaming\Kernel\PublishFragment::REGION_BEGIN)
+            && ($spawnState['pending'] ?? true) === false
+            && ($spawnState['applied'] ?? true) === false
+            && str_contains((string)($spawnState['error'] ?? ''), '无法启动发布生效任务')
+            && is_array($spawnEntry)
+            && ($spawnEntry['apply_state'] ?? '') === 'failed'
+            && $spawnRegistry->generation() === $spawnGenBefore,
+        '2026-12-25 finalizer spawn failure restores site and returns error instead of published',
+        json_encode(['publish' => $spawnSave['data']['publish'] ?? $spawnSave['message'] ?? null, 'mapping' => $spawnState, 'entry' => $spawnEntry, 'siteRestored' => $spawnSiteAfter === $spawnOriginal], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    // 其余发布写路径在 spawn 失败时也必须返回失败（不能报 removed/applied/ok 成功）。
+    $spawnNoneRaw = $autoRaw . "#publish.policy none\n";
+    $spawnNoneSwitch = $spawnServer->handle([
+        'request_id' => 'spawn-fail-none', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'spawnfail', 'raw' => $spawnNoneRaw, 'if_digest' => (string)($spawnSave['data']['digest'] ?? '')],
+    ]);
+    $spawnAutoAfterNone = null;
+    foreach ($spawnRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === 'spawnfail' && !empty($candidateEntry['auto_publish'])) {
+            $spawnAutoAfterNone = $candidateEntry;
+        }
+    }
+    check(
+        ($spawnNoneSwitch['ok'] ?? false) === true
+            && ($spawnNoneSwitch['data']['publish']['ok'] ?? true) === false
+            && ($spawnNoneSwitch['data']['publish']['status'] ?? '') === 'error'
+            && str_contains((string)($spawnNoneSwitch['data']['publish']['reason'] ?? ''), '无法启动发布生效任务')
+            && is_array($spawnAutoAfterNone)
+            && ($spawnAutoAfterNone['apply_state'] ?? '') === 'failed'
+            && (string)file_get_contents($spawnSite) === $spawnOriginal
+            && str_contains((string)($spawnRegistry->mappingState()['error'] ?? ''), '无法启动发布生效任务'),
+        '2026-12-25 process-only switch finalizer spawn failure returns error and restores entry/site',
+        json_encode(['publish' => $spawnNoneSwitch['data']['publish'] ?? $spawnNoneSwitch['code'] ?? null, 'entry' => $spawnAutoAfterNone], JSON_UNESCAPED_UNICODE)
+    );
+    $spawnManual = $spawnServer->handle([
+        'request_id' => 'spawn-fail-manual-save', 'actor' => 'test', 'action' => 'publish.save',
+        'payload' => ['channel' => 'spawnfail', 'output' => 'hls', 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'access' => 'intranet'],
+    ]);
+    $spawnManualEntry = null;
+    foreach ($spawnRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === 'spawnfail' && empty($candidateEntry['auto_publish'])) {
+            $spawnManualEntry = $candidateEntry;
+        }
+    }
+    $spawnApplyFail = $spawnServer->handle([
+        'request_id' => 'spawn-fail-apply', 'actor' => 'test', 'action' => 'publish.apply',
+        'payload' => ['id' => (string)($spawnManualEntry['id'] ?? '')],
+    ]);
+    $spawnDeleteFail = $spawnServer->handle([
+        'request_id' => 'spawn-fail-delete', 'actor' => 'test', 'action' => 'publish.delete',
+        'payload' => ['id' => (string)($spawnManualEntry['id'] ?? '')],
+    ]);
+    $spawnManualAfter = $spawnRegistry->find((string)($spawnManualEntry['id'] ?? ''));
+    check(
+        ($spawnManual['ok'] ?? true) === false
+            && ($spawnManual['code'] ?? '') === 'publish.apply_failed'
+            && is_array($spawnManualEntry)
+            && ($spawnManualEntry['apply_state'] ?? '') === 'failed'
+            && ($spawnApplyFail['ok'] ?? true) === false
+            && ($spawnApplyFail['code'] ?? '') === 'publish.apply_failed'
+            && ($spawnDeleteFail['ok'] ?? true) === false
+            && ($spawnDeleteFail['code'] ?? '') === 'publish.apply_failed'
+            && is_array($spawnManualAfter)
+            && (string)file_get_contents($spawnSite) === $spawnOriginal,
+        '2026-12-25 manual publish/save/apply/delete return error on finalizer spawn failure',
+        json_encode([
+            'save' => [$spawnManual['ok'] ?? null, $spawnManual['code'] ?? null],
+            'apply' => [$spawnApplyFail['ok'] ?? null, $spawnApplyFail['code'] ?? null],
+            'delete' => [$spawnDeleteFail['ok'] ?? null, $spawnDeleteFail['code'] ?? null],
+            'entry' => $spawnManualEntry, 'entryAfter' => $spawnManualAfter,
+        ], JSON_UNESCAPED_UNICODE)
+    );
+
+    // B. 发布代次：finalizer 执行期间若有新请求，旧 finalizer 不得覆盖新 pending 状态。
+    $finRegistry->saveMappingState(['applied' => false, 'pending' => true, 'at' => time(), 'error' => '', 'error_code' => '']);
+    $finRegistry->bumpGeneration();
+    $finRunBump = static function (array $command) use (&$finRegistry): array {
+        if (in_array('restart', $command, true)) {
+            $finRegistry->bumpGeneration();
+        }
+        return ['exit' => 0, 'out' => '', 'err' => ''];
+    };
+    $finBumpSync = new \Streaming\Kernel\PublishAccessSync($finConfig, $finRunBump, $finHttp, $finNoSleep);
+    $finSup = (new \Streaming\Kernel\PublishFinalizer($finConfig, $finStore, $finRegistry, $finBumpSync, $finBuilder))
+        ->run(['id' => 'mapping', 'self_test' => false]);
+    $finMapSup = $finRegistry->mappingState();
+    check(
+        ($finSup['superseded'] ?? false) === true
+            && ($finMapSup['pending'] ?? false) === true,
+        '2026-12-25 finalizer skips state write when a newer publish generation superseded it',
+        json_encode(['sup' => $finSup, 'mapping' => $finMapSup], JSON_UNESCAPED_UNICODE)
+    );
+    // 队列中的旧 finalizer（payload 代次低于当前代次）必须直接跳过，不重复 apply/restart。
+    $finRegistry->bumpGeneration();
+    $finCurrentGen = $finRegistry->generation();
+    $finStaleGen = max(1, $finCurrentGen - 1);
+    $finRunCount = 0;
+    $finCountRun = static function (array $command) use (&$finRunCount): array {
+        $finRunCount++;
+        return ['exit' => 0, 'out' => '', 'err' => ''];
+    };
+    $finCountSync = new \Streaming\Kernel\PublishAccessSync($finConfig, $finCountRun, $finHttp, $finNoSleep);
+    $finRegistry->saveMappingState(['applied' => false, 'pending' => true, 'at' => time(), 'error' => '', 'error_code' => '']);
+    $finStale = (new \Streaming\Kernel\PublishFinalizer($finConfig, $finStore, $finRegistry, $finCountSync, $finBuilder))
+        ->run(['id' => 'mapping', 'self_test' => false, 'generation' => $finStaleGen]);
+    check(
+        ($finStale['superseded'] ?? false) === true
+            && $finRunCount === 0
+            && ($finRegistry->mappingState()['pending'] ?? false) === true,
+        '2026-12-25 queued finalizer skips when payload generation is older than current',
+        json_encode(['run' => $finStale, 'runCalls' => $finRunCount, 'gen' => [$finStaleGen, $finCurrentGen]], JSON_UNESCAPED_UNICODE)
+    );
+
+    // C. 全局服务访问设置变更：重建自动入口，旧前缀失效且无重复映射。
+    $autoDigest0 = (string)($autoServer->handle(['request_id' => 'set-d0', 'actor' => 'test', 'action' => 'publish.settings', 'payload' => []])['data']['digest'] ?? '');
+    $autoSettingsPath = $autoServer->handle([
+        'request_id' => 'set-path', 'actor' => 'test', 'action' => 'publish.settings.save',
+        'payload' => ['defaultPath' => '/live', 'root' => $autoRoot, 'aliases' => [], 'if_digest' => $autoDigest0],
+    ]);
+    $autoSyncAfterPath = (array)($autoSyncCalls[count($autoSyncCalls) - 1] ?? []);
+    $autoPathCount = 0;
+    $autoPathValue = '';
+    foreach ($autoSyncAfterPath as $se) {
+        if (is_array($se) && ($se['channel'] ?? '') === 'autopub' && ($se['mode'] ?? '') === 'frampp-subpath') {
+            $autoPathCount++;
+            $autoPathValue = (string)($se['path'] ?? '');
+        }
+    }
+    $autoEntryAfterPath = null;
+    foreach ($autoRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === 'autopub' && !empty($candidateEntry['auto_publish'])) {
+            $autoEntryAfterPath = $candidateEntry;
+        }
+    }
+    check(
+        ($autoSettingsPath['ok'] ?? false) === true
+            && $autoPathCount === 1
+            && $autoPathValue === '/live/' . $autoChannelId
+            && is_array($autoEntryAfterPath)
+            && ($autoEntryAfterPath['path'] ?? '') === '/live/' . $autoChannelId
+            && ($autoEntryAfterPath['url'] ?? '') === '/live/' . $autoChannelId . '/playlist.m3u8',
+        '2026-12-25 publish settings defaultPath change rebuilds auto entry without duplicate mappings',
+        json_encode(['settings' => $autoSettingsPath['data'] ?? $autoSettingsPath['code'] ?? null, 'count' => $autoPathCount, 'path' => $autoPathValue, 'entry' => $autoEntryAfterPath], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    $autoDigest1 = (string)($autoSettingsPath['data']['digest'] ?? '');
+    $autoRoot2 = $autoBase . '/media/root2';
+    @mkdir($autoRoot2, 0700, true);
+    $autoSettingsRoot = $autoServer->handle([
+        'request_id' => 'set-root', 'actor' => 'test', 'action' => 'publish.settings.save',
+        'payload' => ['defaultPath' => '/', 'root' => $autoRoot2, 'aliases' => [], 'if_digest' => $autoDigest1],
+    ]);
+    $autoSyncAfterRoot = (array)($autoSyncCalls[count($autoSyncCalls) - 1] ?? []);
+    $autoRootEntry = null;
+    $autoRootMapped = 0;
+    $autoFollowId = 'autofail';
+    foreach ($autoRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === 'autofail' && !empty($candidateEntry['auto_publish'])) {
+            $autoFollowId = (string)($candidateEntry['channel_id'] ?? 'autofail');
+        }
+    }
+    foreach ($autoSyncAfterRoot as $se) {
+        if (is_array($se) && ($se['channel'] ?? '') === 'autofail' && ($se['mode'] ?? '') === 'frampp-subpath') {
+            $autoRootMapped++;
+            $autoRootEntry = $se;
+        }
+    }
+    check(
+        ($autoSettingsRoot['ok'] ?? false) === true
+            && $autoRootMapped === 1
+            && is_array($autoRootEntry)
+            && ($autoRootEntry['path'] ?? '') === '/' . $autoFollowId
+            && str_starts_with((string)($autoRootEntry['target'] ?? ''), $autoRoot2 . '/'),
+        '2026-12-25 publish settings root change moves mapping target and removes old mapping',
+        json_encode(['settings' => $autoSettingsRoot['data'] ?? $autoSettingsRoot['code'] ?? null, 'count' => $autoRootMapped, 'entry' => $autoRootEntry], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+
+    // D. 历史频道无自动入口：切换 none / 删除频道仍重新应用并移除派生映射。
+    $legacyNoneRaw = $autoRaw . "#publish.policy none\n";
+    $autoLegacySave = $autoServer->handle([
+        'request_id' => 'legacy-none-save', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'legacynone', 'raw' => $autoRaw, 'if_digest' => ''],
+    ]);
+    $legacyEntryId = '';
+    foreach ($autoRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === 'legacynone' && !empty($candidateEntry['auto_publish'])) {
+            $legacyEntryId = (string)($candidateEntry['id'] ?? '');
+        }
+    }
+    $autoRegistry->delete($legacyEntryId);
+    $autoRegistry->clearAutoSuppression('legacynone');
+    $autoLegacyBefore = count($autoSyncCalls);
+    $autoLegacyNone = $autoServer->handle([
+        'request_id' => 'legacy-none-switch', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'legacynone', 'raw' => $legacyNoneRaw, 'if_digest' => (string)($autoLegacySave['data']['digest'] ?? '')],
+    ]);
+    $autoLegacyNoneEntries = (array)($autoSyncCalls[count($autoSyncCalls) - 1] ?? []);
+    $autoLegacyNoneMapped = false;
+    foreach ($autoLegacyNoneEntries as $se) {
+        if (is_array($se) && ($se['channel'] ?? '') === 'legacynone') {
+            $autoLegacyNoneMapped = true;
+        }
+    }
+    check(
+        ($autoLegacySave['ok'] ?? false) === true
+            && ($autoLegacyNone['ok'] ?? false) === true
+            && count($autoSyncCalls) > $autoLegacyBefore
+            && !$autoLegacyNoneMapped,
+        '2026-12-25 switching process-only for channel without auto entry still re-applies mapping',
+        json_encode(['save' => $autoLegacySave['data']['publish'] ?? null, 'switch' => $autoLegacyNone['data']['publish'] ?? null, 'mapped' => $autoLegacyNoneMapped], JSON_UNESCAPED_UNICODE)
+    );
+    $autoDelLegacySave = $autoServer->handle([
+        'request_id' => 'legacy-del-save', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'legacydel', 'raw' => $autoRaw, 'if_digest' => ''],
+    ]);
+    $legacyDelId = '';
+    foreach ($autoRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === 'legacydel' && !empty($candidateEntry['auto_publish'])) {
+            $legacyDelId = (string)($candidateEntry['id'] ?? '');
+        }
+    }
+    $autoRegistry->delete($legacyDelId);
+    $autoRegistry->clearAutoSuppression('legacydel');
+    $autoLegacyDelBefore = count($autoSyncCalls);
+    $autoLegacyDel = $autoServer->handle([
+        'request_id' => 'legacy-del', 'actor' => 'test', 'action' => 'config.delete',
+        'payload' => ['channel' => 'legacydel'],
+    ]);
+    $autoLegacyDelEntries = (array)($autoSyncCalls[count($autoSyncCalls) - 1] ?? []);
+    $autoLegacyDelMapped = false;
+    foreach ($autoLegacyDelEntries as $se) {
+        if (is_array($se) && ($se['channel'] ?? '') === 'legacydel') {
+            $autoLegacyDelMapped = true;
+        }
+    }
+    check(
+        ($autoDelLegacySave['ok'] ?? false) === true
+            && ($autoLegacyDel['ok'] ?? false) === true
+            && count($autoSyncCalls) > $autoLegacyDelBefore
+            && !$autoLegacyDelMapped,
+        '2026-12-25 deleting channel without auto entry still re-applies and removes derived mapping',
+        json_encode(['delete' => $autoLegacyDel['data']['publish'] ?? null, 'mapped' => $autoLegacyDelMapped], JSON_UNESCAPED_UNICODE)
+    );
+
+    // E. 自动入口：编辑默认前缀保留来源、删除后抑制重建、访问策略继承手动入口。
+    $autoManageSave = $autoServer->handle([
+        'request_id' => 'auto-manage-save', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'automanage', 'raw' => $autoRaw, 'if_digest' => ''],
+    ]);
+    $autoManageEntry = null;
+    foreach ($autoRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === 'automanage' && !empty($candidateEntry['auto_publish'])) {
+            $autoManageEntry = $candidateEntry;
+        }
+    }
+    $autoManageEdit = $autoServer->handle([
+        'request_id' => 'auto-manage-edit', 'actor' => 'test', 'action' => 'publish.save',
+        'payload' => [
+            'id' => (string)($autoManageEntry['id'] ?? ''), 'channel' => 'automanage',
+            'output' => (string)($autoManageEntry['output'] ?? ''), 'kind' => 'HLS',
+            'mode' => 'frampp-subpath', 'path' => (string)($autoManageEntry['path'] ?? ''),
+            'access' => 'intranet',
+        ],
+    ]);
+    $autoManageEdited = $autoRegistry->find((string)($autoManageEntry['id'] ?? ''));
+    check(
+        ($autoManageSave['ok'] ?? false) === true && is_array($autoManageEntry)
+            && ($autoManageEdit['ok'] ?? false) === true
+            && is_array($autoManageEdited)
+            && !empty($autoManageEdited['auto_publish'])
+            && ($autoManageEdited['path'] ?? '') === (string)($autoManageEntry['path'] ?? ''),
+        '2026-12-25 editing auto entry with default prefix keeps auto source and path',
+        json_encode(['edit' => $autoManageEdit['data'] ?? $autoManageEdit['code'] ?? null, 'entry' => $autoManageEdited], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    // 手动入口 public 策略被后续自动入口继承。
+    $autoPublicChannel = 'autopub2';
+    $autoPublicSave = $autoServer->handle([
+        'request_id' => 'auto-public-save', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => $autoPublicChannel, 'raw' => $autoRaw, 'if_digest' => ''],
+    ]);
+    $autoPublicId = '';
+    foreach ($autoRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === $autoPublicChannel && !empty($candidateEntry['auto_publish'])) {
+            $autoPublicId = (string)($candidateEntry['channel_id'] ?? '');
+        }
+    }
+    $autoPublicManual = $autoServer->handle([
+        'request_id' => 'auto-public-manual', 'actor' => 'test', 'action' => 'publish.save',
+        'payload' => [
+            'channel' => $autoPublicChannel, 'output' => 'hls', 'kind' => 'HLS',
+            'mode' => 'frampp-subpath', 'access' => 'public',
+        ],
+    ]);
+    $autoPublicRetry = $autoServer->handle([
+        'request_id' => 'auto-public-retry', 'actor' => 'test', 'action' => 'publish.channel',
+        'payload' => ['channel' => $autoPublicChannel],
+    ]);
+    $autoPublicEntry = null;
+    foreach ($autoRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === $autoPublicChannel && !empty($candidateEntry['auto_publish'])) {
+            $autoPublicEntry = $candidateEntry;
+        }
+    }
+    check(
+        ($autoPublicSave['ok'] ?? false) === true
+            && ($autoPublicManual['ok'] ?? false) === true
+            && ($autoPublicRetry['ok'] ?? false) === true
+            && $autoPublicId !== ''
+            && is_array($autoPublicEntry)
+            && ($autoPublicEntry['access'] ?? '') === 'public',
+        '2026-12-25 auto entry inherits explicit access policy from same-channel manual entry',
+        json_encode(['retry' => $autoPublicRetry['data'] ?? $autoPublicRetry['code'] ?? null, 'entry' => $autoPublicEntry], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    // 手动入口存在时编辑自动入口：自动入口保存自己的策略，手动入口在派生层优先。
+    $autoPublicEditConflict = $autoServer->handle([
+        'request_id' => 'auto-public-edit-conflict', 'actor' => 'test', 'action' => 'publish.save',
+        'payload' => [
+            'id' => (string)($autoPublicEntry['id'] ?? ''),
+            'channel' => $autoPublicChannel, 'output' => (string)($autoPublicEntry['output'] ?? ''),
+            'kind' => 'HLS', 'mode' => 'frampp-subpath', 'path' => (string)($autoPublicEntry['path'] ?? ''),
+            'access' => 'intranet',
+        ],
+    ]);
+    $autoPublicEntryConflict = $autoRegistry->find((string)($autoPublicEntry['id'] ?? ''));
+    $autoManualAfterEdit = null;
+    foreach ($autoRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === $autoPublicChannel && empty($candidateEntry['auto_publish'])
+            && ($candidateEntry['mode'] ?? '') === 'frampp-subpath') {
+            $autoManualAfterEdit = $candidateEntry;
+        }
+    }
+    check(
+        ($autoPublicEditConflict['ok'] ?? false) === true
+            && is_array($autoPublicEntryConflict)
+            && ($autoPublicEntryConflict['access'] ?? '') === 'intranet'
+            && is_array($autoManualAfterEdit)
+            && ($autoManualAfterEdit['access'] ?? '') === 'public',
+        '2026-12-28 editing auto access keeps its own policy while manual entry stays effective',
+        json_encode(['edit' => $autoPublicEditConflict['data']['entry'] ?? $autoPublicEditConflict['code'] ?? null, 'entry' => $autoPublicEntryConflict, 'manual' => $autoManualAfterEdit], JSON_UNESCAPED_UNICODE)
+    );
+    // 删除手动 public 入口后恢复自动入口自身策略（前述编辑已把自动策略设为 intranet）；派生映射也回到 intranet。
+    $autoPublicManualId = (string)($autoPublicManual['data']['entry']['id'] ?? '');
+    $autoRevokeDelete = $autoServer->handle([
+        'request_id' => 'auto-public-revoke', 'actor' => 'test', 'action' => 'publish.delete',
+        'payload' => ['id' => $autoPublicManualId],
+    ]);
+    $autoPublicEntryAfter = null;
+    foreach ($autoRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === $autoPublicChannel && !empty($candidateEntry['auto_publish'])) {
+            $autoPublicEntryAfter = $candidateEntry;
+        }
+    }
+    $autoRevokeSync = (array)($autoSyncCalls[count($autoSyncCalls) - 1] ?? []);
+    $autoRevokeAccess = [];
+    foreach ($autoRevokeSync as $se) {
+        if (is_array($se) && ($se['channel'] ?? '') === $autoPublicChannel && ($se['mode'] ?? '') === 'frampp-subpath') {
+            $autoRevokeAccess[] = (string)($se['access'] ?? '');
+        }
+    }
+    check(
+        $autoPublicManualId !== ''
+            && ($autoRevokeDelete['ok'] ?? false) === true
+            && is_array($autoPublicEntryAfter)
+            && ($autoPublicEntryAfter['access'] ?? '') === 'intranet'
+            && $autoRevokeAccess !== []
+            && array_unique($autoRevokeAccess) === ['intranet'],
+        '2026-12-28 deleting manual public entry restores auto entry own policy',
+        json_encode(['delete' => $autoRevokeDelete['data'] ?? $autoRevokeDelete['code'] ?? null, 'entry' => $autoPublicEntryAfter, 'access' => $autoRevokeAccess], JSON_UNESCAPED_UNICODE)
+    );
+    // 删除自动入口：立即重新应用并抑制自动映射重建；频道下次保存/重试再重建。
+    $autoDelAutoBefore = count($autoSyncCalls);
+    $autoDelAuto = $autoServer->handle([
+        'request_id' => 'auto-del-entry', 'actor' => 'test', 'action' => 'publish.delete',
+        'payload' => ['id' => (string)($autoManageEntry['id'] ?? '')],
+    ]);
+    $autoDelAutoEntries = (array)($autoSyncCalls[count($autoSyncCalls) - 1] ?? []);
+    $autoDelAutoMapped = false;
+    foreach ($autoDelAutoEntries as $se) {
+        if (is_array($se) && ($se['channel'] ?? '') === 'automanage') {
+            $autoDelAutoMapped = true;
+        }
+    }
+    $autoDelAutoSuppressed = $autoRegistry->suppressedChannels();
+    $autoRecreate = $autoServer->handle([
+        'request_id' => 'auto-recreate', 'actor' => 'test', 'action' => 'publish.channel',
+        'payload' => ['channel' => 'automanage'],
+    ]);
+    $autoRecreatedEntry = null;
+    foreach ($autoRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === 'automanage' && !empty($candidateEntry['auto_publish'])) {
+            $autoRecreatedEntry = $candidateEntry;
+        }
+    }
+    check(
+        ($autoDelAuto['ok'] ?? false) === true
+            && count($autoSyncCalls) > $autoDelAutoBefore
+            && !$autoDelAutoMapped
+            && !empty($autoDelAutoSuppressed['automanage'])
+            && ($autoRecreate['ok'] ?? false) === true
+            && is_array($autoRecreatedEntry)
+            && empty($autoRegistry->suppressedChannels()['automanage']),
+        '2026-12-25 deleting auto entry removes mapping immediately and channel retry rebuilds it',
+        json_encode(['deleted' => $autoDelAuto['data'] ?? $autoDelAuto['code'] ?? null, 'mapped' => $autoDelAutoMapped, 'suppressed' => array_keys($autoDelAutoSuppressed), 'recreated' => is_array($autoRecreatedEntry)], JSON_UNESCAPED_UNICODE)
+    );
+
+    // F. 状态语义：policy=none 有手动入口且映射已应用时不算 process_only；较早失败不覆盖后续成功。
+    $stCfg = $autoConfig;
+    $stCfg['paths']['config'] = $autoBase . '/state-config';
+    @mkdir($stCfg['paths']['config'], 0700, true);
+    $stRegistry = new \Streaming\Kernel\PublishRegistry($stCfg['paths']['config'] . '/publish.json');
+    $stRegistry->upsert([
+        'id' => 'man-none', 'channel' => 'mannone', 'channel_id' => 'mannone', 'output' => 'hls',
+        'kind' => 'HLS', 'mode' => 'frampp-subpath', 'path' => '/live/mannone',
+        'url' => '/live/mannone/playlist.m3u8', 'target' => $autoRoot . '/mannone',
+        'access' => 'public', 'allow' => [], 'deny' => [], 'status' => 'pending',
+    ]);
+    $stRegistry->upsert([
+        'id' => 'auto-stale', 'channel' => 'stalefail', 'channel_id' => 'stalefail', 'output' => 'hls',
+        'kind' => 'HLS', 'mode' => 'frampp-subpath', 'path' => '/stalefail',
+        'url' => '/stalefail/playlist.m3u8', 'target' => $autoRoot . '/stalefail',
+        'access' => 'intranet', 'allow' => [], 'deny' => [], 'status' => 'pending',
+        'auto_publish' => true, 'apply_state' => 'applied',
+    ]);
+    $stRegistry->saveMappingState(['applied' => true, 'pending' => false, 'at' => time(), 'error' => '', 'error_code' => '']);
+    $stKernel = new \Streaming\Http\HttpKernel(
+        $stCfg, $store, $autoEngine,
+        new \Streaming\Control\ControlClient('tcp://127.0.0.1:19994'), $autoContext, null, null
+    );
+    $stStateMethod = new ReflectionMethod($stKernel, 'publishStateFor');
+    $stNoneManual = (array)$stStateMethod->invoke($stKernel, 'mannone', ['urls' => ['/live/mannone/playlist.m3u8']], 'none');
+    $store->addEvent(null, 'stalefail', 'publish.auto_failed', null, 'FAILED', 'control', 'forced old failure');
+    $store->addEvent(null, '', 'publish.mapping_applied', null, 'applied', 'control', 'manual fix');
+    $stRecovered = (array)$stStateMethod->invoke($stKernel, 'stalefail', ['urls' => ['/stalefail/playlist.m3u8']], 'auto');
+    $store->addEvent(null, 'stalefail', 'publish.auto_failed', null, 'FAILED', 'control', 'forced new failure');
+    $stFailed = (array)$stStateMethod->invoke($stKernel, 'stalefail', ['urls' => ['/stalefail/playlist.m3u8']], 'auto');
+    check(
+        ($stNoneManual['policy'] ?? '') === 'none'
+            && ($stNoneManual['status'] ?? '') === 'published'
+            && ($stNoneManual['published'] ?? false) === true
+            && ($stNoneManual['state'] ?? '') === 'published',
+        '2026-12-25 policy none with applied manual entry reports published instead of process_only',
+        json_encode($stNoneManual, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    check(
+        ($stRecovered['status'] ?? '') === 'published' && ($stRecovered['published'] ?? false) === true
+            && ($stFailed['status'] ?? '') === 'error'
+            && str_contains((string)($stFailed['reason'] ?? ''), 'forced new failure'),
+        '2026-12-25 newer success clears old auto failure and a newer failure overrides success',
+        json_encode(['recovered' => $stRecovered, 'failed' => $stFailed], JSON_UNESCAPED_UNICODE)
+    );
+    // 策略 none 清理失败不能隐藏；手动删除自动入口后显示未发布/可重试；pending 超时视为失败。
+    $stRegistry->saveMappingState(['applied' => false, 'pending' => false, 'at' => time(), 'error' => 'forced cleanup failure', 'error_code' => 'publish.apply_failed']);
+    $stNoneFail = (array)$stStateMethod->invoke($stKernel, 'nonefail', [], 'none');
+    check(
+        ($stNoneFail['status'] ?? '') === 'error'
+            && ($stNoneFail['state'] ?? '') === 'failed'
+            && str_contains((string)($stNoneFail['reason'] ?? ''), 'forced cleanup failure')
+            && ($stNoneFail['retryable'] ?? false) === true,
+        '2026-12-25 process-only policy exposes cleanup failure instead of process_only',
+        json_encode($stNoneFail, JSON_UNESCAPED_UNICODE)
+    );
+    $stRegistry->saveMappingState(['applied' => true, 'pending' => false, 'at' => time(), 'error' => '', 'error_code' => '']);
+    $stRegistry->suppressAuto('suppch');
+    $stSuppressed = (array)$stStateMethod->invoke($stKernel, 'suppch', ['urls' => ['/suppch/playlist.m3u8']], 'auto');
+    $stMappingMethod = new ReflectionMethod($stKernel, 'publishMappingData');
+    $stRegistry->suppressAuto('autopub');
+    $stMapData = (array)$stMappingMethod->invoke($stKernel);
+    check(
+        ($stSuppressed['status'] ?? '') === 'unpublished'
+            && ($stSuppressed['published'] ?? true) === false
+            && ($stSuppressed['state'] ?? '') === 'unpublished'
+            && ($stSuppressed['retryable'] ?? false) === true
+            && ($stMapData['exposure']['autopub']['suppressed'] ?? false) === true
+            && ($stMapData['exposure']['autopub']['urls'] ?? ['x']) === [],
+        '2026-12-25 suppressed auto entry reports unpublished/retryable and exposure has no URLs',
+        json_encode(['state' => $stSuppressed, 'exposure' => $stMapData['exposure']['autopub'] ?? null], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    // 抑制自动入口但同时有手动入口：exposure 必须保留手动 URL（不能整频道清空）。
+    $stRegistry->saveSettings($autoRegistry->settings());
+    $stAutoFailEntry = null;
+    foreach ($autoRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === 'autofail' && !empty($candidateEntry['auto_publish'])) {
+            $stAutoFailEntry = $candidateEntry;
+        }
+    }
+    $stManualTarget = (string)($stAutoFailEntry['target'] ?? '');
+    $stRegistry->upsert([
+        'id' => 'man-autofail', 'channel' => 'autofail', 'channel_id' => (string)($stAutoFailEntry['channel_id'] ?? 'autofail'),
+        'output' => 'hls', 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'path' => '/live/autofail',
+        'url' => '/live/autofail/playlist.m3u8', 'target' => $stManualTarget,
+        'access' => 'public', 'allow' => [], 'deny' => [], 'status' => 'pending',
+    ]);
+    $stRegistry->suppressAuto('autofail');
+    $stRegistry->saveMappingState(['applied' => true, 'pending' => false, 'at' => time(), 'error' => '', 'error_code' => '']);
+    $stMapManual = (array)$stMappingMethod->invoke($stKernel);
+    $stManualExposure = $stMapManual['exposure']['autofail'] ?? null;
+    $stManualState = (array)$stStateMethod->invoke($stKernel, 'autofail', is_array($stManualExposure) ? $stManualExposure : null, 'auto');
+    check(
+        is_array($stManualExposure)
+            && ($stManualExposure['suppressed'] ?? false) === true
+            && in_array('/live/autofail/playlist.m3u8', (array)($stManualExposure['urls'] ?? []), true)
+            && (($stManualExposure['outputs'][0]['urls'] ?? []) === ['/live/autofail/playlist.m3u8'])
+            && (($stManualExposure['outputs'][0]['service_access']['url'] ?? '') === '/live/autofail/playlist.m3u8')
+            && ($stManualState['status'] ?? '') === 'published'
+            && ($stManualState['published'] ?? false) === true,
+        '2026-12-25 suppressed auto entry keeps manual exposure URLs and published state',
+        json_encode(['exposure' => $stManualExposure, 'state' => $stManualState], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    $stRegistry->saveMappingState(['applied' => false, 'pending' => true, 'at' => time() - 200, 'error' => '', 'error_code' => '']);
+    $stTimedOut = (array)$stStateMethod->invoke($stKernel, 'timeoutch', ['urls' => ['/timeoutch/playlist.m3u8']], 'auto');
+    check(
+        ($stTimedOut['status'] ?? '') === 'error'
+            && ($stTimedOut['state'] ?? '') === 'failed'
+            && str_contains((string)($stTimedOut['reason'] ?? ''), '超时')
+            && ($stTimedOut['retryable'] ?? false) === true,
+        '2026-12-25 stale pending finalizer state times out as failure with retry',
+        json_encode($stTimedOut, JSON_UNESCAPED_UNICODE)
+    );
+
+    // G. 已发布但频道默认停用：探针 404 标未启动（disabled），不算发布失败；运行中仍 404 才算 error。
+    $store->upsertChannel('probeme', 'transcode', 'd', false, 'probeme');
+    $store->setDesiredState('probeme', 'off');
+    $store->setObservedState('probeme', 'STOPPED');
+    $probeServiceMethod = new ReflectionMethod($stKernel, 'probeService');
+    $stoppedProbe = new \Streaming\Kernel\PublishProbe('http://127.0.0.1:18100', static function (string $url): array {
+        return ['status' => 404, 'body' => '', 'latency_ms' => 1];
+    });
+    $probeEntry = [
+        'id' => 'auto-probe', 'channel' => 'probeme', 'channel_id' => 'probeme', 'output' => 'hls',
+        'kind' => 'HLS', 'mode' => 'frampp-subpath', 'path' => '/probeme',
+        'url' => '/probeme/playlist.m3u8', 'target' => $autoRoot . '/probeme', 'segment' => '2',
+        'access' => 'intranet', 'allow' => [], 'deny' => [], 'status' => 'pending', 'auto_publish' => true,
+    ];
+    $probeStopped = (array)$probeServiceMethod->invoke($stKernel, $stoppedProbe, $probeEntry);
+    $store->setDesiredState('probeme', 'on');
+    $store->setObservedState('probeme', 'RUNNING');
+    $probeRunning = (array)$probeServiceMethod->invoke($stKernel, $stoppedProbe, $probeEntry);
+    check(
+        ($probeStopped['status'] ?? '') === 'disabled'
+            && str_contains((string)($probeStopped['note'] ?? ''), '频道未启动')
+            && ($probeRunning['status'] ?? '') === 'error',
+        '2026-12-25 stopped channel 404 is not counted as publish error while running channel 404 is',
+        json_encode(['stopped' => $probeStopped, 'running' => $probeRunning], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+
+    // H. 非法 publish.policy 不被静默当成 auto，保存返回 422 且不落盘。
+    $badPolicyRaw = $autoRaw . "#publish.policy sometimes\n";
+    $badPolicySave = $autoServer->handle([
+        'request_id' => 'bad-policy-save', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'badpolicy', 'raw' => $badPolicyRaw, 'if_digest' => ''],
+    ]);
+    $badPolicyLoader = null;
+    try {
+        (new ConfigLoader())->loadString($badPolicyRaw, 'badpolicy');
+    } catch (\Throwable $e) {
+        $badPolicyLoader = $e->getMessage();
+    }
+    check(
+        ($badPolicySave['ok'] ?? true) === false
+            && ($badPolicySave['code'] ?? '') === 'config.invalid'
+            && ($badPolicySave['status'] ?? 0) === 422
+            && !is_file($autoBase . '/tvlist/badpolicy.tvlist')
+            && str_contains((string)$badPolicyLoader, 'publish.policy'),
+        '2026-12-25 invalid publish.policy rejected with 422 instead of treated as auto',
+        json_encode(['save' => $badPolicySave, 'loader' => $badPolicyLoader], JSON_UNESCAPED_UNICODE)
+    );
+
+    // ===== 2026-12-28：新建频道默认启用并自动启动 =====
+    $asBase = $tmp . '/new-channel-autostart';
+    @mkdir($asBase . '/config', 0700, true);
+    @mkdir($asBase . '/tvlist', 0700, true);
+    @mkdir($asBase . '/media', 0700, true);
+    $asStore = \Streaming\Infrastructure\StateStore::open($asBase . '/state.sqlite');
+    $asSup = new \Streaming\Kernel\Supervisor($asStore, $backend);
+    $asContext = new \Streaming\Contract\RuntimeContext(
+        root: $root,
+        paths: [
+            'root' => $root,
+            'config' => $asBase . '/config',
+            'encoding_params' => $root . '/config/encoding-params',
+            'tvlist' => $asBase . '/tvlist',
+            'media' => $asBase . '/media',
+            'logs' => $asBase . '/logs',
+        ],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: null,
+        storage: ['tmpfs' => ['serviceRoot' => 'svc-as', 'preferMount' => ''], 'memorySweepSeconds' => 15, 'memoryHotInterval' => 1],
+    );
+    $asEngine = new \Streaming\Kernel\ReconcileEngine(
+        store: $asStore,
+        loader: new \Streaming\Kernel\ConfigLoader(),
+        planner: $planner,
+        preflight: new \Streaming\Kernel\PreflightRunner(),
+        supervisor: $asSup,
+        context: $asContext,
+        tvlistDir: $asBase . '/tvlist',
+        skipPreflight: true,
+    );
+    $asConfig = $controlConfig;
+    $asConfig['paths']['config'] = $asBase . '/config';
+    $asConfig['paths']['root'] = $asBase;
+    $asConfig['paths']['tvlist'] = $asBase . '/tvlist';
+    $asConfig['paths']['media'] = $asBase . '/media';
+    $asConfig['paths']['logs'] = $asBase . '/logs';
+    $asConfig['storage'] = ['tmpfs' => ['serviceRoot' => 'svc-as', 'preferMount' => ''], 'memorySweepSeconds' => 15, 'memoryHotInterval' => 1];
+    $asConfig['runtime']['max_spawn_per_cycle'] = 3;
+    // follow 输出根显式化，便于断言输出目录使用最终 channel_id。
+    @mkdir($asBase . '/media/root', 0700, true);
+    (new \Streaming\Kernel\PublishRegistry($asBase . '/config/publish.json'))->saveSettings([
+        'defaultPath' => '/', 'root' => $asBase . '/media/root', 'aliases' => [], 'port' => 0,
+    ]);
+    $asPubSync = static function (array $entries, bool $selfTest, array $publishSettings = []): array {
+        return ['applied' => true, 'mode' => 'access_filter', 'groups' => count($entries), 'site' => '/tmp/fake-as.caddy', 'rules' => [], 'backup' => ''];
+    };
+    $asServer = new \Streaming\Control\ControlServer(
+        'tcp://127.0.0.1:19993', $asStore, $asEngine, $asSup, $asContext, $asConfig, $asPubSync, null
+    );
+    $asRaw = "#type transcode\n#enabled true\n#publish.policy none\n#inputs.0.url rtsp://127.0.0.1/live/autostart\n"
+        . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+        . "#outputs.0.pathMode follow\n#outputs.0.storage.mode disk\n#storage.maxBytes 1048576\n";
+    $asSave = $asServer->handle([
+        'request_id' => 'autostart-new', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'autostartone', 'raw' => $asRaw, 'if_digest' => ''],
+    ]);
+    $asRow = $asStore->getChannel('autostartone');
+    $asRunning = false;
+    foreach ($asStore->listTasks('autostartone') as $asTask) {
+        if (in_array((string)($asTask['state'] ?? ''), ['RUNNING', 'STARTING', 'DEGRADED'], true)) {
+            $asRunning = true;
+        }
+    }
+    check(
+        ($asSave['ok'] ?? false) === true
+            && is_array($asRow)
+            && (int)($asRow['enabled'] ?? 0) === 1
+            && ($asRow['desired_state'] ?? '') === 'on'
+            && ($asSave['data']['auto_start']['attempted'] ?? false) === true
+            && ($asSave['data']['auto_start']['desired'] ?? '') === 'on'
+            && ($asSave['data']['auto_start']['ok'] ?? false) === true
+            && ($asSave['data']['auto_start']['spawned'] ?? 0) >= 1
+            && in_array((string)($asSave['data']['auto_start']['observed'] ?? ''), ['RUNNING', 'STARTING', 'DEGRADED'], true)
+            && $asRunning
+            && is_array($asSave['data']['reconcile']['channels'] ?? null),
+        '2026-12-28 new enabled channel defaults desired=on and attempts auto start',
+        json_encode(['auto_start' => $asSave['data']['auto_start'] ?? null, 'row' => $asRow, 'reconcile' => $asSave['data']['reconcile'] ?? null], JSON_UNESCAPED_UNICODE)
+    );
+    // 删除频道后同名重建：channels 旧行 desired_state=off 也必须重新置 on 并真正拉起任务。
+    $asRecreateFirst = $asServer->handle([
+        'request_id' => 'autostart-recreate-first', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'recreateone', 'raw' => $asRaw, 'if_digest' => ''],
+    ]);
+    $asDelete = $asServer->handle([
+        'request_id' => 'autostart-delete', 'actor' => 'test', 'action' => 'config.delete',
+        'payload' => ['channel' => 'recreateone'],
+    ]);
+    $asRowAfterDelete = $asStore->getChannel('recreateone');
+    $asRecreate = $asServer->handle([
+        'request_id' => 'autostart-recreate', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'recreateone', 'raw' => $asRaw, 'if_digest' => ''],
+    ]);
+    $asRecreateRow = $asStore->getChannel('recreateone');
+    $asRecreateRunning = false;
+    foreach ($asStore->listTasks('recreateone') as $asTask) {
+        if (in_array((string)($asTask['state'] ?? ''), ['RUNNING', 'STARTING', 'DEGRADED'], true)) {
+            $asRecreateRunning = true;
+        }
+    }
+    check(
+        ($asRecreateFirst['ok'] ?? false) === true
+            && ($asRecreateFirst['data']['auto_start']['ok'] ?? false) === true
+            && ($asDelete['ok'] ?? false) === true
+            && is_array($asRowAfterDelete)
+            && ($asRowAfterDelete['desired_state'] ?? '') === 'off'
+            && ($asRecreate['ok'] ?? false) === true
+            && ($asRecreate['data']['auto_start']['attempted'] ?? false) === true
+            && ($asRecreate['data']['auto_start']['ok'] ?? false) === true
+            && ($asRecreate['data']['auto_start']['desired'] ?? '') === 'on'
+            && ($asRecreate['data']['auto_start']['spawned'] ?? 0) >= 1
+            && is_array($asRecreateRow) && ($asRecreateRow['desired_state'] ?? '') === 'on'
+            && $asRecreateRunning,
+        '2026-12-28 delete then recreate same channel auto starts again',
+        json_encode(['first' => $asRecreateFirst['data']['auto_start'] ?? null, 'delete' => $asDelete['ok'] ?? null, 'afterDelete' => $asRowAfterDelete, 'recreate' => $asRecreate['data']['auto_start'] ?? null, 'running' => $asRecreateRunning], JSON_UNESCAPED_UNICODE)
+    );
+    $asSup->stopChannel('recreateone');
+    $asDisabledRaw = str_replace('#enabled true', '#enabled false', $asRaw);
+    $asDisabled = $asServer->handle([
+        'request_id' => 'autostart-disabled', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'autostartoff', 'raw' => $asDisabledRaw, 'if_digest' => ''],
+    ]);
+    $asDisabledRow = $asStore->getChannel('autostartoff');
+    check(
+        ($asDisabled['ok'] ?? false) === true
+            && ($asDisabled['data']['auto_start']['attempted'] ?? true) === false
+            && ($asDisabled['data']['auto_start']['desired'] ?? '') === 'off'
+            && is_array($asDisabledRow)
+            && (int)($asDisabledRow['enabled'] ?? 1) === 0
+            && ($asDisabledRow['desired_state'] ?? '') === 'off',
+        '2026-12-28 explicitly disabled new channel is not auto started',
+        json_encode(['auto_start' => $asDisabled['data']['auto_start'] ?? null, 'row' => $asDisabledRow], JSON_UNESCAPED_UNICODE)
+    );
+    // 管理员手工停止后编辑配置（#enabled 仍 true）不得把 desired_state 强行改回 on。
+    $asStore->setDesiredState('autostartone', 'off');
+    $asSup->stopChannel('autostartone');
+    $asRowBefore = $asStore->getChannel('autostartone');
+    $asEditRaw = str_replace("\n#inputs.0.url", "\n#description 编辑不改停止意图\n#inputs.0.url", $asRaw);
+    $asEdit = $asServer->handle([
+        'request_id' => 'autostart-edit-stopped', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'autostartone', 'raw' => $asEditRaw, 'if_digest' => (string)($asSave['data']['digest'] ?? '')],
+    ]);
+    $asRowAfter = $asStore->getChannel('autostartone');
+    check(
+        ($asEdit['ok'] ?? false) === true
+            && ($asRowBefore['desired_state'] ?? '') === 'off'
+            && is_array($asRowAfter) && ($asRowAfter['desired_state'] ?? '') === 'off'
+            && ($asEdit['data']['auto_start']['attempted'] ?? true) === false,
+        '2026-12-28 editing existing stopped channel preserves admin stop intent',
+        json_encode(['before' => $asRowBefore, 'after' => $asRowAfter, 'auto_start' => $asEdit['data']['auto_start'] ?? null], JSON_UNESCAPED_UNICODE)
+    );
+    $asSup->stopChannel('autostartone');
+    $asSup->stopChannel('autostartoff');
+    // 新建模板/向导默认与提示文案。
+    $asQuickSrc = (string)file_get_contents($root . '/src/Http/HttpKernel.php');
+    $asViewSrc = (string)file_get_contents($root . '/src/Http/View.php');
+    $asJsSrc = (string)file_get_contents($root . '/public/assets/app.js');
+    check(
+        str_contains($asQuickSrc, "\$lines = ['#type transcode', '#enabled true'];")
+            && str_contains($asViewSrc, "'enabled' => 'true'")
+            && str_contains($asViewSrc, '>启用（默认，创建后自动启动）</option>')
+            && str_contains($asViewSrc, '创建后默认启用并自动启动')
+            && str_contains($asJsSrc, '重试启动')
+            && str_contains($asJsSrc, 'auto_start'),
+        '2026-12-28 quick/advanced create defaults and UI reflect auto start',
+        json_encode([
+            'quick' => str_contains($asQuickSrc, "#enabled true"),
+            'view' => str_contains($asViewSrc, '创建后默认启用并自动启动'),
+            'js' => str_contains($asJsSrc, '重试启动'),
+        ], JSON_UNESCAPED_UNICODE)
+    );
+
+    // follow 输出目录必须使用最终入库 channel_id：显式 ID、自动派生、同名不同 ID。
+    $asFollowRaw = $asRaw;
+    $asPlanExplicit = $asEngine->planRaw('explicitname', $asFollowRaw, false, 'explicitid1');
+    $asPlanExplicitJson = json_encode(array_map(static fn ($p): array => $p->argv, $asPlanExplicit['plan']->processes), JSON_UNESCAPED_SLASHES);
+    $asExplicitSave = $asServer->handle([
+        'request_id' => 'follow-explicit-save', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'explicitname', 'raw' => $asFollowRaw, 'if_digest' => '', 'channel_id' => 'explicitid1'],
+    ]);
+    $asExplicitRow = $asStore->getChannel('explicitname');
+    $asExplicitPlan = $asEngine->planChannel('explicitname');
+    $asExplicitPlanJson = json_encode(array_map(static fn ($p): array => $p->argv, $asExplicitPlan['plan']->processes), JSON_UNESCAPED_SLASHES);
+    $asPlanDerived = $asEngine->planRaw('normalid', str_replace('#enabled true', '#enabled false', $asFollowRaw), false);
+    $asPlanDerivedJson = json_encode(array_map(static fn ($p): array => $p->argv, $asPlanDerived['plan']->processes), JSON_UNESCAPED_SLASHES);
+    $asPlanOtherId = $asEngine->planRaw('explicitname', $asFollowRaw, false, 'explicitid2');
+    $asPlanOtherIdJson = json_encode(array_map(static fn ($p): array => $p->argv, $asPlanOtherId['plan']->processes), JSON_UNESCAPED_SLASHES);
+    check(
+        ($asExplicitSave['ok'] ?? false) === true
+            && is_array($asExplicitRow) && ($asExplicitRow['channel_id'] ?? '') === 'explicitid1'
+            && str_contains($asPlanExplicitJson, $asBase . '/media/root/explicitid1')
+            && !str_contains($asPlanExplicitJson, $asBase . '/media/root/explicitname')
+            && str_contains($asExplicitPlanJson, $asBase . '/media/root/explicitid1')
+            && !str_contains($asExplicitPlanJson, $asBase . '/media/root/explicitname')
+            && str_contains($asPlanDerivedJson, $asBase . '/media/root/normalid')
+            && str_contains($asPlanOtherIdJson, $asBase . '/media/root/explicitid2')
+            && !str_contains($asPlanOtherIdJson, '/media/root/explicitid1'),
+        '2026-12-28 follow output directory uses final channel_id (explicit/derived/other id)',
+        json_encode([
+            'explicit' => $asExplicitPlanJson, 'derived' => $asPlanDerivedJson,
+            'otherId' => $asPlanOtherIdJson, 'row' => $asExplicitRow,
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    // 删除按同一 channel_id 定位内存/输出清理目标；同名重建仍沿用已入库 ID，不串到旧目录。
+    $asDeleteExplicit = $asServer->handle([
+        'request_id' => 'follow-explicit-delete', 'actor' => 'test', 'action' => 'config.delete',
+        'payload' => ['channel' => 'explicitname'],
+    ]);
+    $asRowAfterExplicitDelete = $asStore->getChannel('explicitname');
+    $asRecreateExplicit = $asServer->handle([
+        'request_id' => 'follow-explicit-recreate', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'explicitname', 'raw' => $asFollowRaw, 'if_digest' => ''],
+    ]);
+    $asRecreatePlan = $asEngine->planChannel('explicitname');
+    $asRecreatePlanJson = json_encode(array_map(static fn ($p): array => $p->argv, $asRecreatePlan['plan']->processes), JSON_UNESCAPED_SLASHES);
+    check(
+        ($asDeleteExplicit['ok'] ?? false) === true
+            && is_array($asRowAfterExplicitDelete)
+            && ($asRowAfterExplicitDelete['desired_state'] ?? '') === 'off'
+            && ($asRecreateExplicit['ok'] ?? false) === true
+            && ($asRecreateExplicit['data']['channel_id'] ?? '') === 'explicitid1'
+            && str_contains($asRecreatePlanJson, $asBase . '/media/root/explicitid1')
+            && !str_contains($asRecreatePlanJson, $asBase . '/media/root/explicitname'),
+        '2026-12-28 delete/recreate follow target stays on persisted channel_id',
+        json_encode(['delete' => $asDeleteExplicit['ok'] ?? null, 'recreate' => $asRecreateExplicit['data']['channel_id'] ?? null, 'plan' => $asRecreatePlanJson], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    $asSup->stopChannel('explicitname');
+    // ===== 2026-12-28：follow 输出未显式 storage.mode 时默认落内存盘，删除/停止清理也须按最终 channel_id =====
+    $fmemLinux = DIRECTORY_SEPARATOR === '/' && is_dir('/dev/shm') && \Streaming\Infrastructure\StorageGuard::isTmpfs('/dev/shm') === true;
+    $fmemBase = $tmp . '/follow-memory-delete';
+    @mkdir($fmemBase . '/config', 0700, true);
+    @mkdir($fmemBase . '/tvlist', 0700, true);
+    @mkdir($fmemBase . '/media', 0700, true);
+    @mkdir($fmemBase . '/logs', 0700, true);
+    $fmemServiceRoot = 'tva-fmem-' . bin2hex(random_bytes(4));
+    $fmemStorage = [
+        'tmpfs' => ['serviceRoot' => $fmemServiceRoot, 'preferMount' => '/dev/shm'],
+        'memorySweepSeconds' => 15,
+        'memoryHotInterval' => 1,
+    ];
+    (new \Streaming\Kernel\PublishRegistry($fmemBase . '/config/publish.json'))->saveSettings([
+        'defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'port' => 0,
+    ]);
+    // 关键：只有 pathMode follow，不写 outputs.0.storage.mode（生产 followid-qa 配置形态）。
+    $fmemRaw = "#type transcode\n#enabled false\n#publish.policy none\n#inputs.0.url rtsp://127.0.0.1/live/followmem\n"
+        . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+        . "#outputs.0.pathMode follow\n#outputs.0.segment 10\n#outputs.0.list 6\n"
+        . "#storage.maxBytes 1048576\n";
+    $fmemUnitApp = [
+        'paths' => ['config' => $fmemBase . '/config', 'media' => $fmemBase . '/media'],
+        'storage' => $fmemStorage,
+    ];
+    $fmemParsed = (new \Streaming\Kernel\ConfigLoader())->loadString($fmemRaw, 'followunit');
+    $fmemMemory = $fmemLinux
+        ? \Streaming\Infrastructure\TmpfsManager::channelMemoryOutputs($fmemUnitApp, $fmemParsed->data, 'fmemid1')
+        : [];
+    check(
+        $fmemLinux && count($fmemMemory) === 1
+            && ($fmemMemory[0]['mount'] ?? '') === '/dev/shm'
+            && ($fmemMemory[0]['root'] ?? '') === '/dev/shm/' . $fmemServiceRoot . '/fmemid1'
+            && ($fmemMemory[0]['legacy'] ?? true) === false,
+        '2026-12-28 follow output without storage.mode resolves to memory root by channel_id',
+        json_encode($fmemMemory, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    // 按解析出的实际根清理：只删目标频道目录，邻居目录保留；停止清空保留目录本身。
+    $fmemFakeMount = $fmemBase . '/fake-mount';
+    $fmemFakeService = $fmemFakeMount . '/svc';
+    $fmemFakeTarget = $fmemFakeService . '/memroot1';
+    $fmemFakeClear = $fmemFakeService . '/memclear1';
+    $fmemFakeNeighbor = $fmemFakeService . '/neighbor1';
+    @mkdir($fmemFakeTarget, 0700, true);
+    @mkdir($fmemFakeClear, 0700, true);
+    @mkdir($fmemFakeNeighbor, 0700, true);
+    file_put_contents($fmemFakeTarget . '/seg.ts', 'x');
+    file_put_contents($fmemFakeClear . '/seg.ts', 'x');
+    file_put_contents($fmemFakeNeighbor . '/keep.ts', 'keep');
+    $fmemFakeApp = ['storage' => ['tmpfs' => ['serviceRoot' => 'svc', 'preferMount' => '']]];
+    $fmemRemove = \Streaming\Infrastructure\TmpfsManager::removeChannelDir($fmemFakeApp, $fmemFakeMount, 'memroot1', $fmemFakeTarget);
+    $fmemClear = \Streaming\Infrastructure\TmpfsManager::clearChannelDir($fmemFakeApp, $fmemFakeMount, 'memclear1', $fmemFakeClear);
+    check(
+        ($fmemRemove['ok'] ?? false) === true && !is_dir($fmemFakeTarget)
+            && ($fmemClear['ok'] ?? false) === true && is_dir($fmemFakeClear) && !is_file($fmemFakeClear . '/seg.ts')
+            && is_file($fmemFakeNeighbor . '/keep.ts'),
+        '2026-12-28 memory output cleanup honors resolved root and protects neighbor directories',
+        json_encode(['remove' => $fmemRemove, 'clear' => $fmemClear], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    $fmemProbe = '/dev/shm/tva-fmem-probe-' . bin2hex(random_bytes(4));
+    $fmemWritable = $fmemLinux && @mkdir($fmemProbe, 0700, true);
+    if ($fmemWritable) {
+        @rmdir($fmemProbe);
+    }
+    if ($fmemWritable) {
+        $fmemStore = \Streaming\Infrastructure\StateStore::open($fmemBase . '/state.sqlite');
+        $fmemSup = new \Streaming\Kernel\Supervisor($fmemStore, $backend);
+        $fmemPaths = [
+            'root' => $root,
+            'config' => $fmemBase . '/config',
+            'encoding_params' => $root . '/config/encoding-params',
+            'tvlist' => $fmemBase . '/tvlist',
+            'media' => $fmemBase . '/media',
+            'logs' => $fmemBase . '/logs',
+        ];
+        $fmemContext = new \Streaming\Contract\RuntimeContext(
+            root: $root,
+            paths: $fmemPaths,
+            ffmpeg: PHP_BINARY,
+            ffprobe: PHP_BINARY,
+            capabilities: null,
+            storage: $fmemStorage,
+        );
+        $fmemEngine = new \Streaming\Kernel\ReconcileEngine(
+            store: $fmemStore,
+            loader: new \Streaming\Kernel\ConfigLoader(),
+            planner: $planner,
+            preflight: new \Streaming\Kernel\PreflightRunner(),
+            supervisor: $fmemSup,
+            context: $fmemContext,
+            tvlistDir: $fmemBase . '/tvlist',
+            skipPreflight: true,
+        );
+        $fmemConfig = $controlConfig;
+        $fmemConfig['paths']['config'] = $fmemBase . '/config';
+        $fmemConfig['paths']['root'] = $fmemBase;
+        $fmemConfig['paths']['tvlist'] = $fmemBase . '/tvlist';
+        $fmemConfig['paths']['media'] = $fmemBase . '/media';
+        $fmemConfig['paths']['logs'] = $fmemBase . '/logs';
+        $fmemConfig['storage'] = $fmemStorage;
+        $fmemConfig['runtime']['max_spawn_per_cycle'] = 3;
+        $fmemServer = new \Streaming\Control\ControlServer(
+            'tcp://127.0.0.1:19994', $fmemStore, $fmemEngine, $fmemSup, $fmemContext, $fmemConfig,
+            static function (array $entries, bool $selfTest): array {
+                return ['applied' => true, 'mode' => 'access_filter', 'groups' => count($entries), 'site' => '/tmp/fake-fmem.caddy', 'rules' => [], 'backup' => ''];
+            },
+            null
+        );
+        $fmemExplicitDir = '/dev/shm/' . $fmemServiceRoot . '/fmemid1';
+        $fmemNeighbor = '/dev/shm/' . $fmemServiceRoot . '/neighbor1';
+        @mkdir($fmemNeighbor, 0700, true);
+        file_put_contents($fmemNeighbor . '/keep.ts', 'neighbor');
+
+        $fmemExplicitSave = $fmemServer->handle([
+            'request_id' => 'fmem-explicit-save', 'actor' => 'test', 'action' => 'config.save',
+            'payload' => ['channel' => 'fmem-chan', 'raw' => $fmemRaw, 'if_digest' => '', 'channel_id' => 'fmemid1'],
+        ]);
+        $fmemExplicitRow = $fmemStore->getChannel('fmem-chan');
+        $fmemDerivedSave = $fmemServer->handle([
+            'request_id' => 'fmem-derived-save', 'actor' => 'test', 'action' => 'config.save',
+            'payload' => ['channel' => 'followautoderived', 'raw' => $fmemRaw, 'if_digest' => ''],
+        ]);
+        $fmemDerivedRow = $fmemStore->getChannel('followautoderived');
+        $fmemDerivedId = (string)($fmemDerivedRow['channel_id'] ?? '');
+        $fmemDerivedDir = $fmemDerivedId !== '' ? '/dev/shm/' . $fmemServiceRoot . '/' . $fmemDerivedId : '';
+        if (is_dir($fmemExplicitDir)) {
+            file_put_contents($fmemExplicitDir . '/old.ts', 'old');
+        }
+        $fmemPreDir = is_dir($fmemExplicitDir);
+        $fmemPreMarker = is_file($fmemExplicitDir . '/old.ts');
+        $fmemDelete = $fmemServer->handle([
+            'request_id' => 'fmem-explicit-delete', 'actor' => 'test', 'action' => 'config.delete',
+            'payload' => ['channel' => 'fmem-chan'],
+        ]);
+        $fmemRowAfterDelete = $fmemStore->getChannel('fmem-chan');
+        check(
+            ($fmemExplicitSave['ok'] ?? false) === true
+                && is_array($fmemExplicitRow) && ($fmemExplicitRow['channel_id'] ?? '') === 'fmemid1'
+                && ($fmemExplicitSave['data']['channel_id'] ?? '') === 'fmemid1'
+                && ($fmemDerivedSave['ok'] ?? false) === true
+                && $fmemDerivedId !== '' && $fmemDerivedId !== 'followautoderived'
+                && $fmemDerivedDir !== '' && is_dir($fmemDerivedDir)
+                && $fmemPreDir && $fmemPreMarker
+                && ($fmemDelete['ok'] ?? false) === true
+                && is_array($fmemRowAfterDelete) && ($fmemRowAfterDelete['desired_state'] ?? '') === 'off'
+                && !is_dir($fmemExplicitDir)
+                && is_dir($fmemDerivedDir)
+                && is_file($fmemNeighbor . '/keep.ts'),
+            '2026-12-28 delete cleans follow memory output for explicit channel_id without touching neighbors',
+            json_encode([
+                'explicitSave' => $fmemExplicitSave['data']['channel_id'] ?? null,
+                'delete' => $fmemDelete['ok'] ?? null,
+                'explicitGone' => !is_dir($fmemExplicitDir),
+                'preDir' => $fmemPreDir, 'preMarker' => $fmemPreMarker,
+                'rowDesired' => $fmemRowAfterDelete['desired_state'] ?? null, 'rowId' => $fmemExplicitRow['channel_id'] ?? null, 'explicitOk' => $fmemExplicitSave['ok'] ?? null,
+                'saveId' => $fmemExplicitSave['data']['channel_id'] ?? null,
+                'derivedId' => $fmemDerivedId, 'derivedSaveOk' => $fmemDerivedSave['ok'] ?? null,
+                'derivedDir' => $fmemDerivedDir, 'derivedKept' => is_dir($fmemDerivedDir),
+                'neighborKept' => is_file($fmemNeighbor . '/keep.ts'),
+            ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+        );
+        // 同名重建沿用已入库 ID；新目录独立重建（不带旧文件），再次删除同样清理；派生 ID 频道删除也清理。
+        $fmemRecreate = $fmemServer->handle([
+            'request_id' => 'fmem-recreate-save', 'actor' => 'test', 'action' => 'config.save',
+            'payload' => ['channel' => 'fmem-chan', 'raw' => $fmemRaw, 'if_digest' => ''],
+        ]);
+        $fmemRecreateDir = is_dir($fmemExplicitDir);
+        $fmemRecreateClean = is_dir($fmemExplicitDir) && !is_file($fmemExplicitDir . '/old.ts');
+        $fmemDelete2 = $fmemServer->handle([
+            'request_id' => 'fmem-recreate-delete', 'actor' => 'test', 'action' => 'config.delete',
+            'payload' => ['channel' => 'fmem-chan'],
+        ]);
+        $fmemDerivedDelete = $fmemServer->handle([
+            'request_id' => 'fmem-derived-delete', 'actor' => 'test', 'action' => 'config.delete',
+            'payload' => ['channel' => 'followautoderived'],
+        ]);
+        check(
+            ($fmemRecreate['ok'] ?? false) === true
+                && ($fmemRecreate['data']['channel_id'] ?? '') === 'fmemid1'
+                && $fmemRecreateDir && $fmemRecreateClean
+                && ($fmemDelete2['ok'] ?? false) === true && !is_dir($fmemExplicitDir)
+                && ($fmemDerivedDelete['ok'] ?? false) === true && $fmemDerivedDir !== '' && !is_dir($fmemDerivedDir)
+                && is_file($fmemNeighbor . '/keep.ts'),
+            '2026-12-28 recreate/delete follow memory directories stay isolated per final channel_id',
+            json_encode([
+                'recreateId' => $fmemRecreate['data']['channel_id'] ?? null,
+                'oldFileAbsent' => $fmemRecreateClean,
+                'explicitGone' => !is_dir($fmemExplicitDir),
+                'derivedGone' => !is_dir($fmemDerivedDir),
+                'neighborKept' => is_file($fmemNeighbor . '/keep.ts'),
+            ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+        );
+        // 清理测试夹具（仅本用例的 serviceRoot 与邻居目录）。
+        @unlink($fmemNeighbor . '/keep.ts');
+        @rmdir($fmemNeighbor);
+        @rmdir('/dev/shm/' . $fmemServiceRoot);
+    } else {
+        check(true, '2026-12-28 follow memory delete integration skipped: /dev/shm not writable in this environment');
+    }
+    // ===== 2026-12-28 新口径：固定 18100/18443、无证书管理/独立流端口、流与管理 ACL、默认发布静态根 =====
+    $paApp = [
+        'paths' => [
+            'root' => $tmp . '/pa-app',
+            'config' => $tmp . '/pa-app/config',
+            'media' => $tmp . '/pa-app/media',
+            'tvlist' => $tmp . '/pa-app/tvlist',
+            'state' => $tmp . '/pa-app/var/state/transcoder.sqlite',
+        ],
+        'publish' => ['port' => 18100],
+        'storage' => [],
+    ];
+    $paDefault = \Streaming\Kernel\PublishSettings::resolve([]);
+    $paLegacy = \Streaming\Kernel\PublishSettings::resolve(['protocol' => 'redirect', 'port' => 18101, 'tls' => ['mode' => 'acme']]);
+    $paAccess = \Streaming\Kernel\PublishSettings::validate([
+        'protocol' => 'https',
+        'access' => [
+            'stream' => ['allow' => '10.0.0.0/8, 192.168.1.0/24', 'deny' => ['203.0.113.7']],
+            'admin' => ['allow' => [], 'deny' => ['198.51.100.0/24']],
+        ],
+    ], $paApp);
+    check(
+        ($paDefault['protocol'] ?? '') === 'both'
+            && ($paDefault['access']['stream']['allow'] ?? null) === []
+            && ($paDefault['access']['admin']['deny'] ?? null) === []
+            && !array_key_exists('tls', $paDefault) && !array_key_exists('port', $paDefault)
+            && ($paLegacy['protocol'] ?? '') === 'https'
+            && !array_key_exists('tls', $paLegacy) && !array_key_exists('port', $paLegacy)
+            && ($paAccess['protocol'] ?? '') === 'https'
+            && ($paAccess['access']['stream']['allow'] ?? []) === ['10.0.0.0/8', '192.168.1.0/24']
+            && ($paAccess['access']['admin']['deny'] ?? []) === ['198.51.100.0/24'],
+        '2026-12-28 publish defaults both/http/https ACL and legacy tls/port removed',
+        json_encode(['default' => $paDefault, 'legacy' => $paLegacy, 'access' => $paAccess], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    $paErrCode = static function (callable $fn): string {
+        try {
+            $fn();
+            return '';
+        } catch (\Streaming\Kernel\PublishTlsException $e) {
+            return $e->errorCode;
+        } catch (\Throwable $e) {
+            return 'other:' . $e->getMessage();
+        }
+    };
+    $paProtocols = [];
+    foreach (['both', 'http', 'https'] as $pv) {
+        $paProtocols[$pv] = \Streaming\Kernel\PublishSettings::validate(['protocol' => $pv], $paApp)['protocol'] ?? '';
+    }
+    $paBadProtocol = $paErrCode(static fn () => \Streaming\Kernel\PublishSettings::validate(['protocol' => ['both']], $paApp));
+    $paBadAccess = $paErrCode(static fn () => \Streaming\Kernel\PublishSettings::validate(['access' => ['admin' => ['deny' => ['not-an-ip']]]], $paApp));
+    $paBadNested = $paErrCode(static fn () => \Streaming\Kernel\PublishSettings::validate(['access' => ['admin' => ['allow' => [['x']]]]], $paApp));
+    check(
+        $paProtocols === ['both' => 'both', 'http' => 'http', 'https' => 'https']
+            && $paBadProtocol === 'publish.protocol.invalid'
+            && $paBadAccess === 'publish.access.invalid'
+            && $paBadNested === 'publish.access.invalid',
+        '2026-12-28 protocol and access validation accepts new values and rejects malformed input',
+        json_encode(['protocols' => $paProtocols, 'errors' => [$paBadProtocol, $paBadAccess, $paBadNested]], JSON_UNESCAPED_UNICODE)
+    );
+
+    // 默认自签证书（仅内部文件，不再由服务访问设置管理；管理员可替换）。
+    @mkdir($paApp['paths']['root'] . '/public', 0700, true);
+    $paCert = \Streaming\Kernel\PublishTls::ensureInternalCertificate($paApp);
+    $paCert2 = \Streaming\Kernel\PublishTls::ensureInternalCertificate($paApp);
+    $paCertParse = ($paCert['ok'] ?? false) ? @openssl_x509_parse((string)@file_get_contents($paCert['cert'])) : false;
+    $paCertSan = is_array($paCertParse) ? (string)($paCertParse['extensions']['subjectAltName'] ?? '') : '';
+    check(
+        ($paCert['ok'] ?? false) === true && ($paCert['generated'] ?? false) === true
+            && ($paCert2['ok'] ?? false) === true && ($paCert2['generated'] ?? true) === false
+            && (@fileperms((string)$paCert['cert']) & 0777) === 0644
+            && (@fileperms((string)$paCert['key']) & 0777) === 0600
+            && str_contains($paCertSan, 'localhost') && str_contains($paCertSan, '127.0.0.1'),
+        '2026-12-28 default local self-signed certificate generated/reused with safe permissions',
+        json_encode(['cert' => $paCert, 'secondGenerated' => $paCert2['generated'] ?? null, 'san' => $paCertSan], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+
+    // 默认发布静态根：public 默认入口 -> 视图链接；intranet/custom 例外保留在受管片段。
+    $paRoot = $paApp['paths']['root'];
+    foreach (['pubid1', 'pubid2', 'intraid1', 'custom1'] as $paId) {
+        @mkdir($paRoot . '/media/hls/' . $paId, 0700, true);
+        file_put_contents($paRoot . '/media/hls/' . $paId . '/playlist.m3u8', "#EXTM3U\n# {$paId}\n");
+    }
+    $paSettings = \Streaming\Kernel\PublishSettings::resolve(['protocol' => 'both']);
+    $paSettings['_tls_cert'] = $paCert['cert'];
+    $paSettings['_tls_key'] = $paCert['key'];
+    $paEntry = static fn (string $id, string $access, string $path, array $extra = []): array => array_merge([
+        'id' => 'map-' . $id, 'channel' => $id, 'channel_id' => $id, 'output' => 'hls', 'kind' => 'HLS',
+        'mode' => 'frampp-subpath', 'path' => $path, 'target' => $paRoot . '/media/hls/' . $id,
+        'url' => $path . '/playlist.m3u8', 'access' => $access, 'allow' => [], 'deny' => [], 'mapping' => true,
+        'auto_publish' => true,
+    ], $extra);
+    $paEntries = [
+        $paEntry('pubid1', 'public', '/pubid1'),
+        $paEntry('intraid1', 'intranet', '/intraid1'),
+        $paEntry('custom1', 'custom', '/custom1', ['allow' => ['10.0.0.0/8']]),
+    ];
+    $paPlan = \Streaming\Kernel\PublishStaticViews::plan($paApp, $paSettings, $paEntries);
+    $paApply = \Streaming\Kernel\PublishStaticViews::apply($paPlan);
+    $paViewRoot = \Streaming\Kernel\PublishStaticViews::viewRoot($paApp);
+    $paLink = $paViewRoot . '/pubid1';
+    $paLinkAfterFirst = is_link($paLink);
+    $paLinkTarget = $paLinkAfterFirst ? (string)readlink($paLink) : '';
+    $paSite = $tmp . '/pa-site.caddy';
+    file_put_contents($paSite, "http://:18093 {\n\troot * {$paRoot}/public\n\troute {\n\t\trespond \"APP\" 200\n\t}\n}\n");
+    $paFrag = new \Streaming\Kernel\PublishFragment($paSite, $tmp . '/pa-rules');
+    $paRender = $paFrag->render($paPlan['exceptions'], \Streaming\Kernel\PublishFragment::MODE_ACCESS_FILTER, $paSettings, $paViewRoot);
+    $paHash1 = hash('sha256', $paRender['content']);
+    $paEntries2 = array_merge($paEntries, [$paEntry('pubid2', 'public', '/pubid2')]);
+    $paPlan2 = \Streaming\Kernel\PublishStaticViews::plan($paApp, $paSettings, $paEntries2);
+    $paRender2 = $paFrag->render($paPlan2['exceptions'], \Streaming\Kernel\PublishFragment::MODE_ACCESS_FILTER, $paSettings, $paViewRoot);
+    \Streaming\Kernel\PublishStaticViews::apply($paPlan2);
+    $paLinkAfterSecond = is_link($paViewRoot . '/pubid2');
+    $paEntries3 = array_values(array_filter($paEntries2, static fn ($e) => $e['channel_id'] !== 'pubid1'));
+    $paPlan3 = \Streaming\Kernel\PublishStaticViews::plan($paApp, $paSettings, $paEntries3);
+    \Streaming\Kernel\PublishStaticViews::apply($paPlan3);
+    $paRender3 = $paFrag->render($paPlan3['exceptions'], \Streaming\Kernel\PublishFragment::MODE_ACCESS_FILTER, $paSettings, $paViewRoot);
+    $paLinkAfterThird = is_link($paLink);
+    check(
+        array_keys($paPlan['views']) === ['pubid1']
+            && array_column($paPlan['exceptions'], 'channel_id') === ['intraid1', 'custom1']
+            && $paLinkAfterFirst && $paLinkTarget === $paRoot . '/media/hls/pubid1'
+            && $paLinkAfterSecond
+            && !$paLinkAfterThird
+            && $paHash1 === hash('sha256', $paRender2['content'])
+            && $paHash1 === hash('sha256', $paRender3['content'])
+            && ($paApply['total'] ?? 0) === 1,
+        '2026-12-28 static default views add/remove links without changing Caddy fragment',
+        json_encode(['views' => array_keys($paPlan['views']), 'exceptions' => array_column($paPlan['exceptions'], 'channel_id'), 'link' => is_link($paLink), 'hashSame' => $paHash1 === hash('sha256', $paRender2['content'])], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+
+    // 2026-12-28（QA）：静态视图只接收 auto_publish=true 且明确 public 的自动入口；
+    // 手动 public 与 access=inherit 保留为例外，避免语义不一致/放宽。
+    $paManualPublic = $paEntry('manualpub', 'public', '/manualpub', ['auto_publish' => false]);
+    $paInheritEntry = $paEntry('inherit1', 'inherit', '/inherit1');
+    $paOnlyAutoPublic = \Streaming\Kernel\PublishStaticViews::plan($paApp, $paSettings, [
+        $paEntry('autopub3', 'public', '/autopub3'),
+        $paManualPublic,
+        $paInheritEntry,
+    ]);
+    $paOnlyAutoIds = array_keys($paOnlyAutoPublic['views']);
+    $paOnlyAutoExceptions = array_column($paOnlyAutoPublic['exceptions'], 'channel_id');
+    check(
+        $paOnlyAutoIds === ['autopub3']
+            && in_array('manualpub', $paOnlyAutoExceptions, true)
+            && in_array('inherit1', $paOnlyAutoExceptions, true),
+        '2026-12-28 static views accept only auto public entries (manual public and inherit stay exceptions)',
+        json_encode(['views' => $paOnlyAutoIds, 'exceptions' => $paOnlyAutoExceptions], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+
+    // 2026-12-28（QA）：站点片段缺少 `root *` 时回退全部入口到例外映射，不能先把频道从例外移除导致无处服务。
+    $paNoRootSite = $tmp . '/pa-site-noroot.caddy';
+    file_put_contents($paNoRootSite, "http://:18093 {\n\troute {\n\t\trespond 404\n\t}\n}\n");
+    $paNoRootPlan = \Streaming\Kernel\PublishStaticViews::plan($paApp, $paSettings, $paEntries, $paNoRootSite);
+    check(
+        array_keys($paNoRootPlan['views']) === []
+            && count($paNoRootPlan['exceptions']) === count($paEntries)
+            && ($paNoRootPlan['view_root'] ?? 'x') === ''
+            && \Streaming\Kernel\PublishStaticViews::siteSupportsStatic($paNoRootSite) === false
+            && \Streaming\Kernel\PublishStaticViews::siteSupportsStatic($paSite) === true,
+        '2026-12-28 static views fall back to exception mappings when site fragment lacks root line',
+        json_encode(['views' => $paNoRootPlan['views'], 'exceptions' => count($paNoRootPlan['exceptions']), 'root' => $paNoRootPlan['view_root'] ?? null], JSON_UNESCAPED_UNICODE)
+    );
+
+    // 2026-12-28（QA）：应用路由前缀加入 RESERVED_SEGMENTS，避免 defaultPath/别名与其冲突导致静态视图 404。
+    $paReservedResults = [];
+    foreach (['channels', 'system', 'monitor', 'profiles', 'services', 'plugins', 'login', 'logout', 'signin', 'account', 'admin', 'api', 'assets', 'legacy'] as $paReservedSeg) {
+        try {
+            \Streaming\Kernel\PublishSettings::validate(['defaultPath' => '/' . $paReservedSeg], $paApp);
+            $paReservedResults[$paReservedSeg] = 'accepted';
+        } catch (\InvalidArgumentException $e) {
+            $paReservedResults[$paReservedSeg] = str_contains($e->getMessage(), '不能使用应用保留名') ? 'rejected' : 'other';
+        }
+    }
+    $paLivePrefix = \Streaming\Kernel\PublishSettings::validate(['defaultPath' => '/live'], $paApp)['defaultPath'] ?? '';
+    check(
+        count(array_filter($paReservedResults, static fn ($v): bool => $v === 'rejected')) === 14
+            && $paLivePrefix === '/live',
+        '2026-12-28 reserved app route prefixes rejected for defaultPath/aliases while /live remains allowed',
+        json_encode(['results' => $paReservedResults, 'live' => $paLivePrefix], JSON_UNESCAPED_UNICODE)
+    );
+
+    // 默认流程：简单新建频道自动映射默认 public（空 allow=全部允许），policy none/手动抑制不进入映射。
+    $paSimpleData = ['publish' => ['policy' => 'auto'], 'outputs' => [['name' => 'hls', 'type' => 'hls', 'pathMode' => 'custom', 'path' => $paRoot . '/media/hls/pubid1']]];
+    $paSimpleMap = \Streaming\Kernel\PublishMapping::mappingEntries($paApp, $paSettings, [['channel' => 'simplech', 'channel_id' => 'simpleid1', 'data' => $paSimpleData]], [], []);
+    $paNoneData = $paSimpleData; $paNoneData['publish']['policy'] = 'none';
+    $paNoneMap = \Streaming\Kernel\PublishMapping::mappingEntries($paApp, $paSettings, [['channel' => 'simplech', 'channel_id' => 'simpleid1', 'data' => $paNoneData]], [], []);
+    $paSuppMap = \Streaming\Kernel\PublishMapping::mappingEntries($paApp, $paSettings, [['channel' => 'simplech', 'channel_id' => 'simpleid1', 'data' => $paSimpleData]], [], ['simplech' => true]);
+    $paSimplePlan = \Streaming\Kernel\PublishStaticViews::plan($paApp, $paSettings, $paSimpleMap);
+    check(
+        count($paSimpleMap) === 1
+            && ($paSimpleMap[0]['access'] ?? '') === 'public'
+            && ($paSimpleMap[0]['auto_publish'] ?? false) === true
+            && ($paSimpleMap[0]['allow'] ?? null) === [] && ($paSimpleMap[0]['deny'] ?? null) === []
+            && count($paNoneMap) === 0 && count($paSuppMap) === 0
+            && array_keys($paSimplePlan['views']) === ['simpleid1'],
+        '2026-12-28 default simple channel public auto mapping and none/suppressed excluded',
+        json_encode(['map' => $paSimpleMap, 'none' => count($paNoneMap), 'supp' => count($paSuppMap), 'views' => array_keys($paSimplePlan['views'])], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+
+    // 协议与 ACL 渲染 + 18443 同站点（管理面/流/静态根完整克隆）。
+    $paProtocolHttps = \Streaming\Kernel\PublishSettings::resolve(['protocol' => 'https']);
+    $paProtocolHttps['_tls_cert'] = $paCert['cert'];
+    $paProtocolHttps['_tls_key'] = $paCert['key'];
+    $paHttpsRender = $paFrag->render($paPlan['exceptions'], \Streaming\Kernel\PublishFragment::MODE_ACCESS_FILTER, $paProtocolHttps, $paViewRoot);
+    $paProtocolHttp = \Streaming\Kernel\PublishSettings::resolve(['protocol' => 'http']);
+    $paProtocolHttp['_tls_cert'] = $paCert['cert'];
+    $paProtocolHttp['_tls_key'] = $paCert['key'];
+    $paHttpOnlyRender = $paFrag->render($paPlan['exceptions'], \Streaming\Kernel\PublishFragment::MODE_ACCESS_FILTER, $paProtocolHttp, $paViewRoot);
+    $paAclCfg = \Streaming\Kernel\PublishSettings::resolve([
+        'protocol' => 'both',
+        'access' => [
+            'stream' => ['allow' => ['10.0.0.0/8'], 'deny' => ['10.1.2.0/24']],
+            'admin' => ['allow' => [], 'deny' => ['203.0.113.0/24']],
+        ],
+    ]);
+    $paAclCfg['_tls_cert'] = $paCert['cert'];
+    $paAclCfg['_tls_key'] = $paCert['key'];
+    $paAclRender = $paFrag->render($paPlan['exceptions'], \Streaming\Kernel\PublishFragment::MODE_ACCESS_FILTER, $paAclCfg, $paViewRoot);
+    $paRuleText = '';
+    foreach ($paAclRender['rules'] as $rpath => $rbody) {
+        $paRuleText .= $rbody;
+    }
+    $paTlsPart = '';
+    if (($tlsPos = strpos($paHttpsRender['content'], '# BEGIN tva-publish-tls')) !== false) {
+        $paTlsPart = substr($paHttpsRender['content'], $tlsPos);
+    }
+    check(
+        str_contains($paHttpsRender['content'], 'redir @tva_proto_http https://{host}:18443{uri} 308')
+            && str_contains($paHttpsRender['content'], 'redir @tva_static_files https://{host}:18443{uri} 308')
+            && str_contains($paHttpsRender['content'], 'https://:18443 {')
+            && str_contains($paHttpsRender['content'], 'tls ' . $paCert['cert'] . ' ' . $paCert['key'])
+            && str_contains($paHttpsRender['content'], 'respond "APP" 200')
+            && str_contains($paTlsPart, 'respond "APP" 200')
+            && !str_contains($paTlsPart, 'redir @tva_static_tls_files')
+            && str_contains($paHttpOnlyRender['content'], 'respond @tva_proto_https 403')
+            && str_contains($paHttpOnlyRender['content'], 'respond @tva_static_tls_files 403')
+            && str_contains($paAclRender['content'], '@tva_acl_admin_deny')
+            && str_contains($paAclRender['content'], '@tva_acl_stream_notallow')
+            && str_contains($paAclRender['content'], 'remote_ip 203.0.113.0/24')
+            && str_contains($paAclRender['content'], 'remote_ip 10.1.2.0/24')
+            && str_contains($paAclRender['content'], 'not remote_ip 127.0.0.0/8 ::1/128')
+            && str_contains($paAclRender['content'], 'not path /api/v1/health /api/v1/health/* /admin/api/v1/health /admin/api/v1/health/*')
+            && str_contains($paAclRender['content'], 'path_regexp ^/[a-z0-9]+(/|$)')
+            && str_contains($paAclRender['content'], 'not path /admin /admin/* /api /api/*')
+            && !str_contains($paAclRender['content'], 'not path /admin* /api*'),
+        '2026-12-28 protocol http/https and stream/admin ACL rendered for both sites',
+        json_encode(['httpsHasApp' => str_contains($paTlsPart, 'respond "APP" 200'), 'acl' => substr($paRuleText, 0, 400)], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+
+    // 2026-12-28（QA）：例外入口访问控制/deny 必须早于协议跳转（403 优先，不先 308）；HTTPS 克隆同样保持顺序。
+    $paAclHttps = $paAclCfg;
+    $paAclHttps['protocol'] = 'https';
+    $paAclHttpsRender = $paFrag->render($paPlan['exceptions'], \Streaming\Kernel\PublishFragment::MODE_ACCESS_FILTER, $paAclHttps, $paViewRoot);
+    $paOrderContent = $paAclHttpsRender['content'];
+    $paOrderStream = strpos($paOrderContent, '@tva_acl_stream_deny');
+    $paOrderAccess = strpos($paOrderContent, 'route @tvaacc_');
+    $paOrderProto = strpos($paOrderContent, '@tva_proto_http');
+    $paHttpTlsPos = strpos($paHttpOnlyRender['content'], '# BEGIN tva-publish-tls');
+    $paHttpTlsPart = $paHttpTlsPos === false ? '' : substr($paHttpOnlyRender['content'], $paHttpTlsPos);
+    $paHttpTlsAccess = strpos($paHttpTlsPart, 'route @tvaacc_tls_');
+    $paHttpTlsProto = strpos($paHttpTlsPart, '@tva_proto_https');
+    check(
+        $paOrderStream !== false && $paOrderAccess !== false && $paOrderProto !== false
+            && $paOrderStream < $paOrderAccess && $paOrderAccess < $paOrderProto
+            && $paHttpTlsAccess !== false && $paHttpTlsProto !== false && $paHttpTlsAccess < $paHttpTlsProto,
+        '2026-12-28 exception ACL/deny runs before protocol redirect on HTTP and HTTPS clone',
+        json_encode(['stream' => $paOrderStream, 'access' => $paOrderAccess, 'proto' => $paOrderProto, 'httpsAccess' => $paHttpTlsAccess, 'httpsProto' => $paHttpTlsProto], JSON_UNESCAPED_UNICODE)
+    );
+
+    // 2026-12-28（QA）：清空管理/流 ACL 或退出静态视图时，旧受管区块必须被移除，不能继续生效。
+    $paClearSite = $tmp . '/pa-site-clear-regions.caddy';
+    file_put_contents($paClearSite, $paAclRender['content']);
+    $paClearFrag = new \Streaming\Kernel\PublishFragment($paClearSite, $tmp . '/pa-rules-clear');
+    $paCleared = \Streaming\Kernel\PublishSettings::resolve(['protocol' => 'both']);
+    $paCleared['_tls_cert'] = $paCert['cert'];
+    $paCleared['_tls_key'] = $paCert['key'];
+    $paClearRender = $paClearFrag->render($paEntries, \Streaming\Kernel\PublishFragment::MODE_ACCESS_FILTER, $paCleared, null);
+    check(
+        !str_contains($paClearRender['content'], '# BEGIN tva-publish-admin-acl')
+            && !str_contains($paClearRender['content'], '# BEGIN tva-publish-stream-acl')
+            && !str_contains($paClearRender['content'], '# BEGIN tva-publish-static')
+            && str_contains($paClearRender['content'], '# BEGIN tva-publish-tls')
+            && str_contains($paClearRender['content'], 'handle_path /pubid1/*'),
+        '2026-12-28 clearing admin/stream ACL or leaving static views removes old managed regions',
+        json_encode(['admin' => str_contains($paClearRender['content'], 'tva-publish-admin-acl'), 'stream' => str_contains($paClearRender['content'], 'tva-publish-stream-acl'), 'static' => str_contains($paClearRender['content'], 'tva-publish-static'), 'pubidPath' => str_contains($paClearRender['content'], 'handle_path /pubid1/*')], JSON_UNESCAPED_UNICODE)
+    );
+
+    $paDenyAllCfg = \Streaming\Kernel\PublishSettings::resolve(['protocol' => 'both', 'access' => ['stream' => ['allow' => [], 'deny' => ['0.0.0.0/0']]]]);
+    $paDenyAllCfg['_tls_cert'] = $paCert['cert']; $paDenyAllCfg['_tls_key'] = $paCert['key'];
+    $paDenyAllRender = $paFrag->render($paPlan['exceptions'], \Streaming\Kernel\PublishFragment::MODE_ACCESS_FILTER, $paDenyAllCfg, $paViewRoot);
+    check(
+        str_contains($paDenyAllRender['content'], '@tva_static_files_deny')
+            && str_contains($paDenyAllRender['content'], 'remote_ip 0.0.0.0/0')
+            && str_contains($paDenyAllRender['content'], 'not remote_ip 127.0.0.0/8 ::1/128'),
+        '2026-12-28 deny 0.0.0.0/0 keeps rule and exempts loopback via not remote_ip',
+        json_encode(['hasDeny' => str_contains($paDenyAllRender['content'], 'remote_ip 0.0.0.0/0')], JSON_UNESCAPED_UNICODE)
+    );
+
+    // 服务访问页与 API：无证书管理/独立流端口，显示 ACL/静态 mapping。
+    $paUi = \Streaming\Http\View::services([
+        'services' => [], 'channels' => [],
+        'publishSettings' => [
+            'settings' => $paAclCfg + ['protocol' => 'both'],
+            'static' => ['enabled' => true, 'count' => 1, 'exceptions' => 2, 'policy' => 'public'],
+            'digest' => 'd', 'hasSettings' => true, 'published' => true, 'exposure' => [], 'tmpfs' => [],
+        ],
+    ], ['caps' => []]);
+    $paCheckResp = $cServer->handle(['request_id' => 'req-pa-check', 'actor' => 'test', 'action' => 'publish.settings', 'payload' => []]);
+    $paBadSaveAccess = $cServer->handle([
+        'request_id' => 'req-pa-bad-access', 'actor' => 'test', 'action' => 'publish.settings.save',
+        'payload' => [
+            'defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'protocol' => 'both',
+            'access' => ['admin' => ['deny' => ['bad-ip']]],
+            'if_digest' => (string)($paCheckResp['data']['digest'] ?? ''),
+        ],
+    ]);
+    check(
+        str_contains($paUi, 'id="publish-access-card"')
+            && str_contains($paUi, 'id="pub-access-stream-allow"')
+            && str_contains($paUi, 'id="pub-access-admin-deny"')
+            && !str_contains($paUi, 'publish-tls-card')
+            && !str_contains($paUi, 'id="pub-port"')
+            && str_contains($paUi, 'id="pub-static-views"')
+            && ($paCheckResp['ok'] ?? false) === true
+            && !array_key_exists('tls', (array)($paCheckResp['data']['settings'] ?? []))
+            && !array_key_exists('port', (array)($paCheckResp['data']['settings'] ?? []))
+            && ($paBadSaveAccess['ok'] ?? true) === false
+            && ($paBadSaveAccess['code'] ?? '') === 'publish.access.invalid'
+            && ($paBadSaveAccess['status'] ?? 0) === 422,
+        '2026-12-28 services UI/API expose ACL+protocol and remove certificate/port management',
+        json_encode(['badSave' => ['code' => $paBadSaveAccess['code'] ?? null, 'status' => $paBadSaveAccess['status'] ?? null]], JSON_UNESCAPED_UNICODE)
+    );
+
+    // 2026-12-29：服务访问拆为 4 标签（默认发布入口），面板一一对应；无 JS 时全部面板仍可读。
+    $paTabKeys = ['entries', 'paths', 'access', 'test'];
+    $paTabCount = substr_count($paUi, 'data-services-tab="');
+    $paPanelCount = substr_count($paUi, 'data-services-panel="');
+    $paPanelPos = [];
+    foreach ($paTabKeys as $paTabKey) {
+        $paPanelPos[$paTabKey] = strpos($paUi, 'id="svc-panel-' . $paTabKey . '"');
+    }
+    $paTabSlices = [];
+    foreach ($paTabKeys as $paIdx => $paTabKey) {
+        $paStart = $paPanelPos[$paTabKey];
+        $paEnd = $paIdx + 1 < count($paTabKeys) ? $paPanelPos[$paTabKeys[$paIdx + 1]] : strlen($paUi);
+        $paTabSlices[$paTabKey] = ($paStart === false || $paEnd === false) ? '' : substr($paUi, (int)$paStart, (int)$paEnd - (int)$paStart);
+    }
+    check(
+        $paTabCount === 4 && $paPanelCount === 4
+            && str_contains($paUi, 'data-services-tabs')
+            && str_contains($paUi, 'data-tab-default="entries"')
+            && str_contains($paUi, 'class="tab active" href="#entries"')
+            && str_contains($paUi, 'aria-controls="svc-panel-entries"')
+            && str_contains($paUi, 'aria-selected="true">发布入口</a>')
+            && str_contains($paUi, 'aria-controls="svc-panel-paths"')
+            && str_contains($paUi, 'aria-controls="svc-panel-access"')
+            && str_contains($paUi, 'aria-controls="svc-panel-test"')
+            && str_contains($paTabSlices['entries'], 'data-action="publish-new"')
+            && str_contains($paTabSlices['entries'], '<h3 class="card-title">发布入口</h3>')
+            && !str_contains($paTabSlices['entries'], 'publish-settings-card')
+            && str_contains($paTabSlices['paths'], 'id="publish-settings-card"')
+            && str_contains($paTabSlices['paths'], 'id="pub-static-views"')
+            && !str_contains($paTabSlices['paths'], 'publish-access-card')
+            && str_contains($paTabSlices['access'], 'id="publish-access-card"')
+            && str_contains($paTabSlices['access'], 'id="pub-access-stream-allow"')
+            && str_contains($paTabSlices['access'], 'id="publish-access-hint"')
+            && str_contains($paTabSlices['paths'], 'id="publish-settings-hint"')
+            && str_contains($paTabSlices['test'], 'id="pub-test-ip"')
+            && str_contains($paTabSlices['test'], 'id="pub-test-allow"')
+            && str_contains($paTabSlices['test'], 'id="pub-test-deny"')
+            && str_contains($paTabSlices['test'], 'data-action="publish-test"'),
+        '2026-12-29 services page rendered as four tabs with matching panels and default entries',
+        json_encode(['tabs' => $paTabCount, 'panels' => $paPanelCount, 'positions' => $paPanelPos], JSON_UNESCAPED_UNICODE)
+    );
+
+    // 2026-12-29：ACL 使用多行 textarea，每行一个 IP/CIDR；后端把换行字符串归一为数组。
+    $paUiMulti = \Streaming\Http\View::services([
+        'services' => [], 'channels' => [],
+        'publishSettings' => [
+            'settings' => [
+                'defaultPath' => '/', 'root' => 'auto', 'aliases' => [], 'protocol' => 'both',
+                'access' => [
+                    'stream' => ['allow' => ['10.0.0.0/8', '192.168.1.0/24'], 'deny' => ['192.0.2.0/24', '198.51.100.0/24']],
+                    'admin' => ['allow' => ['10.0.0.0/8', '172.16.0.0/12'], 'deny' => ['203.0.113.7', '203.0.113.8']],
+                ],
+            ],
+            'static' => ['enabled' => true, 'count' => 1, 'exceptions' => 0, 'policy' => 'public'],
+            'digest' => 'd', 'hasSettings' => true, 'published' => true, 'exposure' => [], 'tmpfs' => [],
+        ],
+    ], ['caps' => []]);
+    $paNewlineSaved = \Streaming\Kernel\PublishSettings::validate([
+        'protocol' => 'both',
+        'access' => [
+            'stream' => ['allow' => "10.0.0.0/8\n192.168.1.0/24", 'deny' => "192.0.2.0/24\n198.51.100.0/24"],
+            'admin' => ['allow' => "10.0.0.0/8\n172.16.0.0/12", 'deny' => "203.0.113.7\n203.0.113.8"],
+        ],
+    ], $paApp);
+    $paLineErr = '';
+    try {
+        \Streaming\Kernel\PublishSettings::validate([
+            'protocol' => 'both',
+            'access' => ['stream' => ['allow' => "10.0.0.0/8\nnot-an-ip"]],
+        ], $paApp);
+    } catch (\Streaming\Kernel\PublishTlsException $e) {
+        $paLineErr = $e->getMessage();
+    }
+    check(
+        str_contains($paUiMulti, '<textarea id="pub-access-stream-allow" class="acl-textarea" rows="4"')
+            && str_contains($paUiMulti, '<textarea id="pub-access-stream-deny" class="acl-textarea" rows="4"')
+            && str_contains($paUiMulti, '<textarea id="pub-access-admin-allow" class="acl-textarea" rows="4"')
+            && str_contains($paUiMulti, '<textarea id="pub-access-admin-deny" class="acl-textarea" rows="4"')
+            && !str_contains($paUiMulti, '<input id="pub-access-stream-allow"')
+            && str_contains($paUiMulti, ">10.0.0.0/8\n192.168.1.0/24</textarea>")
+            && str_contains($paUiMulti, ">192.0.2.0/24\n198.51.100.0/24</textarea>")
+            && str_contains($paUiMulti, ">10.0.0.0/8\n172.16.0.0/12</textarea>")
+            && str_contains($paUiMulti, ">203.0.113.7\n203.0.113.8</textarea>")
+            && str_contains($paUiMulti, '<textarea id="pub-test-allow" class="acl-textarea" rows="3"')
+            && str_contains($paUiMulti, '<textarea id="pub-test-deny" class="acl-textarea" rows="3"')
+            && str_contains($paUiMulti, '每行一个 IP/CIDR')
+            && ($paNewlineSaved['access']['stream']['allow'] ?? []) === ['10.0.0.0/8', '192.168.1.0/24']
+            && ($paNewlineSaved['access']['stream']['deny'] ?? []) === ['192.0.2.0/24', '198.51.100.0/24']
+            && ($paNewlineSaved['access']['admin']['allow'] ?? []) === ['10.0.0.0/8', '172.16.0.0/12']
+            && ($paNewlineSaved['access']['admin']['deny'] ?? []) === ['203.0.113.7', '203.0.113.8']
+            && str_contains($paLineErr, 'publish.access.stream.allow')
+            && str_contains($paLineErr, '第 2 行')
+            && str_contains($paLineErr, 'not-an-ip'),
+        '2026-12-29 services ACL fields are multiline textareas, invalid newline reports line, and payloads normalize to arrays',
+        json_encode(['normalized' => $paNewlineSaved['access'] ?? null], JSON_UNESCAPED_UNICODE)
+    );
+
+    // 2026-12-29：app.js 实现 4 标签 hash 切换并保留保存 payload/多行字段。
+    $paJsTabs = (string)file_get_contents($root . '/public/assets/app.js');
+    check(
+        str_contains($paJsTabs, '["entries", "paths", "access", "test"]')
+            && str_contains($paJsTabs, 'data-services-tab')
+            && str_contains($paJsTabs, 'data-services-panel')
+            && str_contains($paJsTabs, 'activateServicesTab')
+            && str_contains($paJsTabs, 'hashchange')
+            && str_contains($paJsTabs, 'window.history.replaceState(null, "", "#" + name)')
+            && str_contains($paJsTabs, 'splitAccessList("pub-access-stream-allow")')
+            && str_contains($paJsTabs, 'splitAccessList("pub-access-admin-deny")')
+            && str_contains($paJsTabs, 'id="pb-allow" class="acl-textarea"')
+            && str_contains($paJsTabs, 'id="pb-deny" class="acl-textarea"')
+            && str_contains($paJsTabs, 's.allow.join("\\n")')
+            && str_contains($paJsTabs, 'publish-access-hint')
+            && str_contains($paJsTabs, 'setPublishHint')
+            && !str_contains($paJsTabs, 'const hint = document.getElementById("publish-settings-hint")'),
+        '2026-12-29 app.js wires services tabs hash switching, multiline ACL payload and visible access hints',
+        json_encode(['hasTabs' => str_contains($paJsTabs, 'activateServicesTab'), 'hasTextarea' => str_contains($paJsTabs, 'acl-textarea')], JSON_UNESCAPED_UNICODE)
+    );
+
+    // 2026-12-29：版本号统一从 VERSION 读取（1.0.0）。
+    $paVersion = trim((string)file_get_contents($root . '/VERSION'));
+    check(
+        $paVersion === '1.0.0' && str_contains($paUi, 'live-transcoder 1.0.0<br>'),
+        '2026-12-29 app version 1.0.0 shown from VERSION in sidebar',
+        json_encode(['version' => $paVersion], JSON_UNESCAPED_UNICODE)
+    );
+
+    // 既有 intranet/custom 自动入口在所有手动入口操作/重算后不得被改成 public。
+    $paReg = new \Streaming\Kernel\PublishRegistry($cTmp . '/config/publish.json');
+    $paRegOld = $paReg->all();
+    $paReg->upsert(['id' => 'auto-qa-intra', 'channel' => 'qaintra', 'channel_id' => 'qaintra1', 'output' => 'hls', 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'path' => '/qaintra1', 'target' => '/tmp/qaintra', 'url' => '/qaintra1/playlist.m3u8', 'access' => 'intranet', 'allow' => ['10.0.0.0/8'], 'deny' => [], 'auto_publish' => true]);
+    $paRecompute = new ReflectionMethod($cServer, 'recomputeAutoAccess');
+    $paRecompute->setAccessible(true);
+    $paRecompute->invoke($cServer, 'qaintra');
+    $paAutoAfter = $paReg->find('auto-qa-intra');
+    // 添加同频道/同 target 的手动 public 入口后再删除：自动入口必须始终保持 intranet 与 allow。
+    $paManualIntra = ['id' => 'manual-qa-intra', 'channel' => 'qaintra', 'channel_id' => 'qaintra1', 'output' => 'hls', 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'path' => '/qaintra1', 'target' => '/tmp/qaintra', 'url' => '/qaintra1/playlist.m3u8', 'access' => 'public', 'allow' => [], 'deny' => []];
+    $paReg->upsert($paManualIntra);
+    $paRecompute->invoke($cServer, 'qaintra');
+    $paAutoWithManual = $paReg->find('auto-qa-intra');
+    $paReg->delete('manual-qa-intra');
+    $paRecompute->invoke($cServer, 'qaintra');
+    $paAutoAfterDelete = $paReg->find('auto-qa-intra');
+    // public 自动入口加/删手动 intranet 入口也保持自身 public。
+    $paReg->upsert(['id' => 'auto-qa-pub', 'channel' => 'qapub', 'channel_id' => 'qapub1', 'output' => 'hls', 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'path' => '/qapub1', 'target' => '/tmp/qapub', 'url' => '/qapub1/playlist.m3u8', 'access' => 'public', 'allow' => [], 'deny' => [], 'auto_publish' => true]);
+    $paReg->upsert(['id' => 'manual-qa-pub', 'channel' => 'qapub', 'channel_id' => 'qapub1', 'output' => 'hls', 'kind' => 'HLS', 'mode' => 'frampp-subpath', 'path' => '/qapub1', 'target' => '/tmp/qapub', 'url' => '/qapub1/playlist.m3u8', 'access' => 'intranet', 'allow' => ['10.0.0.0/8'], 'deny' => []]);
+    $paRecompute->invoke($cServer, 'qapub');
+    $paAutoPubWithManual = $paReg->find('auto-qa-pub');
+    $paReg->delete('manual-qa-pub');
+    $paRecompute->invoke($cServer, 'qapub');
+    $paAutoPubAfter = $paReg->find('auto-qa-pub');
+    // 自动入口重建/更新时同样只沿用旧自动入口策略，不把手动 public 写回；新建自动入口默认 public。
+    $paPolicyMethod = new ReflectionMethod($cServer, 'publishAccessPolicyFor');
+    $paPolicyMethod->setAccessible(true);
+    $paPolicyKeep = (array)$paPolicyMethod->invoke($cServer, 'qaintra', 'qaintra1', '/tmp/qaintra', [$paAutoAfter, $paManualIntra], $paAutoAfter);
+    $paPolicyNew = (array)$paPolicyMethod->invoke($cServer, 'qaintra', 'qaintra1', '/tmp/qaintra', [$paManualIntra], null);
+    $paReg->save($paRegOld);
+    check(
+        is_array($paAutoAfter) && ($paAutoAfter['access'] ?? '') === 'intranet'
+            && ($paAutoAfter['allow'] ?? []) === ['10.0.0.0/8']
+            && is_array($paAutoWithManual) && ($paAutoWithManual['access'] ?? '') === 'intranet'
+            && is_array($paAutoAfterDelete) && ($paAutoAfterDelete['access'] ?? '') === 'intranet'
+            && ($paAutoAfterDelete['allow'] ?? []) === ['10.0.0.0/8']
+            && is_array($paAutoPubWithManual) && ($paAutoPubWithManual['access'] ?? '') === 'public'
+            && is_array($paAutoPubAfter) && ($paAutoPubAfter['access'] ?? '') === 'public'
+            && ($paPolicyKeep['access'] ?? '') === 'intranet'
+            && ($paPolicyKeep['allow'] ?? []) === ['10.0.0.0/8']
+            && ($paPolicyNew['access'] ?? '') === 'public',
+        '2026-12-28 manual public add/delete does not overwrite intranet auto entry policy',
+        json_encode(['initial' => $paAutoAfter, 'withManual' => $paAutoWithManual, 'afterDelete' => $paAutoAfterDelete, 'pubAfter' => $paAutoPubAfter, 'policyKeep' => $paPolicyKeep, 'policyNew' => $paPolicyNew], JSON_UNESCAPED_UNICODE)
+    );
+
+    // 2026-12-28（E2E）：新建默认频道自动发布时，HLS 兼容别名已建立但 playlist 尚未落盘（悬空），不得拒绝。
+    $autoAliasId = 'aliashang';
+    $autoAliasRoot = (string)(\Streaming\Kernel\PublishSettings::resolve($autoRegistry->settings())['root'] ?? $autoRoot);
+    $autoAliasDir = rtrim($autoAliasRoot, '/\\') . '/' . $autoAliasId;
+    @mkdir($autoAliasDir, 0700, true);
+    $autoAliasLink = @symlink('playlist.m3u8', $autoAliasDir . '/master.m3u8');
+    $autoAliasSave = $autoServer->handle([
+        'request_id' => 'auto-alias-dangling', 'actor' => 'test', 'action' => 'config.save',
+        'payload' => ['channel' => 'aliasdang', 'channel_id' => $autoAliasId, 'raw' => $autoRaw, 'if_digest' => ''],
+    ]);
+    $autoAliasEntry = null;
+    foreach ($autoRegistry->all() as $candidateEntry) {
+        if (($candidateEntry['channel'] ?? '') === 'aliasdang' && !empty($candidateEntry['auto_publish'])) {
+            $autoAliasEntry = $candidateEntry;
+            break;
+        }
+    }
+    $autoAliasLinkAfterSave = is_link($autoAliasDir . '/master.m3u8');
+    $autoAliasCleanup = $autoServer->handle([
+        'request_id' => 'auto-alias-cleanup', 'actor' => 'test', 'action' => 'config.delete',
+        'payload' => ['channel' => 'aliasdang'],
+    ]);
+    @unlink($autoAliasDir . '/master.m3u8');
+    @rmdir($autoAliasDir);
+    check(
+        !$autoAliasLink
+            || (($autoAliasSave['ok'] ?? false) === true
+                && ($autoAliasSave['data']['publish']['ok'] ?? false) === true
+                && is_array($autoAliasEntry)
+                && ($autoAliasEntry['target'] ?? '') === $autoAliasDir
+                && $autoAliasLinkAfterSave
+                && ($autoAliasCleanup['ok'] ?? false) === true),
+        '2026-12-28 auto publish accepts dangling same-dir HLS alias on channel creation',
+        json_encode(['saveOk' => $autoAliasSave['ok'] ?? null, 'publish' => $autoAliasSave['data']['publish'] ?? null, 'entry' => $autoAliasEntry, 'cleanup' => $autoAliasCleanup['ok'] ?? null], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+
+    // ===== 2026-12-28：总览页主机资源历史曲线（HostSampler 非阻塞差分 / host_metrics_samples / HostSeries / UI） =====
+    $hostProcRoot = $tmp . '/host-proc';
+    @mkdir($hostProcRoot . '/net', 0700, true);
+    @mkdir($tmp . '/sys/class/net/eth0', 0700, true);
+    @mkdir($tmp . '/sys/class/net/lo', 0700, true);
+    file_put_contents($tmp . '/sys/class/net/eth0/speed', "100\n");
+    file_put_contents($tmp . '/sys/class/net/lo/speed', "1000\n");
+    $hostCpu1 = "cpu  100 0 0 100 0 0 0 0 0 0\ncpu0 50 0 0 50 0 0 0 0 0 0\n";
+    $hostCpu2 = "cpu  120 0 0 160 0 0 0 0 0 0\ncpu0 60 0 0 80 0 0 0 0 0 0\n";
+    file_put_contents($hostProcRoot . '/stat', $hostCpu1);
+    file_put_contents($hostProcRoot . '/meminfo', "MemTotal: 2000 kB\nMemAvailable: 1000 kB\n");
+    file_put_contents(
+        $hostProcRoot . '/net/dev',
+        "Inter-|   Receive                                                |  Transmit\n"
+        . " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+        . "    lo: 900 0 0 0 0 0 0 0 900 0 0 0 0 0 0 0\n"
+        . "  eth0: 1000 0 0 0 0 0 0 0 2000 0 0 0 0 0 0 0\n"
+    );
+    $hostFast = new \Streaming\Kernel\HostSampler($hostProcRoot, 'no-such-gpu-tool', 1000, null, 5);
+    $hostFirst = $hostFast->sampleFast(1000.0);
+    check(
+        ($hostFirst['cpu']['available'] ?? false) === true
+            && array_key_exists('percent', $hostFirst['cpu']) && $hostFirst['cpu']['percent'] === null
+            && ($hostFirst['memory']['used_percent'] ?? -1) === 50.0
+            && array_key_exists('rx_bytes_per_sec', $hostFirst['network']) && $hostFirst['network']['rx_bytes_per_sec'] === null
+            && ($hostFirst['gpu']['available'] ?? true) === false,
+        '2026-12-28 host fast sampler first sample has no fabricated cpu/net',
+        json_encode($hostFirst, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    file_put_contents($hostProcRoot . '/stat', $hostCpu2);
+    file_put_contents(
+        $hostProcRoot . '/net/dev',
+        "Inter-|   Receive                                                |  Transmit\n"
+        . " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+        . "    lo: 999999 0 0 0 0 0 0 0 999999 0 0 0 0 0 0 0\n"
+        . "  eth0: 1251000 0 0 0 0 0 0 0 502000 0 0 0 0 0 0 0\n"
+    );
+    $hostSecond = $hostFast->sampleFast(1002.0);
+    $hostIfaceNet = \Streaming\Kernel\HostSampler::parseNetDevInterfaces(
+        "Inter-| Receive | Transmit\n"
+        . "    lo: 999999 0 0 0 0 0 0 0 999999 0 0 0 0 0 0 0\n"
+        . "  eth0: 1251000 0 0 0 0 0 0 0 502000 0 0 0 0 0 0 0\n"
+    );
+    check(
+        ($hostSecond['cpu']['percent'] ?? -1) === 25.0
+            && ($hostSecond['network']['rx_bytes_per_sec'] ?? -1) === 625000.0
+            && ($hostSecond['network']['tx_bytes_per_sec'] ?? -1) === 250000.0
+            && ($hostSecond['network']['link_available'] ?? false) === true
+            && ($hostSecond['network']['link_pct'] ?? -1) === 5.0
+            && ($hostSecond['cpu']['cores'] ?? 0) === 1
+            && \Streaming\Kernel\HostSampler::countCpuCores($hostCpu1) === 1
+            && ($hostIfaceNet['eth0']['rx'] ?? 0) === 1251000
+            && ($hostIfaceNet['lo']['tx'] ?? 0) === 999999,
+        '2026-12-28 host fast sampler computes cpu/net deltas and link percent excluding lo',
+        json_encode($hostSecond, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+    // GPU 子进程超时：nvidia-smi 挂起时必须返回不可用而不是阻塞主循环。
+    $slowGpu = $tmp . '/slow-nvidia.sh';
+    file_put_contents($slowGpu, "#!/bin/sh\nexec sleep 5\n");
+    @chmod($slowGpu, 0755);
+    $slowSampler = new \Streaming\Kernel\HostSampler($hostProcRoot, $slowGpu, 1000, null, 5, 0.2);
+    $slowStarted = microtime(true);
+    $slowGpuRes = $slowSampler->gpu();
+    $slowElapsed = microtime(true) - $slowStarted;
+    check(
+        ($slowGpuRes['available'] ?? true) === false
+            && str_contains((string)($slowGpuRes['reason'] ?? ''), '超时')
+            && $slowElapsed < 2.0
+            && \Streaming\Kernel\HostSeries::sampleSeconds(['host_sample_seconds' => 7]) === 7
+            && \Streaming\Kernel\HostSeries::sampleSeconds(['host' => ['sample_seconds' => 3], 'host_sample_seconds' => 7]) === 3,
+        '2026-12-28 host sampler gpu timeout and sample interval fallback',
+        json_encode(['gpu' => $slowGpuRes, 'elapsed' => $slowElapsed], JSON_UNESCAPED_UNICODE)
+    );
+    $hostSeriesStore = \Streaming\Infrastructure\StateStore::open($tmp . '/host-series.sqlite');
+    $hostCols = [];
+    foreach ($hostSeriesStore->pdo()->query('PRAGMA table_info(host_metrics_samples)')->fetchAll() as $hostCol) {
+        $hostCols[(string)$hostCol['name']] = true;
+    }
+    check(
+        isset($hostCols['cpu_pct'], $hostCols['mem_pct'], $hostCols['net_rx_bps'], $hostCols['net_tx_bps'], $hostCols['gpu_pct'], $hostCols['gpu_available'])
+            && $hostCols['extra'] === true,
+        '2026-12-28 host_metrics_samples table migrated with cpu/mem/net/gpu columns',
+        implode(',', array_keys($hostCols))
+    );
+    $hostNow = time();
+    $hostSeriesStore->addHostSample(array_merge(\Streaming\Kernel\HostSeries::rowFromSample($hostSecond), ['at' => $hostNow]));
+    $hostSeriesStore->addHostSample([
+        'at' => $hostNow - 90000, 'cpu_pct' => 10.0, 'mem_pct' => 20.0,
+        'mem_used_bytes' => 100, 'mem_total_bytes' => 1000, 'disk_pct' => 30.0,
+        'net_rx_bps' => 1000.0, 'net_tx_bps' => 500.0, 'net_link_pct' => 1.0,
+        'net_link_available' => 1, 'gpu_pct' => null, 'gpu_mem_used_mb' => null,
+        'gpu_mem_total_mb' => null, 'gpu_available' => 0,
+        'extra' => ['gpu_reason' => '无 GPU'],
+    ]);
+    $hostSeriesStore->pdo()->beginTransaction();
+    for ($hi = 0; $hi < 900; $hi++) {
+        $hat = $hostNow - 1800 + $hi * 2;
+        $hostSeriesStore->addHostSample([
+            'at' => $hat, 'cpu_pct' => (float)($hi % 100), 'mem_pct' => 40.0 + ($hi % 10),
+            'mem_used_bytes' => 400000, 'mem_total_bytes' => 1000000, 'disk_pct' => 50.0,
+            'net_rx_bps' => 1000.0 + $hi, 'net_tx_bps' => 500.0 + ($hi % 50),
+            'net_link_pct' => 2.0, 'net_link_available' => 1,
+            'gpu_pct' => null, 'gpu_mem_used_mb' => null, 'gpu_mem_total_mb' => null,
+            'gpu_available' => 0, 'extra' => ['gpu_reason' => '未检测到 nvidia-smi'],
+        ]);
+    }
+    $hostSeriesStore->pdo()->commit();
+    $hostSeries30 = \Streaming\Kernel\HostSeries::build($hostSeriesStore, '30m', $hostNow, 2);
+    $hostSeries24 = \Streaming\Kernel\HostSeries::build($hostSeriesStore, '24h', $hostNow, 2);
+    check(
+        ($hostSeries30['range'] ?? '') === '30m'
+            && ($hostSeries30['interval'] ?? 0) >= 3
+            && ($hostSeries30['max_points'] ?? 9999) <= 720
+            && ($hostSeries30['max_points'] ?? 0) >= 500
+            && count($hostSeries30['series']['cpu'] ?? []) > 0
+            && ($hostSeries30['available']['cpu'] ?? false) === true
+            && ($hostSeries30['available']['gpu'] ?? true) === false
+            && str_contains((string)($hostSeries30['reasons']['gpu'] ?? ''), 'nvidia-smi')
+            && ($hostSeries24['max_points'] ?? 9999) <= 720
+            && ($hostSeries24['latest']['at'] ?? 0) === $hostNow,
+        '2026-12-28 host series downsamples <=720 points and reports availability/reasons',
+        json_encode([
+            'range' => $hostSeries30['range'] ?? null, 'interval' => $hostSeries30['interval'] ?? null,
+            'max_points' => $hostSeries30['max_points'] ?? null, 'max24' => $hostSeries24['max_points'] ?? null,
+            'available' => $hostSeries30['available'] ?? null, 'reasons' => $hostSeries30['reasons'] ?? null,
+        ], JSON_UNESCAPED_UNICODE)
+    );
+    $hostPrunedOld = $hostSeriesStore->pruneHostSamples(86400, 0);
+    $hostCountAfterRetention = $hostSeriesStore->countHostSamples();
+    $hostPrunedRows = $hostSeriesStore->pruneHostSamples(86400, 500);
+    check(
+        $hostPrunedOld >= 1 && $hostCountAfterRetention === 901 && $hostPrunedRows >= 401
+            && $hostSeriesStore->countHostSamples() === 500,
+        '2026-12-28 host samples retention and max-row pruning',
+        'old=' . $hostPrunedOld . ' afterRetention=' . $hostCountAfterRetention . ' trimmed=' . $hostPrunedRows . ' left=' . $hostSeriesStore->countHostSamples()
+    );
+    $hostEmptyStore = \Streaming\Infrastructure\StateStore::open($tmp . '/host-empty.sqlite');
+    $hostEmptySeries = \Streaming\Kernel\HostSeries::build($hostEmptyStore, '5m', $hostNow, 2);
+    $hostInvalidRange = '';
+    try {
+        \Streaming\Kernel\HostSeries::build($hostEmptyStore, '2d', $hostNow, 2);
+    } catch (\InvalidArgumentException $e) {
+        $hostInvalidRange = $e->getMessage();
+    }
+    check(
+        array_key_exists('latest', $hostEmptySeries) && $hostEmptySeries['latest'] === null
+            && array_key_exists('sample_at', $hostEmptySeries) && $hostEmptySeries['sample_at'] === null
+            && ($hostEmptySeries['sampling']['active'] ?? true) === false
+            && str_contains((string)($hostEmptySeries['reasons']['cpu'] ?? ''), '暂无采样数据')
+            && str_contains($hostInvalidRange, 'range'),
+        '2026-12-28 host series empty state and invalid range',
+        json_encode(['empty' => $hostEmptySeries['reasons'] ?? null, 'invalid' => $hostInvalidRange], JSON_UNESCAPED_UNICODE)
+    );
+
+    // 总览 SSR、曲线静态资源与 daemon/API 接线断言。
+    $store->addHostSample([
+        'at' => time(), 'cpu_pct' => 12.5, 'mem_pct' => 45.0,
+        'mem_used_bytes' => 450000000, 'mem_total_bytes' => 1000000000, 'disk_pct' => 60.0,
+        'net_rx_bps' => 200000.0, 'net_tx_bps' => 100000.0, 'net_link_pct' => 3.5,
+        'net_link_available' => 1, 'gpu_pct' => null, 'gpu_mem_used_mb' => null,
+        'gpu_mem_total_mb' => null, 'gpu_available' => 0, 'extra' => ['gpu_reason' => '未检测到 GPU'],
+    ]);
+    $hostDashMethod = new ReflectionMethod($kernel, 'dashboardData');
+    $hostDashData = (array)$hostDashMethod->invoke($kernel);
+    $hostDashHtml = \Streaming\Http\View::dashboard($hostDashData, $viewCtx);
+    $hostLoginHtml = \Streaming\Http\View::login('', 'csrf', false);
+    $hostHttpSrc = (string)file_get_contents($root . '/src/Http/HttpKernel.php');
+    $hostDaemonSrc = (string)file_get_contents($root . '/bin/transcoderd');
+    $hostViewSrc = (string)file_get_contents($root . '/src/Http/View.php');
+    $hostJsSrc = (string)file_get_contents($root . '/public/assets/app.js');
+    $hostCssSrc = (string)file_get_contents($root . '/public/assets/app.css');
+    $hostAuthPos = strpos($hostHttpSrc, "if (!\$this->authorize(\$mutating))");
+    $hostRoutePos = strpos($hostHttpSrc, '/api/v1/host/metrics');
+    check(
+        is_array($hostDashData['hostSeries'] ?? null)
+            && ($hostDashData['hostSeries']['latest']['cpu_pct'] ?? null) === 12.5
+            && str_contains($hostDashHtml, 'id="host-monitor"')
+            && str_contains($hostDashHtml, 'data-host-metric="cpu"')
+            && str_contains($hostDashHtml, 'data-host-metric="memory"')
+            && str_contains($hostDashHtml, 'data-host-metric="network"')
+            && str_contains($hostDashHtml, 'data-host-metric="gpu"')
+            && str_contains($hostDashHtml, 'data-host-range="24h"')
+            && str_contains($hostDashHtml, 'id="host-series-init"')
+            && str_contains($hostDashHtml, '/assets/app.js?v=')
+            && str_contains($hostDashHtml, '/assets/app.css?v=')
+            && str_contains($hostLoginHtml, '/assets/app.css?v=')
+            && str_contains($hostCssSrc, '.host-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }')
+            && str_contains($hostCssSrc, 'max-width: 759px')
+            && !str_contains($hostCssSrc, 'max-width: 1279px')
+            && !str_contains($hostCssSrc, '.host-chart-now strong { font-size: 18px; }')
+            && str_contains($hostCssSrc, 'height: 100px')
+            && str_contains($hostCssSrc, 'gap: 10px')
+            && $hostAuthPos !== false && $hostRoutePos !== false && $hostRoutePos > $hostAuthPos
+            && str_contains($hostDaemonSrc, "host.sample")
+            && str_contains($hostDaemonSrc, 'HostSeries::rowFromSample')
+            && str_contains($hostDaemonSrc, 'pruneHostSamples')
+            && str_contains($hostJsSrc, 'host-series-init')
+            && str_contains($hostJsSrc, 'document.hidden')
+            && str_contains($hostJsSrc, 'host-tooltip')
+            && str_contains($hostJsSrc, '采集不可用')
+            && str_contains($hostJsSrc, '所选时间范围内暂无采样数据')
+            && str_contains($hostJsSrc, '自动启动失败')
+            && str_contains($hostHttpSrc, '!is_string($rangeRaw)')
+            && str_contains((string)file_get_contents($root . '/src/Kernel/HostSampler.php'), 'runProcess')
+            && str_contains($hostCssSrc, '.host-chart-card')
+            && str_contains($hostCssSrc, 'linear-gradient')
+            && str_contains($hostViewSrc, 'hostChartCard'),
+        '2026-12-28 dashboard renders host monitor and wires daemon/API/JS/CSS',
+        json_encode([
+            'hostSeries' => is_array($hostDashData['hostSeries'] ?? null),
+            'routeAfterAuth' => ($hostAuthPos !== false && $hostRoutePos !== false && $hostRoutePos > $hostAuthPos),
+        ], JSON_UNESCAPED_UNICODE)
+    );
 
     // ===== W77/T4-80~T4-84：内存盘优先输出、tmpfs 探测/初始化、更严清理、HLS 选项补齐 =====
     $bTmp = $tmp . '/w77';
@@ -9374,6 +12569,7 @@ TV;
             && str_contains($bHttpSrc, 'defaultChoice') && str_contains($bHttpSrc, 'storageMode'),
         'w77 http kernel exposes tmpfs APIs and quick create storage defaults'
     );
+
 
     // 0.6.3/0.7 回归：环境有 node 时对 app.js 执行 node --check（整份脚本语法防回归；无 node 跳过并在输出注明）。
     $jsPath = dirname(__DIR__) . '/public/assets/app.js';

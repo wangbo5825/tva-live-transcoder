@@ -10,11 +10,17 @@ final class ConfigLoader
 {
     public function loadFile(string $path): ChannelConfig
     {
+        $name = basename($path, '.tvlist');
+        if (!ChannelName::isValid($name)) {
+            throw new \RuntimeException(
+                '频道文件名不合法（仅允许字母、数字、点、下划线、短横线，以字母或数字开头，最长 128 字符）: ' . basename($path)
+            );
+        }
         $raw = @file_get_contents($path);
         if ($raw === false) {
             throw new \RuntimeException("无法读取配置: {$path}");
         }
-        return $this->loadString($raw, basename($path, '.tvlist'), $path);
+        return $this->loadString($raw, $name, $path);
     }
 
     public function loadString(string $raw, string $name, string $path = ''): ChannelConfig
@@ -56,6 +62,13 @@ final class ConfigLoader
         }
 
         $type = isset($data['type']) && is_string($data['type']) ? $data['type'] : '';
+        // 2026-12-25（QA）：频道级发布策略只接受 auto/none；非法值不能被静默当成 auto。
+        if (is_array($data['publish'] ?? null) && array_key_exists('policy', $data['publish'])) {
+            $policy = $data['publish']['policy'];
+            if (!is_string($policy) || !in_array(trim($policy), ['auto', 'none'], true)) {
+                throw new \RuntimeException('publish.policy 只能是 auto 或 none');
+            }
+        }
         // T4-85：描述仅展示与备注，不参与配置摘要判定（只改描述不触发重启）。
         $digestData = $data;
         unset($digestData['description']);
