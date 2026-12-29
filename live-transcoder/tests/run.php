@@ -6219,6 +6219,23 @@ TV;
         check(str_contains($sysPage['body'], 'GPU 检测'), 't449 http system gpu card');
         check(str_contains($sysPage['body'], '下载诊断包') && str_contains($sysPage['body'], 'doctor 结果'), 't419 http system diagnostics section');
         check(!httpBodyLeaksInternal($sysPage['body']), 't448 http system no php warnings', substr($sysPage['body'], 0, 160));
+        // 1.0.2：社区界面移除插件管理入口/页面；扩展框架保留（插件页面仍由扩展注册）。
+        $channelsPage = httpRequest('GET', $httpBase . '/admin/channels', [], null, $jar);
+        check(
+            $channelsPage['status'] === 200
+                && str_contains($channelsPage['body'], '新建频道')
+                && !str_contains($channelsPage['body'], 'href="/plugins"')
+                && !str_contains($channelsPage['body'], '<span class="nav-label">插件</span>'),
+            '1.0.2 plugin UI removed: channels page renders without plugin nav',
+            'status=' . $channelsPage['status']
+        );
+        check(!str_contains($sysPage['body'], 'href="/plugins"'), '1.0.2 system page no plugin nav');
+        $pluginsPage = httpRequest('GET', $httpBase . '/admin/plugins', [], null, $jar);
+        check($pluginsPage['status'] === 404, '1.0.2 plugin page returns 404', 'status=' . $pluginsPage['status']);
+        $pluginsInstall = httpRequest('POST', $httpBase . '/admin/plugins/install', [], '', $jar);
+        check($pluginsInstall['status'] === 404, '1.0.2 plugin install route returns 404', 'status=' . $pluginsInstall['status']);
+        $pluginsRemove = httpRequest('POST', $httpBase . '/admin/plugins/remove', [], '', $jar);
+        check($pluginsRemove['status'] === 404, '1.0.2 plugin remove route returns 404', 'status=' . $pluginsRemove['status']);
         $diagZip = httpRequest('GET', $httpBase . '/admin/system/diagnostics', [], null, $jar);
         check(
             $diagZip['status'] === 200 && str_starts_with($diagZip['body'], "PK"),
@@ -7194,7 +7211,10 @@ TV;
             !str_contains($capFreeHtml, 'data-caps')
                 && !str_contains($capFreeHtml, 'data-cap=')
                 && !str_contains($capFreeHtml, '商用版')
-                && !str_contains($capFreeHtml, '商用能力'),
+                && !str_contains($capFreeHtml, '商用能力')
+                && !str_contains($capFreeHtml, '无需额外插件解锁')
+                && !str_contains($capFreeHtml, '插件解锁')
+                && !str_contains($capFreeHtml, 'href="/plugins"'),
             'community no capability gating: ' . $capFreeName
         );
     }
@@ -7203,11 +7223,18 @@ TV;
             && str_contains($capFreeSamples['channels'], '批量切换版本'),
         'batch switch entry links to profiles'
     );
+    $capFreeVersion = trim((string)file_get_contents($root . '/VERSION'));
     check(
-        str_contains($capFreeSamples['system'], '版本与能力')
-            && str_contains($capFreeSamples['system'], '核心功能全部开放')
-            && !str_contains($capFreeSamples['system'], '已启用'),
-        'system version card is neutral'
+        str_contains($capFreeSamples['system'], '<h3 class="card-title">版本</h3>')
+            && str_contains($capFreeSamples['system'], '版本 ' . $capFreeVersion)
+            && !str_contains($capFreeSamples['system'], '版本与能力')
+            && !str_contains($capFreeSamples['system'], '核心功能全部开放')
+            && !str_contains($capFreeSamples['system'], '无需额外插件解锁')
+            && !str_contains($capFreeSamples['system'], '社区版')
+            && !str_contains($capFreeSamples['system'], '企业版')
+            && !str_contains($capFreeSamples['system'], '商用版')
+            && !str_contains($capFreeSamples['system'], '商用能力'),
+        'system version card is neutral version only'
     );
     check(!class_exists(\Streaming\Kernel\CapabilityCatalog::class) && !interface_exists(\Streaming\Contract\CapabilityProviderInterface::class), 'capability catalog and provider interface removed');
     // T6-07：事件保留期按发行形态派生（社区 7 天 / 商用 30 天），质量样本两版均 7 天。
@@ -11974,11 +12001,11 @@ TV;
         json_encode(['hasTabs' => str_contains($paJsTabs, 'activateServicesTab'), 'hasTextarea' => str_contains($paJsTabs, 'acl-textarea')], JSON_UNESCAPED_UNICODE)
     );
 
-    // 2026-12-29：版本号统一从 VERSION 读取（当前 1.0.1）。
+    // 2026-12-29：版本号统一从 VERSION 动态读取（断言不写死具体版本号）。
     $paVersion = trim((string)file_get_contents($root . '/VERSION'));
     check(
-        $paVersion === '1.0.1' && str_contains($paUi, 'live-transcoder 1.0.1<br>'),
-        '2026-12-29 app version 1.0.1 shown from VERSION in sidebar',
+        $paVersion !== '' && str_contains($paUi, 'live-transcoder ' . $paVersion . '<br>'),
+        '2026-12-29 app version shown from VERSION in sidebar',
         json_encode(['version' => $paVersion], JSON_UNESCAPED_UNICODE)
     );
 

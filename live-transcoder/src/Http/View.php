@@ -24,52 +24,6 @@ final class View
     }
 
     /**
-     * 插件管理页：已安装插件、上传安装、卸载。
-     *
-     * @param array<string,mixed> $data
-     * @param array<string,mixed> $ctx
-     */
-    public static function plugins(array $data, array $ctx): string
-    {
-        $plugins = is_array($data['plugins'] ?? null) ? $data['plugins'] : [];
-        $message = (string)($data['message'] ?? '');
-        $csrf = self::e((string)($ctx['csrf'] ?? ''));
-        $rows = '';
-        foreach ($plugins as $plugin) {
-            $name = (string)($plugin['name'] ?? '');
-            $rows .= '<tr><td class="mono">' . self::e($name) . '</td>'
-                . '<td>' . self::e((string)($plugin['version'] ?? '')) . '</td>'
-                . '<td class="mono">' . self::e((string)($plugin['coreVersion'] ?? '')) . '</td>'
-                . '<td><span class="pill ok">已加载</span></td>'
-                . '<td class="right"><form method="post" action="/admin/plugins/remove" class="inline-form"'
-                . ' onsubmit="return confirm(\'确认卸载 ' . self::e($name) . ' ？\')">'
-                . '<input type="hidden" name="_csrf" value="' . $csrf . '">'
-                . '<input type="hidden" name="name" value="' . self::e($name) . '">'
-                . '<button class="btn btn-sm btn-danger" type="submit">卸载</button></form></td></tr>';
-        }
-        if ($rows === '') {
-            $rows = '<tr><td colspan="5"><div class="empty">（未安装插件）</div></td></tr>';
-        }
-        $note = $message !== ''
-            ? '<div class="inline-note ' . (str_starts_with($message, '已') ? 'ok' : 'bad') . '">' . self::e($message) . '</div>'
-            : '';
-        $body = '<div class="page-head"><div><h1 class="page-title">插件</h1>'
-            . '<div class="page-sub">上传厂商签名的插件包；安装与卸载后需重启站点生效</div></div></div>'
-            . $note
-            . '<section class="card"><div class="card-hd"><div><h3 class="card-title">已安装插件</h3></div></div>'
-            . '<div class="table-wrap"><table><thead><tr><th>名称</th><th>版本</th><th>所需核心</th><th>状态</th><th class="right">操作</th></tr></thead>'
-            . '<tbody>' . $rows . '</tbody></table></div></section>'
-            . '<section class="card" style="margin-top:16px"><div class="card-hd"><div><h3 class="card-title">安装插件</h3>'
-            . '<div class="card-sub">.tpkg 包，最大 20MB</div></div></div>'
-            . '<form method="post" action="/admin/plugins/install" enctype="multipart/form-data" class="stack-form">'
-            . '<input type="hidden" name="_csrf" value="' . $csrf . '">'
-            . '<div class="field"><label for="pkg">插件包</label><input id="pkg" type="file" name="pkg" accept=".tpkg" required></div>'
-            . '<button class="btn btn-primary" type="submit">上传并安装</button></form>'
-            . '<p class="hint">重启命令：<code>bin/frampp restart frankenphp</code>（或 systemctl restart 对应服务）。</p></section>';
-        return self::layout('插件', 'plugins', $body, $ctx + ['crumb' => '插件', 'sub' => '签名插件安装与卸载']);
-    }
-
-    /**
      * 应用版本：读取发布包根目录 VERSION（缺失时回落 0.0.0），避免侧栏硬编码过期版本。
      */
     private static function appVersion(): string
@@ -108,7 +62,6 @@ final class View
             ['group' => '直播', 'key' => 'profiles', 'href' => '/profiles', 'label' => '编码参数', 'icon' => 'layers'],
             ['group' => '直播', 'key' => 'services', 'href' => '/services', 'label' => '服务访问', 'icon' => 'globe'],
             ['group' => '系统', 'key' => 'system', 'href' => '/system', 'label' => '系统', 'icon' => 'sliders'],
-            ['group' => '系统', 'key' => 'plugins', 'href' => '/plugins', 'label' => '插件', 'icon' => 'layers'],
         ];
 
         $navHtml = '';
@@ -1487,11 +1440,10 @@ final class View
     . '</div>
 </section>';
 
-        $editionLabel = \Streaming\Kernel\Edition::isEnterprise() ? '企业版' : '社区版';
+        // 2026-12-29（1.0.2）：系统页版本卡片保持中性，不再显示发行形态标签或插件解锁提示。
         $body .= '<section class="card" style="margin-top:16px"><div class="card-hd"><div>'
-            . '<h3 class="card-title">版本与能力</h3>'
-            . '<div class="card-sub">' . self::e($editionLabel) . ' · 版本 ' . self::e(self::appVersion()) . '</div></div></div>'
-            . '<p class="hint">核心功能全部开放，无需额外插件解锁。</p></section>';
+            . '<h3 class="card-title">版本</h3>'
+            . '<div class="card-sub">版本 ' . self::e(self::appVersion()) . '</div></div></div></section>';
 
         return self::layout('系统', 'system', $body, $ctx + ['crumb' => '系统', 'sub' => '运行状态与诊断']);
     }

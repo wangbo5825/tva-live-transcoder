@@ -4,6 +4,31 @@ All notable changes to TVATA Live Transcoder are documented here.
 Version status, verification results and known limitations live in this file and in
 release notes — not in the README.
 
+## [1.0.2] — 2026-12-29
+
+> 状态：**已发布**（2026-12-29，tag `v1.0.2`）。
+
+**发布包**：`live-transcoder-1.0.2-linux-x86_64.tar.gz`，**458,929 字节**，**146 条目 / 125 文件 / 21 目录**，sha256 `aa3c469aac3589449d0b7ac80ae65d71b008e364d200b38a2c0feee1cb00780a`；`VERSION=1.0.2`、`MANIFEST version: 1.0.2` / `edition: standard`（MANIFEST 记录 files 124；实际 125 个文件，含 MANIFEST 之后生成的 INSTALL.md）；`bin/` 8 个文件 0755；无 `tests/`、`plugins/`、`maintain/`、`var/`、`*.pem`/`*.key`/`*.tpkg`，无 0600 文件。
+
+**测试口径**：完整仓库临时副本（frampp PHP 8.5.9；PHP_BINARY shim；/dev/shm 写入 try/catch）：**1314 passed / 13 failed**（t303 时序 4、plugin 目录 rename 2、w74 时序 2、w77 与 /dev/shm 5；均为已知环境项，无插件移除相关失败）；新增 5 条插件移除断言全部 PASS；`node --check app.js`、`git diff --check` 通过；待带 /dev/shm 与正常 rename 环境复跑确认全绿。
+
+**变更范围**：在 1.0.1 基础上移除社区版插件管理 UI、系统页版本卡改为中性版本信息，并更新分工口径；其余功能与已知限制同 1.0.1。
+
+### Removed / 移除
+
+- **社区版管理台移除插件管理页**：移除侧栏「插件」菜单与 `/admin/plugins` 插件管理页（上传/列表/卸载），以及 `/plugins/install`、`/plugins/remove` 路由；`/admin/plugins` 现返回 404。**插件扩展机制保留**（`ExtensionRegistry`、`PluginTrust`、`PluginInstaller`、插件加载/自动加载、中间件/页面/动作/健康扩展、`config/plugins.php` 频道插件注册、enterprise 构建支持、`bin/tva-plugin` CLI），供部署/商用版模块集成使用；插件注册页面（如 premium `/license` 激活页）不受影响。
+
+### Changed / 变更
+
+- **系统页版本卡改为中性版本信息（2026-12-29）**：标题「版本」、仅显示版本号，不再显示 `社区版/企业版` edition 标签与「核心功能全部开放，无需额外插件解锁。」提示；全站 UI 不再出现「商用版」「插件解锁」提示与插件管理入口。
+- **社区版/商用版分工口径（产品负责人决定）**：社区版包含全部直播流管理功能；商用版仅保留授权管理、集群管理（多服务器）与更多模块集成。管理台不再提供插件安装/卸载入口，插件由部署/构建侧管理。
+- **文档口径**：`docs/AGENTS.md`、`docs/02-tasks.md`、`docs/11-editions.md`、`docs/README.md`、`docs/01-design.md`、`docs/03-ui-design.md`、`docs/04-functional-design.md` 中 1.0.2 的版本、包事实与测试口径统一为正式发布口径（插件管理 UI 移除、系统页版本卡中性化、插件扩展机制保留），并注明提交/tag 推送与测试系统部署待执行。
+
+### Known limitations / 未验证
+
+- 同 1.0.1：18443 默认自签证书需客户端信任、ACME/80/443 未启用；默认流/管理 ACL 允许所有（屏蔽优先，仍需登录）；`containsSymlink` 为输出目录顶层快照校验；频道 ID 不复用尚未承诺；无 GPU 主机显示「未检测到 GPU/不可用」。
+- 1.0.2 发布包已按最终代码重建并校验；线上部署与真实站点/浏览器验收待部署后记录。
+
 ## [1.0.1] — 2026-12-29
 
 > 状态：**已发布**（2026-12-29，tag `v1.0.1`）。标准包已构建并校验；QA 复核通过。

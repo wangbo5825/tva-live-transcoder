@@ -47,41 +47,6 @@ final class HttpKernel
         $this->users = $users ?? new AdminUserStore(self::adminUserPath($config));
     }
 
-    /** 插件上传安装（仅登录管理员，CSRF 校验）。 */
-    private function handlePluginUpload(): void
-    {
-        $csrf = (string)($_POST['_csrf'] ?? '');
-        if ($csrf === '' || !hash_equals((string)($_SESSION['csrf'] ?? ''), $csrf)) {
-            $this->redirect('/admin/plugins?msg=' . rawurlencode('请求已过期，请刷新后重试'));
-            return;
-        }
-        $file = $_FILES['pkg'] ?? null;
-        if (!is_array($file) || (int)($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK
-            || !is_uploaded_file((string)($file['tmp_name'] ?? ''))) {
-            $this->redirect('/admin/plugins?msg=' . rawurlencode('请选择插件包'));
-            return;
-        }
-        if ((int)($file['size'] ?? 0) <= 0 || (int)$file['size'] > 20971520) {
-            $this->redirect('/admin/plugins?msg=' . rawurlencode('插件包大小超出限制'));
-            return;
-        }
-        $tmp = tempnam(sys_get_temp_dir(), 'tpkg-') . '.tpkg';
-        if (!@move_uploaded_file((string)$file['tmp_name'], $tmp)) {
-            $this->redirect('/admin/plugins?msg=' . rawurlencode('插件包接收失败'));
-            return;
-        }
-        try {
-            $installer = new \Streaming\Kernel\PluginInstaller((string)($this->config['paths']['root'] ?? '.'));
-            $result = $installer->install($tmp);
-        } finally {
-            @unlink($tmp);
-        }
-        $message = ($result['ok'] ?? false) === true
-            ? '已安装 ' . (string)($result['name'] ?? '') . ' ' . (string)($result['version'] ?? '') . '，重启站点后生效'
-            : (string)($result['message'] ?? '安装失败');
-        $this->redirect('/admin/plugins?msg=' . rawurlencode($message));
-    }
-
     /**
      * 也支持 config.auth.file 显式覆盖。
      *
@@ -187,7 +152,7 @@ final class HttpKernel
         }
 
         // 未注册的路径直接 404：避免社区版出现插件页面（如激活页）的可访问入口。
-        $knownPath = in_array($path, ['/', '/signin', '/logout', '/account/password', '/channels', '/channels/new', '/system', '/system/diagnostics', '/monitor', '/profiles', '/services', '/plugins', '/plugins/install', '/plugins/remove'], true)
+        $knownPath = in_array($path, ['/', '/signin', '/logout', '/account/password', '/channels', '/channels/new', '/system', '/system/diagnostics', '/monitor', '/profiles', '/services'], true)
             || preg_match('#^/channels/[^/]+/edit$#', $path) === 1
             || preg_match('#^/channels/[^/]+$#', $path) === 1
             || preg_match('#^/legacy(/.*)?$#', $path) === 1;
@@ -315,33 +280,6 @@ final class HttpKernel
             $data['publish_state'] = $this->publishStateFor($name, is_array($data['publishExposure']) ? $data['publishExposure'] : null, (string)($data['config']['publish_policy'] ?? 'auto'));
             $data['publish'] = $data['publish_state'];
             $this->htmlResponse(View::channelDetail($data, $ctx));
-            return;
-        }
-
-        if ($path === '/plugins') {
-            $installer = new \Streaming\Kernel\PluginInstaller((string)($this->config['paths']['root'] ?? '.'));
-            $this->htmlResponse(View::plugins([
-                'plugins' => $installer->listPlugins(),
-                'message' => (string)($_GET['msg'] ?? ''),
-            ], $ctx));
-            return;
-        }
-        if ($path === '/plugins/install' && $method === 'POST') {
-            $this->handlePluginUpload();
-            return;
-        }
-        if ($path === '/plugins/remove' && $method === 'POST') {
-            $csrf = (string)($_POST['_csrf'] ?? '');
-            if ($csrf === '' || !hash_equals((string)($_SESSION['csrf'] ?? ''), $csrf)) {
-                $this->redirect('/admin/plugins?msg=' . rawurlencode('请求已过期，请刷新后重试'));
-                return;
-            }
-            $installer = new \Streaming\Kernel\PluginInstaller((string)($this->config['paths']['root'] ?? '.'));
-            $result = $installer->remove((string)($_POST['name'] ?? ''));
-            $message = ($result['ok'] ?? false) === true
-                ? '已卸载 ' . (string)($_POST['name'] ?? '') . '，重启站点后生效'
-                : (string)($result['message'] ?? '卸载失败');
-            $this->redirect('/admin/plugins?msg=' . rawurlencode($message));
             return;
         }
 

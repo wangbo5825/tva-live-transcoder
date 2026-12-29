@@ -4,7 +4,7 @@
 declare(strict_types=1);
 
 /**
- * 插件管理 CLI（运维/自动化通道，行为与 Web 插件页一致）。
+ * 插件管理 CLI（运维/自动化通道；Web 插件管理页已在 1.0.2 移除，CLI 保留）。
  *
  * 用法：
  *   bin/tva-plugin install <pkg>
