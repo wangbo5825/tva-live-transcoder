@@ -123,7 +123,12 @@
 - **标准版**：`live-transcoder-<ver>-linux-x86_64.tar.gz`（0.5.0 起不再以 `-community` 作为对外名；0.4.0 已发布的 `-community` 包保留名称）。
 - **商用插件包与商用整包**：由私有仓构建与分发，公开文档不记录包名、大小与校验值。
 
-**当前 1.0.1 产物（已发布，2026-12-29，tag `v1.0.1`）**：
+**当前 1.0.2 产物（已发布，2026-12-29，tag `v1.0.2`）**：
+
+- 标准版：`live-transcoder-1.0.2-linux-x86_64.tar.gz`，**458,929 字节 / 146 条目 / 125 文件 / 21 目录**，sha256 `aa3c469aac3589449d0b7ac80ae65d71b008e364d200b38a2c0feee1cb00780a`，`VERSION=1.0.2`、`MANIFEST version: 1.0.2 / edition: standard`（MANIFEST 记录 files 124；实际 125 个文件，含 MANIFEST 之后生成的 INSTALL.md）；`bin/` 8 个文件 0755；无 `plugins/`、`maintain/`、`*.pem`/`*.key`/`*.tpkg`。
+- 1.0.2 在 1.0.1 基础上移除社区版管理台插件管理 UI（侧栏「插件」菜单、`/admin/plugins` 页面、`/plugins/install` 与 `/plugins/remove` 路由；插件扩展机制与插件注册页面保留），系统页版本卡改为中性版本信息，并更新社区/商用分工口径；其余功能与限制同 1.0.1。测试口径见 `CHANGELOG.md` `[1.0.2]`（本机沙箱，均已知环境项；待带 `/dev/shm` 与正常 rename 的环境复跑确认全绿）。
+
+**上一版 1.0.1 产物（已发布，2026-12-29，tag `v1.0.1`）**：
 
 - 标准版：`live-transcoder-1.0.1-linux-x86_64.tar.gz`，**460,208 字节 / 146 条目 / 125 文件 / 21 目录**，sha256 `084c6a9a40dc44b71d06363c0f2c7d692fbf3d1499583c3a8b64b365f0362aea`，`VERSION=1.0.1`、`MANIFEST version: 1.0.1 / edition: standard`（MANIFEST 记录 files 124；实际 125 个文件，含 MANIFEST 之后生成的 INSTALL.md）；`bin/` 8 个文件 0755；无 `plugins/`、`maintain/`、`*.pem`/`*.key`/`*.tpkg`。
 - 1.0.1 在 1.0.0 基础上仅移除社区核心商用能力置灰（能力目录、Provider 接口、页面 `data-caps`/`data-cap`、JS 锁定与 `cap-*` 样式）；GPU/ABR/多输入/图片与动态水印/hooks/质量历史/批量/兼容模式等核心能力全部开放；其余功能与限制同 1.0.0（含 1.0.0 已移除 `publish.port` 与证书管理、固定 18100/18443 双管理端口、访问控制与默认发布静态根）。测试口径见 `CHANGELOG.md` `[1.0.1]`（本机沙箱 1313 passed / 9 failed，均为已知环境项；待带 `/dev/shm` 与正常 rename 的环境复跑确认全绿）。
