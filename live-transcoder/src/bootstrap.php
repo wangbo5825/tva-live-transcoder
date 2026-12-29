@@ -39,7 +39,6 @@ require_once __DIR__ . '/Kernel/ChannelId.php';
 require_once __DIR__ . '/Kernel/ChannelName.php';
 require_once __DIR__ . '/Kernel/PublishLayout.php';
 require_once __DIR__ . '/Kernel/ChannelIdResolver.php';
-require_once __DIR__ . '/Kernel/CapabilityCatalog.php';
 require_once __DIR__ . '/Kernel/ExtensionRegistry.php';
 require_once __DIR__ . '/Kernel/PluginTrust.php';
 require_once __DIR__ . '/Kernel/PluginInstaller.php';
@@ -111,7 +110,7 @@ require_once __DIR__ . '/Http/LegacyView.php';
 require_once __DIR__ . '/Http/HttpKernel.php';
 require_once __DIR__ . '/Kernel/App.php';
 
-// 商用插件（不随社区包发布）：目录存在时按 PSR-4 自动加载。
+// 扩展插件（不随社区包发布）：目录存在时按 PSR-4 自动加载。
 $tvaPluginRoot = dirname(__DIR__) . '/plugins/premium';
 if (is_dir($tvaPluginRoot . '/src')) {
     spl_autoload_register(static function (string $class) use ($tvaPluginRoot): void {

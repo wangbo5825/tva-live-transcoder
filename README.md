@@ -77,11 +77,13 @@ Community edition (this repository):
 - Zero-argument installer, systemd or direct start/stop, upgrade, rollback, verify and
   uninstall scripts.
 
-Commercial edition adds closed-source plugins for GPU acceleration, ABR laddering,
-multi-input failover, runtime hooks, image/multi/dynamic watermarks, publish modes and
-dedicated ports, access policies, quality history and snapshots, batch operations, RBAC,
-encrypted streams and high availability. Those capabilities ship as signed plugin
-packages and are not part of this repository.
+Since 1.0.1 the core capabilities — GPU acceleration, ABR laddering, multi-input
+failover, runtime hooks, image/multi/dynamic watermarks, access policies and the default
+static publish root, quality history and snapshots, batch operations and compatibility
+mode — are available in the community edition and are no longer gated. The commercial
+edition provides closed-source licensing/activation and support plugins; capabilities not
+implemented in the community core (encrypted streams, RBAC, high availability) remain
+roadmap items.
 
 ## Requirements
 
@@ -143,8 +145,9 @@ results.
 
 - The community edition in this repository is licensed under the **Apache License,
   Version 2.0**. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
-- The **commercial edition** (GPU, ABR, failover, watermarks, RBAC, HA and other plugins)
-  is proprietary and distributed under a separate commercial agreement.
+- The **commercial edition** plugins provide licensing/activation and support only; they
+  are proprietary and distributed under a separate commercial agreement. Core
+  capabilities are open in the community edition since 1.0.1.
 - "TVATA" and the TVATA logo are trademarks of Beijing Yashi Interactive Technology
   Co., Ltd. The Apache License does not grant trademark rights.
 
@@ -221,9 +224,9 @@ TVATA 直播转码器（Live Transcoder）是 TVATA 流媒体平台中的 **Linu
 - SQLite 状态库（WAL）与迁移；事件与质量数据保留策略。
 - 零参数一键安装、systemd 或直接启停、升级、回滚、校验与卸载脚本。
 
-商用版以闭源插件形式提供 GPU 硬编、ABR 多码率、多输入故障切换、运行期钩子、
-图片/多水印/动态水印、发布模式与专用端口、访问策略、质量历史与快照、批量操作、
-RBAC、加密流与高可用等能力；这些能力以签名插件包分发，不在本仓库中。
+自 1.0.1 起，核心能力（GPU 硬编、ABR 多码率、多输入故障切换、运行期钩子、图片/多/动态水印、
+访问策略与默认发布静态根、质量历史与快照、批量操作、兼容模式等）全部在社区版开放，不再置灰；
+商用插件仅保留授权/激活与支持。社区核心尚未实现的能力（加密流、RBAC、高可用等）仍属后续规划。
 
 ## 环境要求
 
@@ -280,7 +283,7 @@ sudo ./install/install.sh
 ## 许可
 
 - 本仓库的社区版采用 **Apache License 2.0**，见 [`LICENSE`](LICENSE) 与 [`NOTICE`](NOTICE)。
-- **商用版**（GPU、ABR、故障切换、水印、RBAC、高可用等插件）为闭源，按单独商业协议分发。
+- **商用版插件**仅保留授权/激活与支持，为闭源并按单独商业协议分发；自 1.0.1 起核心能力均在社区版开放。
 - "TVATA" 与 TVATA 标识为北京雅视互动科技有限公司的商标，Apache 许可不授予商标使用权。
 
 商业授权联系：**wangbo@tvata.com**

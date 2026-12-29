@@ -6,16 +6,15 @@ namespace Streaming\Kernel;
 
 use Streaming\Contract\ActionMiddlewareInterface;
 use Streaming\Contract\AdminUiProviderInterface;
-use Streaming\Contract\CapabilityProviderInterface;
 use Streaming\Contract\ControlActionProviderInterface;
 use Streaming\Contract\HealthContributorInterface;
 use Streaming\Contract\RequestMiddlewareInterface;
 
 /**
- * 插件扩展注册表（T6 社区核心 + 私有商用插件）。
+ * 插件扩展注册表（T6 社区核心扩展点）。
  *
- * 核心代码只依赖本类与 src/Contract 下的接口；商用能力由 plugins/premium/plugin.php
- * 声明并在 enterprise 发行形态下加载。community 构建不包含 plugins/ 目录，注册表为空。
+ * 核心代码只依赖本类与 src/Contract 下的接口；扩展插件由 plugins/ 目录提供，
+ * community 构建不包含 plugins/ 目录，注册表为空。
  */
 final class ExtensionRegistry
 {
@@ -228,34 +227,5 @@ final class ExtensionRegistry
             }
         }
         return $lines;
-    }
-    /**
-     * 插件注册的可用能力键（CapabilityProviderInterface）。
-     *
-     * @return list<string>
-     */
-    public function capabilities(): array
-    {
-        $keys = [];
-        foreach ($this->providers as $provider) {
-            if ($provider instanceof CapabilityProviderInterface) {
-                foreach ($provider->capabilities() as $key) {
-                    if (is_string($key) && $key !== '') {
-                        $keys[$key] = true;
-                    }
-                }
-            }
-        }
-        return array_keys($keys);
-    }
-
-    /**
-     * 能力目录状态（ledger 元数据 + 插件注册）。
-     *
-     * @return array<string, array{name:string,location:string,upgrade_text:string,state:string}>
-     */
-    public function capabilityStates(): array
-    {
-        return CapabilityCatalog::states($this->capabilities());
     }
 }

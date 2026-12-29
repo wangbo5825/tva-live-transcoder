@@ -1248,17 +1248,12 @@
     const rateControls = Array.isArray(catalog.rateControls) ? catalog.rateControls : [];
     const encRow = (list, value) => list.find((r) => r.value === value) || null;
     const stateText = (row) => row === null ? "" : (row.state === "absent" ? "（当前机器不可用）" : row.state === "detected" ? "（检测到，未验证）" : row.state === "unknown" ? "（未检测）" : "");
-    // 能力目录（服务端 data-caps）：locked 的商用能力在 JS 渲染控件上同步禁用。
-    const caps = (() => {
-      try { return JSON.parse((document.body && document.body.dataset.caps) || "{}"); } catch (e) { return {}; }
-    })();
-    const capLocked = (key) => caps[key] === "locked";
     const num = (v, d) => {
       if (v === "" || v === null || v === undefined) return d;
       const n = Number(v);
       return Number.isFinite(n) ? n : d;
     };
-    const optionHtml = (row, selected, locked) => '<option value="' + escapeHtml(row.value) + '"' + (row.value === selected ? " selected" : "") + ((row.state === "absent" || locked) ? " disabled" : "") + ">" + escapeHtml(row.label + stateText(row) + (locked ? "（商用版）" : "")) + "</option>";
+    const optionHtml = (row, selected) => '<option value="' + escapeHtml(row.value) + '"' + (row.value === selected ? " selected" : "") + (row.state === "absent" ? " disabled" : "") + ">" + escapeHtml(row.label + stateText(row)) + "</option>";
     const videoEncoderOptions = (selected) => {
       const groups = [];
       const order = [];
@@ -1273,7 +1268,7 @@
       let html = '<option value="copy"' + (selected === "copy" ? " selected" : "") + ">不编码（沿用源视频）</option>";
       order.forEach((key) => {
         html += '<optgroup label="' + escapeHtml(key) + '">';
-        groups[key].forEach((row) => { html += optionHtml(row, selected, capLocked("gpu") && row.vendor !== "cpu"); });
+        groups[key].forEach((row) => { html += optionHtml(row, selected); });
         html += "</optgroup>";
       });
       if (selected && selected !== "copy" && encRow(videoEncoders, selected) === null) {
@@ -1283,7 +1278,7 @@
     };
     const audioEncoderOptions = (selected) => {
       let html = '<option value="copy"' + (selected === "copy" ? " selected" : "") + ">不编码（沿用源音频）</option>";
-      audioEncoders.forEach((row) => { html += optionHtml(row, selected, false); });
+      audioEncoders.forEach((row) => { html += optionHtml(row, selected); });
       if (selected && selected !== "copy" && encRow(audioEncoders, selected) === null) {
         html += '<option value="' + escapeHtml(selected) + '" selected>' + escapeHtml(selected + "（自定义）") + "</option>";
       }
@@ -1292,7 +1287,7 @@
     const vendorOptions = (selected) => {
       let html = "";
       vendorRows.forEach((row) => {
-        html += '<option value="' + escapeHtml(row.value) + '"' + (row.value === selected ? " selected" : "") + ((row.state === "absent" || (capLocked("gpu") && row.value !== "cpu")) ? " disabled" : "") + ">" + escapeHtml(row.label + (row.state === "absent" ? "（当前机器不可用）" : "") + ((capLocked("gpu") && row.value !== "cpu") ? "（商用版）" : "")) + "</option>";
+        html += '<option value="' + escapeHtml(row.value) + '"' + (row.value === selected ? " selected" : "") + (row.state === "absent" ? " disabled" : "") + ">" + escapeHtml(row.label + (row.state === "absent" ? "（当前机器不可用）" : "")) + "</option>";
       });
       if (selected && vendorRows.every((r) => r.value !== selected)) {
         html += '<option value="' + escapeHtml(selected) + '" selected>' + escapeHtml(selected) + "</option>";
@@ -1422,7 +1417,7 @@
         + '<div class="card-sub" style="margin:14px 0 8px;font-weight:700;color:#344054">水印</div>'
         + '<div class="field" style="margin-bottom:8px"><label style="font-weight:400"><input id="pf-wm-enabled" type="checkbox"' + (p.watermark && p.watermark.enabled ? " checked" : "") + "> 启用图片 / 文字水印（按顺序叠加）</label></div>"
         + '<div id="pf-wm-list"></div>'
-        + '<div class="row-actions"><button type="button" class="btn btn-sm" data-wm-add="image"' + (capLocked("watermark_image") ? " disabled" : "") + '>添加图片水印' + (capLocked("watermark_image") ? "（商用版）" : "") + '</button>'
+        + '<div class="row-actions"><button type="button" class="btn btn-sm" data-wm-add="image">添加图片水印</button>'
         + '<button type="button" class="btn btn-sm" data-wm-add="text">添加文字水印</button></div>';
     };
 
@@ -2860,57 +2855,6 @@
       window.location.reload();
     }, 10000);
   }
-})();
-
-// 商用能力置灰（Phase 1）：服务端只输出 locked 键；企业插件注册后该键不出现，控件保持可用。
-(function () {
-  const body = document.body;
-  if (!body) return;
-  let caps = {};
-  let notes = {};
-  try { caps = JSON.parse(body.dataset.caps || "{}"); } catch (e) { caps = {}; }
-  try { notes = JSON.parse(body.dataset.capNotes || "{}"); } catch (e) { notes = {}; }
-  const keys = Object.keys(caps).filter((k) => caps[k] === "locked");
-  if (keys.length === 0) return;
-  const lock = (root) => {
-    root.querySelectorAll("[data-cap]").forEach((el) => {
-      const key = el.getAttribute("data-cap");
-      if (!caps[key]) return;
-      el.classList.add("cap-locked");
-      el.setAttribute("aria-disabled", "true");
-      el.querySelectorAll("button,input,select,textarea,a").forEach((c) => {
-        c.setAttribute("disabled", "disabled");
-        if (c.tagName === "A") { c.setAttribute("aria-disabled", "true"); }
-      });
-      if (!el.querySelector(":scope > .cap-badge")) {
-        const b = document.createElement("span");
-        b.className = "cap-badge";
-        b.textContent = "商用版";
-        el.appendChild(b);
-      }
-    });
-  };
-  lock(document);
-  const toast = (text) => {
-    let t = document.getElementById("cap-toast");
-    if (!t) { t = document.createElement("div"); t.id = "cap-toast"; t.className = "cap-toast"; document.body.appendChild(t); }
-    t.textContent = text;
-    t.classList.add("show");
-    clearTimeout(toast._t);
-    toast._t = setTimeout(() => t.classList.remove("show"), 2600);
-  };
-  document.addEventListener("click", (event) => {
-    const el = event.target && event.target.closest ? event.target.closest("[data-cap]") : null;
-    if (!el) return;
-    const key = el.getAttribute("data-cap");
-    if (!caps[key]) return;
-    event.preventDefault();
-    try {
-      if (sessionStorage.getItem("cap:" + key)) return;
-      sessionStorage.setItem("cap:" + key, "1");
-    } catch (e) { /* 隐私模式忽略 */ }
-    toast(notes[key] || "该功能为商用能力，升级后可用。");
-  }, true);
 })();
 
 /* 2026-12-28：总览页主机资源（Netdata 风格自绘 SVG 曲线；无外部依赖）。

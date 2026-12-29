@@ -4482,7 +4482,6 @@ final class HttpKernel
             'media' => (string)($this->config['paths']['media'] ?? ''),
             'profiles' => $profiles,
             'navItems' => $this->extensions?->navItems() ?? [],
-            'caps' => $this->extensions?->capabilityStates() ?? \Streaming\Kernel\CapabilityCatalog::states(),
             // T4-80/T4-81：内存盘探测结果（向导/系统页默认存储与提示用）。
             'tmpfs' => \Streaming\Infrastructure\TmpfsManager::detect($this->config),
             // T4-98：服务访问映射设置（向导默认输出目录/归属提示用）。

@@ -7170,25 +7170,46 @@ TV;
     check($communityRegistry->pages() === [] && $communityRegistry->health() === [] && $communityRegistry->doctorLines() === [], 'community no plugin surface');
     $communityUnknown = $server->handle(['request_id' => 'req-community-unknown', 'actor' => 'test', 'action' => 'license.activate', 'payload' => []]);
     check(($communityUnknown['code'] ?? '') === 'unknown_action', 'community license.activate -> unknown_action');
-    // 能力目录与置灰（社区版 locked / 插件注册后 available）
-    $capsLocked = \Streaming\Kernel\CapabilityCatalog::states([]);
+    // 1.0.0：核心能力在社区版全部开放，不再有商用能力目录与置灰（能力目录与 provider 接口已移除）。
+    $capFreeCtx = ['csrf' => 'c', 'user' => 'admin', 'online' => true];
+    $capFreeSamples = [
+        'channels' => \Streaming\Http\View::channels([
+            'channels' => [['name' => 'cctv1', 'type' => 'transcode', 'observed' => 'RUNNING', 'desired' => 'on', 'source' => 'rtsp://x', 'outputs' => []]],
+        ], $capFreeCtx),
+        'edit' => \Streaming\Http\View::editChannel('cctv1', [
+            'raw' => "#type transcode\n#enabled true\n#inputs.0.url rtsp://x\n", 'digest' => 'd',
+        ], $capFreeCtx),
+        'services' => \Streaming\Http\View::services([
+            'services' => [], 'total' => 0, 'active' => 0, 'ports' => 0, 'errors' => 0,
+        ], $capFreeCtx),
+        'system' => \Streaming\Http\View::system([
+            'state' => ['channels' => 0, 'tasks' => 0, 'integrity' => 'ok', 'path' => '/tmp/x.sqlite'],
+            'capabilities' => ['available' => true, 'version' => '1', 'encoders' => 1, 'filters' => 1, 'protocols' => 1, 'muxers' => 1],
+            'runtime' => ['tick_ms' => 1000, 'max_spawn_per_cycle' => 3, 'log_keep_days' => 7, 'log_max_bytes_per_channel' => 524288000],
+            'paths' => [], 'listen' => 'unix:///tmp/x.sock', 'lease' => null,
+        ], $capFreeCtx),
+    ];
+    foreach ($capFreeSamples as $capFreeName => $capFreeHtml) {
+        check(
+            !str_contains($capFreeHtml, 'data-caps')
+                && !str_contains($capFreeHtml, 'data-cap=')
+                && !str_contains($capFreeHtml, '商用版')
+                && !str_contains($capFreeHtml, '商用能力'),
+            'community no capability gating: ' . $capFreeName
+        );
+    }
     check(
-        array_keys($capsLocked) === ['gpu', 'abr', 'multi_input', 'watermark_image', 'publish_modes', 'hooks', 'quality_history', 'batch', 'compat_access']
-            && $capsLocked['gpu']['state'] === 'locked'
-            && $capsLocked['publish_modes']['state'] === 'locked',
-        'capability catalog defaults locked'
+        str_contains($capFreeSamples['channels'], 'href="/profiles"')
+            && str_contains($capFreeSamples['channels'], '批量切换版本'),
+        'batch switch entry links to profiles'
     );
-    $capAttrHtml = \Streaming\Http\View::capAttr($capsLocked);
-    check(str_contains($capAttrHtml, 'data-caps=') && str_contains($capAttrHtml, 'gpu') && str_contains($capAttrHtml, 'data-cap-notes='), 'capability attrs render locked keys');
-    check(str_contains(\Streaming\Http\View::capLock('batch', '<button>批量</button>', $capsLocked), '商用版'), 'capability lock shows badge');
-    $capsOpen = \Streaming\Kernel\CapabilityCatalog::states(['gpu', 'abr']);
     check(
-        $capsOpen['gpu']['state'] === 'available'
-            && $capsOpen['batch']['state'] === 'locked'
-            && \Streaming\Http\View::capLock('gpu', '<button>ok</button>', $capsOpen) === '<button>ok</button>',
-        'plugin registered capability unlocks control'
+        str_contains($capFreeSamples['system'], '版本与能力')
+            && str_contains($capFreeSamples['system'], '核心功能全部开放')
+            && !str_contains($capFreeSamples['system'], '已启用'),
+        'system version card is neutral'
     );
-    check(!str_contains(\Streaming\Http\View::capAttr($capsOpen), '&quot;gpu&quot;:&quot;locked&quot;'), 'available keys omitted from locked attrs');
+    check(!class_exists(\Streaming\Kernel\CapabilityCatalog::class) && !interface_exists(\Streaming\Contract\CapabilityProviderInterface::class), 'capability catalog and provider interface removed');
     // T6-07：事件保留期按发行形态派生（社区 7 天 / 商用 30 天），质量样本两版均 7 天。
     $oldEdition = getenv('TVA_EDITION');
     putenv('TVA_EDITION=community');
@@ -11953,11 +11974,11 @@ TV;
         json_encode(['hasTabs' => str_contains($paJsTabs, 'activateServicesTab'), 'hasTextarea' => str_contains($paJsTabs, 'acl-textarea')], JSON_UNESCAPED_UNICODE)
     );
 
-    // 2026-12-29：版本号统一从 VERSION 读取（1.0.0）。
+    // 2026-12-29：版本号统一从 VERSION 读取（当前 1.0.1）。
     $paVersion = trim((string)file_get_contents($root . '/VERSION'));
     check(
-        $paVersion === '1.0.0' && str_contains($paUi, 'live-transcoder 1.0.0<br>'),
-        '2026-12-29 app version 1.0.0 shown from VERSION in sidebar',
+        $paVersion === '1.0.1' && str_contains($paUi, 'live-transcoder 1.0.1<br>'),
+        '2026-12-29 app version 1.0.1 shown from VERSION in sidebar',
         json_encode(['version' => $paVersion], JSON_UNESCAPED_UNICODE)
     );
 

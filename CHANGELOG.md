@@ -4,6 +4,24 @@ All notable changes to TVATA Live Transcoder are documented here.
 Version status, verification results and known limitations live in this file and in
 release notes — not in the README.
 
+## [1.0.1] — 2026-12-29
+
+> 状态：**已发布**（2026-12-29，tag `v1.0.1`）。标准包已构建并校验；QA 复核通过。
+
+**发布包**：`live-transcoder-1.0.1-linux-x86_64.tar.gz`，**460,208 字节**，**146 条目 / 125 文件 / 21 目录**，sha256 `084c6a9a40dc44b71d06363c0f2c7d692fbf3d1499583c3a8b64b365f0362aea`；`VERSION=1.0.1`、`MANIFEST version: 1.0.1` / `edition: standard`（MANIFEST 记录 files 124；实际 125 个文件，含 MANIFEST 之后生成的 INSTALL.md）；`bin/` 8 个文件 0755；无 `plugins/`、`maintain/`、`*.pem`/`*.key`/`*.tpkg`。
+
+**测试口径**：本机沙箱（frampp PHP 8.5.9；/tmp 跨目录 rename 受限、/dev/shm 不可写）：临时副本 `tests/run.php` 原样运行 **1300 passed / 11 failed** 并在 `/dev/shm` 写入处中止；将 `/dev/shm` 写入包进 try/catch 后 **1313 passed / 9 failed**（plugin 目录 rename 2、w74 时序 2、w77 与 `/dev/shm` 5，均为已知环境项，无本次改动相关失败；t303 4 项时序抖动第二次运行通过）；新增 7 条断言全部 PASS；`node --check app.js`、`git diff --check` 通过。QA 独立复跑（同一沙箱副本）为 1309 passed / 13 failed 与 1310 passed / 12 failed，差异均为 t303/w47/w74 时序波动，无置灰相关失败；待带 `/dev/shm` 与正常 rename 的环境复跑确认全绿。
+
+**变更范围**：在 1.0.0 基础上仅移除社区核心的商用能力置灰，并修正文档与版本号；其余功能、配置与已知限制同 1.0.0。
+
+### Changed / 变更
+
+- **社区版核心能力全部开放（移除置灰）**：GPU 硬编、ABR 多码率、多输入、图片/动态水印、运行期钩子、质量历史与快照、批量操作、兼容模式等核心能力在社区版直接可用（设备不可用时仍按机器能力禁用并标「当前机器不可用」）；频道编辑页不再有锁定卡片，系统页改为中性版本说明，频道列表的批量切换版本入口改为链接到编码参数页（「切换版本」可选全部频道）。商用插件仅保留授权/激活与支持。
+
+### Removed / 移除
+
+- 商用能力目录与置灰机制：删除 `src/Kernel/CapabilityCatalog.php` 与 `src/Contract/CapabilityProviderInterface.php`；移除 `ExtensionRegistry::capabilities()`/`capabilityStates()`、`HttpKernel` 上下文的 `caps`、`View` 的 `capAttr/capLock/capBadge`、页面 `data-caps`/`data-cap`、`app.js` 锁定 IIFE 与 `app.css` 的 `cap-*` 样式/提示；侧栏「兼容模式与权限」占位入口移除（兼容模式保留既有入口）。
+
 ## [1.0.0] — 2026-12-29
 
 > 状态：**已发布**（2026-12-29，tag `v1.0.0`）。本版本汇总 0.7.0 以来的变更。

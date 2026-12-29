@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Streaming\Kernel;
 
 /**
- * 发行形态：社区版与商用版共用同一套核心代码，差异由插件与构建参数决定。
+ * 发行形态（community / enterprise）：共用同一套核心代码，差异仅保留在事件保留期等发行参数。
  */
 final class Edition
 {
@@ -38,7 +38,7 @@ final class Edition
         return self::value() === self::ENTERPRISE;
     }
 
-    /** 事件保留期（秒）：社区 7 天，商用 30 天。 */
+    /** 事件保留期（秒）：community 7 天，enterprise 30 天。 */
     public static function eventRetentionSeconds(): int
     {
         return self::isEnterprise() ? 2592000 : 604800;

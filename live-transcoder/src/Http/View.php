@@ -24,59 +24,6 @@ final class View
     }
 
     /**
-     * @param array<string,mixed> $ctx
-     */
-    /**
-     * 页面根节点的能力状态属性（JSON 安全转义）。只输出 locked 项。
-     *
-     * @param array<string,array<string,mixed>> $caps
-     */
-    public static function capAttr(array $caps): string
-    {
-        $states = [];
-        $notes = [];
-        foreach ($caps as $key => $row) {
-            if (!is_array($row) || ($row['state'] ?? '') === 'available') {
-                continue;
-            }
-            $states[(string)$key] = 'locked';
-            $notes[(string)$key] = (string)($row['upgrade_text'] ?? '');
-        }
-        if ($states === []) {
-            return '';
-        }
-        return ' data-caps="' . self::e((string)json_encode($states, JSON_UNESCAPED_UNICODE))
-            . '" data-cap-notes="' . self::e((string)json_encode($notes, JSON_UNESCAPED_UNICODE)) . '"';
-    }
-
-    /**
-     * 能力锁标记（不可用时包裹内容并加「商用版」标签）。
-     *
-     * @param array<string,array<string,mixed>> $caps
-     */
-    public static function capLock(string $key, string $inner, array $caps): string
-    {
-        $row = $caps[$key] ?? null;
-        if (!is_array($row) || ($row['state'] ?? '') === 'available') {
-            return $inner;
-        }
-        return '<span class="cap-lock" data-cap="' . self::e($key) . '" title="' . self::e((string)($row['upgrade_text'] ?? '')) . '">'
-            . $inner . self::capBadge($key, $caps) . '</span>';
-    }
-
-    /**
-     * @param array<string,array<string,mixed>> $caps
-     */
-    public static function capBadge(string $key, array $caps): string
-    {
-        $row = $caps[$key] ?? null;
-        if (!is_array($row) || ($row['state'] ?? '') === 'available') {
-            return '';
-        }
-        return '<span class="cap-badge">商用版</span>';
-    }
-
-    /**
      * 插件管理页：已安装插件、上传安装、卸载。
      *
      * @param array<string,mixed> $data
@@ -193,14 +140,6 @@ final class View
                 . '<span class="nav-label">' . self::e((string)($item['label'] ?? '')) . '</span></a>';
         }
 
-        $caps = (array)($ctx['caps'] ?? []);
-        if (($caps['compat_access']['state'] ?? '') !== 'available') {
-            $navHtml .= '<div class="nav-group">兼容与权限</div>';
-            $navHtml .= '<a class="nav-item cap-lock" data-cap="compat_access" href="#" aria-disabled="true" onclick="return false">'
-                . self::icon('sliders')
-                . '<span class="nav-label">兼容模式与权限</span><span class="cap-badge">商用版</span></a>';
-        }
-
         $health = $online
             ? '<span class="health-pill"><span class="dot"></span>服务正常</span>'
             : '<span class="health-pill warn"><span class="dot"></span>服务异常</span>';
@@ -217,7 +156,7 @@ final class View
 <link rel="stylesheet" href="' . self::assetUrl('/assets/app.css') . '">
 <link rel="icon" href="data:,">
 </head>
-<body data-page="' . self::e($active) . '"' . self::capAttr((array)($ctx['caps'] ?? [])) . '>
+<body data-page="' . self::e($active) . '">
 <div class="app">
   <aside class="sidebar">
     <div class="brand">
@@ -534,7 +473,7 @@ final class View
 <div class="empty" id="channel-empty" style="display:none">没有匹配的频道</div>';
 
         $body = '<div class="toolbar adv-only">'
-            . self::capLock('batch', '<button class="btn" type="button" disabled>批量切换版本</button>', (array)($ctx['caps'] ?? []))
+            . '<a class="btn" href="/profiles" title="在编码参数页点击「切换版本」，频道可选择全部频道">批量切换版本</a>'
             . '</div>' . $body;
 
         return self::layout('频道', 'channels', $body, $ctx + ['crumb' => '频道', 'sub' => '列表与批量操作']);
@@ -708,23 +647,7 @@ final class View
         $fields['channel'] = $name;
         $fields['channel_id'] = (string)($info['channel_id'] ?? '');
         $digest = (string)($info['digest'] ?? '');
-        $caps = (array)($ctx['caps'] ?? []);
-        $hooksCard = '';
-        $lockedCards = [
-            'hooks' => ['运行期钩子', '启动前 / 启动后 / 停止前脚本', '社区版不提供钩子执行。'],
-            'abr' => ['ABR 多码率', '输出档位 / 主从关系', '社区版不支持多档位主从与自适应切换。'],
-            'multi_input' => ['多输入与故障切换', '添加输入 / 角色 / 优先级', '社区版仅支持单输入；多路输入与顺序重试为商用能力。'],
-        ];
-        foreach ($lockedCards as $capKey => [$capTitle, $capSub, $capNote]) {
-            if (($caps[$capKey]['state'] ?? '') === 'available') {
-                continue;
-            }
-            $hooksCard .= '<section class="card" style="margin-top:16px" data-cap="' . self::e($capKey) . '"><div class="card-hd"><div>'
-                . '<h3 class="card-title">' . self::e($capTitle) . '</h3><div class="card-sub">' . self::e($capSub) . '</div></div>'
-                . self::capBadge($capKey, $caps) . '</div>'
-                . '<div class="card-bd"><div class="hint">' . self::e($capNote) . '了解商用版请联系维护方。</div></div></section>';
-        }
-        return self::layout('编辑频道', 'channels', self::wizard('edit', $fields, $raw, $digest, $ctx) . $hooksCard,
+        return self::layout('编辑频道', 'channels', self::wizard('edit', $fields, $raw, $digest, $ctx),
             $ctx + ['crumb' => '频道 / ' . $name . ' / 编辑', 'sub' => '编辑与预检']);
     }
 
@@ -1367,7 +1290,7 @@ final class View
         $detail = $overall === []
             ? '<div class="res-meta">还没有聚合样本，运行频道后按 ' . ($bucket === 60 ? '1 分钟' : '1 小时') . '桶记录</div>'
             : '<div class="res-meta">桶 ' . ($bucket === 60 ? '1 分钟' : '1 小时') . ' · ' . $bucketCount . ' 个桶 · 最高 ' . number_format((float)$max, 2) . '× · 严重桶 ' . $critical . ' 个 · 断档以断点表示</div>';
-        return '<section class="card" style="margin-top:16px" data-cap="quality_history"><div class="card-hd">'
+        return '<section class="card" style="margin-top:16px"><div class="card-hd">'
             . '<div><h3 class="card-title">输出质量历史</h3><div class="card-sub">最高倍数（max factor）</div></div>'
             . '<div class="page-actions">' . $links . '</div></div>'
             . '<div class="card-bd">' . $chart . $detail . '</div></section>';
@@ -1564,18 +1487,11 @@ final class View
     . '</div>
 </section>';
 
-        $caps = (array)($ctx['caps'] ?? []);
-        $availableCaps = 0;
-        foreach ($caps as $capRow) {
-            if (is_array($capRow) && ($capRow['state'] ?? '') === 'available') {
-                $availableCaps++;
-            }
-        }
+        $editionLabel = \Streaming\Kernel\Edition::isEnterprise() ? '企业版' : '社区版';
         $body .= '<section class="card" style="margin-top:16px"><div class="card-hd"><div>'
             . '<h3 class="card-title">版本与能力</h3>'
-            . '<div class="card-sub">' . self::e(\Streaming\Kernel\Edition::value() === 'enterprise' ? '商用版' : '社区版')
-            . ' · 已启用 ' . $availableCaps . ' 项商用能力</div></div></div>'
-            . '<p class="hint">GPU 硬件编码、ABR 多码率、多输入故障切换、图片/动态水印、发布模式与访问策略、运行期钩子、质量历史与故障快照、批量操作、兼容模式与权限，均为商用能力；了解商用版请联系维护方。</p></section>';
+            . '<div class="card-sub">' . self::e($editionLabel) . ' · 版本 ' . self::e(self::appVersion()) . '</div></div></div>'
+            . '<p class="hint">核心功能全部开放，无需额外插件解锁。</p></section>';
 
         return self::layout('系统', 'system', $body, $ctx + ['crumb' => '系统', 'sub' => '运行状态与诊断']);
     }
@@ -2129,7 +2045,7 @@ final class View
             . $aclCard
             . '</div>';
         $testPanel = '<div class="tab-panel" id="svc-panel-test" data-services-panel="test" role="tabpanel" aria-label="访问测试">'
-            . '<section class="card" data-cap="publish_modes"><div class="card-hd"><div><h3 class="card-title">访问测试</h3><div class="card-sub">deny 优先 · IPv4/CIDR · 列表支持每行一个，也支持逗号/空格分隔</div></div></div>'
+            . '<section class="card"><div class="card-hd"><div><h3 class="card-title">访问测试</h3><div class="card-sub">deny 优先 · IPv4/CIDR · 列表支持每行一个，也支持逗号/空格分隔</div></div></div>'
             . '<div class="card-bd"><div class="form-grid">'
             . '<div class="field"><label for="pub-test-ip">客户端 IP</label><input id="pub-test-ip" type="text" placeholder="10.1.2.9"></div>'
             . '<div class="field"><label for="pub-test-policy">策略</label><select id="pub-test-policy"><option value="public">public</option><option value="intranet" selected>intranet</option><option value="custom">custom</option></select></div>'
