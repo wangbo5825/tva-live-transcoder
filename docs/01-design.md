@@ -867,7 +867,7 @@ summary: outputs=5, encodeUnits=3, merged=2
 
 ### 2.7.10 预览图输出
 
-> **2026-12-31 用户要求（预览修复；已实现（代码+单测）；QA 复测通过（1405 passed / 11 failed 环境/时序项；预览断言 24 条 PASS）；发布包已构建校验；待提交/tag、部署与真实站点验证）**：预览成为基本功能，简单模式频道详情提供「预览」卡片，高级「预览」tab 使用真实播放器；预览图/预览流经管理面只读代理读取，目录解析与安全边界见 §6.2.4（03 §5.4.4、04 §3.19）。
+> **2026-12-31 用户要求（预览修复；已实现（代码+单测）；QA 复测通过（1405 passed / 11 failed 环境/时序项；预览断言 24 条 PASS）；已发布（commit `cf462d8c`、tag `v1.0.4`）并已部署测试系统（1.0.4，验收 PASS）；登录后真实浏览器播放待验收）**：预览成为基本功能，简单模式频道详情提供「预览」卡片，高级「预览」tab 使用真实播放器；预览图/预览流经管理面只读代理读取，目录解析与安全边界见 §6.2.4（03 §5.4.4、04 §3.19）。
 
 预览图是独立输出，不参与转码单元合并，用于看板、巡检和第三方预览。
 
@@ -2016,8 +2016,8 @@ transcoderd run [--interval=1000]
 | GET/POST | `/api/v1/system/api-keys` | **2026-12-30 BL-10（已实现（代码+单测）；QA 复测通过（1384 passed / 7 failed 已知环境项）；待部署验证）**：列出/创建 API Key；仅管理员会话 + CSRF；创建明文仅返回一次（见 §6.2.2） |
 | POST | `/api/v1/system/api-keys/{id}/rotate\|revoke` | **2026-12-30 BL-10（已实现（代码+单测）；QA 复测通过（1384 passed / 7 failed 已知环境项）；待部署验证）**：轮换（旧立即失效）或吊销；仅管理员会话 + CSRF |
 | DELETE | `/api/v1/system/api-keys/{id}` | **2026-12-30 BL-10（已实现（代码+单测）；QA 复测通过（1384 passed / 7 failed 已知环境项）；待部署验证）**：删除 Key 记录（仅管理员会话 + CSRF；管理页 1.0.3 默认仅对已吊销/已过期记录暴露，需二次确认） |
-| GET/HEAD | `/api/v1/channels/{name}/preview/{file}` | **2026-12-31 用户要求（已实现（代码+单测）；QA 复测通过（1405 passed / 11 failed 环境/时序项；预览断言 24 条 PASS）；发布包已构建校验；待提交/tag、部署与真实站点验证）**：管理面只读预览流代理（playlist/master/variant/切片/init；管理员会话+管理 ACL；未登录 401、兼容令牌/API Key 403；见 §6.2.4） |
-| GET/HEAD | `/api/v1/channels/{name}/preview-image/{file}` | **2026-12-31 用户要求（已实现（代码+单测）；QA 复测通过（1405 passed / 11 failed 环境/时序项；预览断言 24 条 PASS）；发布包已构建校验；待提交/tag、部署与真实站点验证）**：管理面只读预览图代理（jpg/jpeg/png/webp；管理员会话+管理 ACL；未登录 401、兼容令牌/API Key 403；见 §6.2.4） |
+| GET/HEAD | `/api/v1/channels/{name}/preview/{file}` | **2026-12-31 用户要求（已实现（代码+单测）；QA 复测通过（1405 passed / 11 failed 环境/时序项；预览断言 24 条 PASS）；已发布（commit `cf462d8c`、tag `v1.0.4`）并已部署测试系统（1.0.4，验收 PASS）；登录后真实浏览器播放待验收）**：管理面只读预览流代理（playlist/master/variant/切片/init；管理员会话+管理 ACL；未登录 401、兼容令牌/API Key 403；见 §6.2.4） |
+| GET/HEAD | `/api/v1/channels/{name}/preview-image/{file}` | **2026-12-31 用户要求（已实现（代码+单测）；QA 复测通过（1405 passed / 11 failed 环境/时序项；预览断言 24 条 PASS）；已发布（commit `cf462d8c`、tag `v1.0.4`）并已部署测试系统（1.0.4，验收 PASS）；登录后真实浏览器播放待验收）**：管理面只读预览图代理（jpg/jpeg/png/webp；管理员会话+管理 ACL；未登录 401、兼容令牌/API Key 403；见 §6.2.4） |
 | GET | `/api/v1/channels/{name}/service-summary` | **已发布（0.7.0），`a245f77`（T4-90）**：详情基本视图汇总（状态、切片情况、缓存大小、更新情况） |
 | GET | `/api/v1/channels/{name}/update-history?limit=&since=&kind=` | **已发布（0.7.0），`a245f77`（T4-90）**：更新历史记录分页/筛选（保留 24h/500 条） |
 
@@ -2083,7 +2083,7 @@ transcoderd run [--interval=1000]
 - **版本与弃用**：`/admin/api/v1` 作为 v1 稳定接口；新增字段/端点保持向后兼容；删除字段、改类型、改语义需升 API 版本或提供过渡期，并在文档页与 CHANGELOG/发布说明中提前说明；旧 `/api/v1` 兼容别名与 `/admin/api/v1` 同语义，不单独扩展新能力。
 - **一致性**：文档页/OpenAPI 与实际路由、参数、字段、错误码保持一致；契约测试与真实请求验收覆盖；文档首批中文，英文与其他语言随 BL-09 后续。错误码与字段若实现阶段微调，必须同步更新文档页、OpenAPI 与 01/04 设计记录，保持稳定。
 
-#### 6.2.4 预览流与预览图只读代理（2026-12-31 用户要求；已实现（代码+单测）；QA 复测通过（1405 passed / 11 failed 环境/时序项；预览断言 24 条 PASS）；发布包已构建校验；待提交/tag、部署与真实站点验证）
+#### 6.2.4 预览流与预览图只读代理（2026-12-31 用户要求；已实现（代码+单测）；QA 复测通过（1405 passed / 11 failed 环境/时序项；预览断言 24 条 PASS）；已发布（commit `cf462d8c`、tag `v1.0.4`）并已部署测试系统（1.0.4，验收 PASS）；登录后真实浏览器播放待验收）
 
 - **目的**：让管理台频道详情可实际播放 HLS 预览、显示真实预览图；修复 `View::detailPreview()` 仅有 `▶` 占位与文件路径、`serviceBasicView()` 无预览、前端无 `<video>`/HLS 播放器，以及 `previewsPayload()` 读 `<media>/<name>/preview` 与实际目录不一致的问题（设计说明见 03 §5.4.4、04 §3.19）。
 - **接口（路径省略 `/admin` 前缀；旧 `/api/v1` 兼容）**：
@@ -2094,7 +2094,8 @@ transcoderd run [--interval=1000]
 - **预览目录解析（修复）**：按实际生成位置读取——优先显式 `preview.path`；否则内存盘输出频道使用 `<paths.media>/preview/<channel_id>`；否则使用该频道 HLS 输出目录下的 `preview/`；旧 `<paths.media>/<name>/preview` 若存在可作为只读回落。必须使用最终 `channel_id` 而非仅频道名；不得读取其它频道目录。预览图保留/清理沿用既有 `preview.retention`，不改变生成逻辑。**预览流目录解析**：优先主任务行已解析的 `output_target`（覆盖默认/内存盘/服务访问解析后的实际目录），其次配置内第一个 HLS 输出 `path`；入口优先 `playlist.m3u8`，ABR/旧目录回落 `master.m3u8`（`previewStreamFor` 已修复）。
 - **响应与缓存**：返回对应媒体类型（`m3u8` 为 HLS 播放列表 MIME；`ts/m4s/mp4/aac` 为对应视频/音频 MIME；图片为 `image/jpeg|png|webp`）；`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`Content-Length`，大文件按流式/分块读取，HEAD 只发头，避免整文件载入内存；**未实现 `Range`/206（仅完整文件流式），Safari fMP4 Range 未验证**；`streamPreviewFile` 未调用 `session_write_close()`，传输期间持会话锁（单管理员影响有限，后续优化）；错误响应不缓存；失败返回中性错误，不包含 Cookie/密钥/绝对路径。
 - **安全/兼容**：预览接口只读并纳入现有管理鉴权、CSRF（写操作无关）与访问控制；不在 URL 中携带密钥；不改变频道配置、发布入口、流/管理 ACL 与任务状态；不影响主转码、清理与状态采集；不新增外部可见端口或 CDN 依赖；页面不显示物理路径，但 `previewsPayload()` 管理 API 响应仍含绝对 `path` 字段（仅管理员会话/兼容令牌可见，页面不展示；后续可移除）；ABR 目录若同时残留旧 `playlist.m3u8` 与新 `master.m3u8`，当前优先 `playlist.m3u8`（正常仅一个入口时无影响，真实 ABR 待验收）。
-- **前端依赖（已实现）**：浏览器原生 HLS 支持时直接 `<video>` 播放；否则懒加载随包本地 `hls.js` **1.5.17**（`public/assets/vendor/hls.light.min.js`，296,474 字节；`public/assets/vendor/hls.LICENSE`，Apache-2.0；归属已写入 `NOTICE`；不引用外部 CDN）；无原生 HLS 且 hls.js 不可用/加载失败时显示明确提示；不自动播放；频道停止/未运行显示实际状态提示、已有可读切片仍可播放；不支持 DRM/加密流；真实浏览器（Chrome/Firefox hls.js、Safari 原生 HLS）与 18100/18443 真实站点待验收。详见 03 §5.4.4。
+- **前端依赖（已实现）**：浏览器原生 HLS 支持时直接 `<video>` 播放；否则懒加载随包本地 `hls.js` **1.5.17**（`public/assets/vendor/hls.light.min.js`，296,474 字节；`public/assets/vendor/hls.LICENSE`，Apache-2.0；归属已写入 `NOTICE`；不引用外部 CDN）；无原生 HLS 且 hls.js 不可用/加载失败时显示明确提示；不自动播放；频道停止/未运行显示实际状态提示、已有可读切片仍可播放；不支持 DRM/加密流；真实浏览器（Chrome/Firefox hls.js、Safari 原生 HLS）与登录后预览播放待验收。详见 03 §5.4.4。
+- **部署验收（2026-12-31，测试系统 1.0.4，RESULT PASS，退出码 0）**：`VERSION=1.0.4`，daemon PID `3734979`，启动注入 `TVA_INTERNAL_SAN=src.leotv.tvata.com`，备份 `releases/1.0.4/backup-20261231-133443`；HTTP 18100/HTTPS 18443 管理面（`/admin` 303、`/admin/signin` 200、`/api/v1/health` 与 `/admin/api/v1/health` 200、`/nonexistent` 与 `/admin/plugins` 404）及 8080/8081 通过；`hls.light.min.js`（296,474 字节）与 `hls.LICENSE`（1,338 字节）HTTP/HTTPS 200、Content-Type `text/javascript`、哈希一致；预览流/预览图未登录 401、legacy token（含 `X-API-Token`）403；`afc1` 200、`Aodhd` 回环 200/接口来源 403；片段/Caddy PID/`publish.json`/`config/app.php`/afc/Aodhd tvlist/静态视图未变，未调用 `apply_mapping`、未重载 Caddy；OpenAPI `info.version=1.0.4`、`api_keys` 0 行、主机曲线正常；无管理员会话，登录后简单/高级预览播放、会话下预览流/预览图实际显示与真实浏览器待验收。证据 `DEPLOY_RESULT-1.0.4.txt` 等在 `releases/1.0.4/`。
 
 
 **API 实现状态（以 `src/Http/HttpKernel.php::handleApi()` 为准，2026-12-07 复核）**：

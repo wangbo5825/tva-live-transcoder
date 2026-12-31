@@ -6,10 +6,14 @@ release notes — not in the README.
 
 ## [1.0.4] — 2026-12-31
 
-> 状态：**实现完成（代码+单测）；QA 复测通过（1405 passed / 11 failed，环境/时序项；1.0.4 预览断言 24 条 PASS）；发布包已构建校验；待提交/tag/部署验收**。本版本修复频道预览：预览成为基本功能，简单模式详情可直接播放，高级模式预览不再只有占位与路径，预览图显示真实缩略图。
+> 状态：**已发布（commit `cf462d8c7adf8b4ee5172169cd33ddf632d9111f`，tag `v1.0.4`（tag 对象 `4b6e51536adaab63247ef3be488b140d126f20fd`），已推送 main 与 tag）并已部署测试系统（VERSION=1.0.4，部署验收 PASS，退出码 0；daemon PID `3734979`）**。本版本修复频道预览：预览成为基本功能，简单模式详情可直接播放，高级模式预览不再只有占位与路径，预览图显示真实缩略图。
 
-**发布包**：`live-transcoder-1.0.4-linux-x86_64.tar.gz`，**576,492 字节**，**151 条目 / 129 文件 / 22 目录**，sha256 `fe7922b5f14ecff0f3a88491971e2e31dd2d1abe12358f430049910b00b8d50f`；`VERSION=1.0.4`，`MANIFEST`：`version: 1.0.4`、`edition: standard`、`port: 18100`、`https_port: 18443`、`health_path: /api/v1/health`、`files: 127`（实际 129 文件，差 2 为计数后写入的 `MANIFEST`/`INSTALL.md`）；包内含 `public/assets/vendor/hls.light.min.js`（296,474 字节）+ `hls.LICENSE`（1,338 字节），`NOTICE` 含归属；111 文件 0644、18 脚本 0755、22 目录 0755、无 0600；无 tests/var/plugins/.git/密钥/日志/sqlite/pem/`publish.json`/AGENTS；已上传目标机 `/home/stream/tva2026/releases/1.0.4/`，`sha256sum -c` 通过；未部署、未提交。
+**发布包**：`live-transcoder-1.0.4-linux-x86_64.tar.gz`，**576,492 字节**，**151 条目 / 129 文件 / 22 目录**，sha256 `fe7922b5f14ecff0f3a88491971e2e31dd2d1abe12358f430049910b00b8d50f`；`VERSION=1.0.4`，`MANIFEST`：`version: 1.0.4`、`edition: standard`、`port: 18100`、`https_port: 18443`、`health_path: /api/v1/health`、`files: 127`（实际 129 文件，差 2 为计数后写入的 `MANIFEST`/`INSTALL.md`）；包内含 `public/assets/vendor/hls.light.min.js`（296,474 字节）+ `hls.LICENSE`（1,338 字节），`NOTICE` 含归属；111 文件 0644、18 脚本 0755、22 目录 0755、无 0600；无 tests/var/plugins/.git/密钥/日志/sqlite/pem/`publish.json`/AGENTS；已上传目标机 `/home/stream/tva2026/releases/1.0.4/`，`sha256sum -c` 通过；已部署测试系统（见下）。
+
+**发布/部署（2026-12-31）**：代码 commit `cf462d8c7adf8b4ee5172169cd33ddf632d9111f`，tag `v1.0.4`（tag 对象 `4b6e51536adaab63247ef3be488b140d126f20fd`），已推送 main 与 tag；测试系统由 1.0.3 更新到 1.0.4，部署脚本 `releases/1.0.4/deploy-1.0.4-root.sh`，`RESULT PASS`（退出码 0）；daemon PID `3734979`（root），`VERSION=1.0.4`，启动注入 `TVA_INTERNAL_SAN=src.leotv.tvata.com`，旧 `TVA_*` 布局变量 0；备份 `/home/stream/tva2026/releases/1.0.4/backup-20261231-133443`（8.3M），证据 `DEPLOY_RESULT-1.0.4.txt`、`deploy-run-20261231-133443-PASS.log`、`final-check-20261231-133604.log` 等位于 `releases/1.0.4/`。
 **测试口径**：开发自测（完整仓库临时副本，frampp PHP 8.5.9；PHP_BINARY shim；`/dev/shm` 写入 try/catch）**1409 passed / 7 failed**；QA 临时副本复测 **1405 passed / 11 failed**（总断言 1416），多出的 4 项为 t303 时序波动。11 项失败均为已知环境/时序项：t303 4、plugin remove/failed installs 2、w74 history 2、w77 `/dev/shm` prepare 2 + `/dev/shm` 写入异常 1（该异常后其余用例未执行），与本次预览改动无关；**1.0.4 预览断言 24 条全部 PASS**（简单/高级预览 HTML、空态、ABR 入口、停止/策略 none 预览、流/图片路由 401/403、路径遍历与符号链接越界拒绝、扩展名、Content-Type、`no-store`、嵌套切片、目录解析、webp、hls.js 资源与许可、JS 接线等）；`node --check public/assets/app.js`、`git diff --check`、改动 PHP `TOKEN_PARSE` 通过。
+
+**部署验收（2026-12-31，测试系统 1.0.4，RESULT PASS）**：HTTP 18100/HTTPS 18443 管理面 `/admin`=303、`/admin/signin`=200、`/api/v1/health` 与 `/admin/api/v1/health`=200、`/nonexistent`=404、`/admin/plugins`=404、8080/8081=200；`app.js` `ee84f0b1…`→`049c767d…`、`app.css` `e59af68f…`→`fe036ebb…`，`?v=` HTTP/HTTPS 200；`hls.light.min.js`（296,474 字节，sha256 `1efdf4ca…fbe8`）与 `hls.LICENSE`（1,338 字节，sha256 `ca8773cf…12db`）已安装，HTTP/HTTPS 200、Content-Type `text/javascript`、哈希一致；`NOTICE` 含 hls.js 1.5.17 归属；预览流/预览图未登录 HTTP/HTTPS **401**、无效凭据 401、legacy token（含 `X-API-Token`）**403**；`afc1` 公网 HTTP/HTTPS 200、`Aodhd` 回环 200/接口来源 `50.7.158.194` 403；片段 sha `22ee4a64…6ab42`、Caddy PID/启动指纹、`publish.json` sha `0143c2b4…4d71`、`config/app.php`、afc/Aodhd tvlist、静态视图链接未变，未调用 `apply_mapping`、未重载 Caddy；OpenAPI `info.version=1.0.4`、`api_keys` 0 行、主机曲线正常，证书权限/SAN 与 firewalld（18443 放行、80/443 不放行）未变。
 
 ### Added / 新增
 
@@ -27,7 +31,7 @@ release notes — not in the README.
 
 ### Known limitations / 未验证
 
-- 1.0.4 QA 复测已通过、发布包已构建校验并上传目标机暂存；待提交、打 tag 与部署验收。真实浏览器（Chrome/Firefox 的 hls.js、Safari 原生 HLS、移动端）与真实站点 18100/18443 的播放/预览图/HTTPS/ACL、HEAD/Range/并发/大文件场景均待验证。
+- 1.0.4 已发布并部署测试系统（部署验收 PASS）；**无管理员会话与测试凭据，登录后的简单/高级模式预览页面播放、会话下预览流 200 内容与预览图实际显示未实测**；真实浏览器（Chrome/Firefox 的 hls.js、Safari 原生 HLS、移动端）、HEAD/Range/并发/大文件及真实 ABR 双档播放未测；外部公网来源以本机 `--interface 50.7.158.194` 模拟。
 - 7 类既有失败（QA 本机 11 项：t303 4、plugin 目录 rename 2、w74 history 2、w77 `/dev/shm` 不可写 2 + 异常 1）均为环境/时序项，与 1.0.4 无关；**测试环境加固**已登记为 `docs/02-tasks.md` 的 1.0.4 后跟进项（含 t303 轮询/注入时钟、`/dev/shm` 显式 SKIP 等），不阻塞本次发布。
 - 预览流仅支持完整文件流式与 HEAD，**未实现 `Range`/206**；Safari 对 fMP4 发起范围请求时可能只能取得完整文件，真实浏览器待验收。
 - `streamPreviewFile` 未调用 `session_write_close()`，流传输期间持有 PHP 会话锁；单管理员场景影响有限，并发预览/大文件性能待验证（后续优化）。
