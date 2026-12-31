@@ -250,8 +250,9 @@
 - 转码能力：版本、协议、解复用器、复用器、编码器、滤镜、硬件加速；可刷新。
 - **工具路径**：ffmpeg、ffprobe、tcpdump、tshark、ip 可配置并可检测（存在/可执行/版本）；ffmpeg/ffprobe 缺失阻断核心功能，其余缺失只禁用对应工具。
 - **GPU 检测**：探测 NVIDIA/AMD/Intel/Apple/None（nvidia-smi/rocm-smi/vainfo/lspci + ffmpeg 交叉验证），输编码器与三态；结果缓存可重检；编码参数厂商下拉据此过滤。
-- 运行设置：路径、端口、日志保留、采样间隔、并发上限、Token 轮换；**0.6.2 增 `segment_sweep_seconds`（默认 300 秒，0 关闭）与预览/雪碧图保留期（默认 6h，off/0 关闭）**。**T4-77/T4-78/T4-79 已实现并经真实站点验收（T4-79 W109，`b47f17d`）**：转码日志级别扩展 `trace`、默认 `info`、保存完整输出默认开；**规划（未实现）**：T4-92~94 外部进程核验开关（默认开）与间隔（默认 1 秒，1–10 秒）。
+- 运行设置：路径、端口、日志保留、采样间隔、并发上限、兼容令牌轮换（系统页「轮换令牌」已实现；多 API Key 管理见 §3.18 `/system/api`）；**0.6.2 增 `segment_sweep_seconds`（默认 300 秒，0 关闭）与预览/雪碧图保留期（默认 6h，off/0 关闭）**。**T4-77/T4-78/T4-79 已实现并经真实站点验收（T4-79 W109，`b47f17d`）**：转码日志级别扩展 `trace`、默认 `info`、保存完整输出默认开；**规划（未实现）**：T4-92~94 外部进程核验开关（默认开）与间隔（默认 1 秒，1–10 秒）。
 - 诊断：supervisor 状态、SQLite 完整性/大小、孤儿进程、`doctor` 结果、诊断包导出。
+- API 与集成（2026-12-30，BL-10；已实现（代码+单测）；QA 复测通过（1384 passed / 7 failed 已知环境项）；待部署验证）：API Key 管理、只读频道列表 API 与 API 文档，见 §3.18。
 - **服务托管与启停（0.6.2）**：安装默认不装系统服务（`--supervisor none`），装完用包内 `bin/start.sh`/`stop.sh`/`status.sh` 启停，结束提示这三个脚本；需要开机自启时安装时显式指定 `--supervisor systemd`（或 `systemd-user`/`auto`）。`start.sh` 优先使用安装时记录的 PHP 路径（`var/state/php-path`），启动前检查运行目录；存在服务单元时 `stop.sh`/`status.sh` 提示用服务命令；`upgrade.sh` 在没有服务单元时改用 `start.sh`/`stop.sh` 启停。
 - **内存盘（0.6.2）**：系统页显示挂载点、容量、使用率与保护状态（正常/预警/清理/暂停）。
 - 升级/回滚：`shared/install/upgrade.sh` 完成 `VACUUM INTO` 快照、配置/旧代码/manifest 备份、只替换 `bin/src/public/shared`（0.4.0 起含 `plugins`，回滚时备份/旧目录无 `plugins` 则移除，`a212fdb`）、迁移、冒烟、起服务与失败自动回滚；支持 `--rollback`/`--restore-channel`/`--check`/`--list-backups`；单频道可回滚。
@@ -316,6 +317,20 @@
 - 安全：脚本限于 `config/hooks/`（或 `hooks.dir`），root 属主 0750，禁止路径穿越/符号链接逃逸；参数校验；执行记审计。
 - 失败：fatal 阻止启动并写事件+日志快照；非 fatal 记警告；超时终止进程组（默认 10s）。
 - 钩子写入计划与快照，变更触发滚动重启。
+
+### 3.18 API 与集成（2026-12-30 用户要求，BL-10；已实现（代码+单测）；QA 复测通过（1384 passed / 7 failed 已知环境项），待部署验证）
+
+- **目标**：向外部集成提供只读频道列表 API、多 API Key 管理与开发者 API 文档；对应 01 §6.2.1–6.2.3、03 §5.8.3。
+- **基路径与访问**：对外文档以 `/admin/api/v1` 为准；旧 `/api/v1` 为兼容别名（同鉴权/同响应）；18100（HTTP）/18443（HTTPS）两管理端口均提供，受管理访问控制与登录/凭据约束；API Key 不绕过管理 ACL。
+- **频道列表**：`GET /admin/api/v1/channels` 保持旧完整响应兼容；`view=summary` 返回稳定摘要投影与筛选/分页（`limit` 默认 50、最大 200、`offset`、`q`、`state`、`publish`；按 `name` 稳定升序），响应 `{ok:true,data:{channels,total,limit,offset}}`；字段 `name`、`channel_id`、`description`、`enabled`、`desired_state`（`on|off`）、`observed_state`（`RUNNING|STARTING|DEGRADED|PENDING|FAILED|QUARANTINED|ORPHANED|BACKOFF|STOPPED|IDLE|PAUSED`）、`publish:{status,url,urls}`（无地址 `url=""`、`urls=[]`、状态默认 `unpublished`）、`updated_at`（ISO 8601 UTC 或 null）；不返回 argv/路径/日志/事件原文/凭据/内部诊断；非法查询 422 `channels.invalid_query`。
+- **认证**：`Authorization: Bearer <API Key 或兼容令牌>`（兼容 `X-API-Token` 头）；管理员会话 Cookie 可调用全部 API（写操作需 `X-CSRF-Token` 或 `_csrf`）；`/health` 与 `/openapi.json` 公开只读；API Key 与登录口令/CSRF/会话分离。
+- **API Key**：JSON 字段 `scopes` 数组，首批仅 `["channels:read"]`（界面「频道只读」）。API Key 仅可 `GET channels`（强制 summary 投影），其余 API 返回 403 `forbidden`；写接口不支持 API Key。创建：名称 1–60 字符（`maxlength=60`，禁止控制字符）、`scopes`、可选有效期 `expires_in_days` 1–3650 天或 `expires_at` Unix 秒（须晚于当前且不超过 3650 天；`expires_in_days=0`/未提供为永不过期；页面下拉仅 永不过期/30/90/365 天，无自定义日期）；默认最多 50 个有效 Key（已吊销/已过期记录不占额度）。明文仅在创建/轮换响应 `key` 返回一次（`Cache-Control: no-store`），仅存 SHA-256 哈希、不入日志/审计/诊断/备份；`last_used_at` 更新经控制面 `apikey.touch`（不写审计；控制面不可用时不阻断只读鉴权但不更新时间）。轮换：旧 Key 立即失效；**管理页在确认框后提供可选的有效期天数输入（1–3650 的整数，prompt）；留空提交不带新有效期、保留原 `expires_at`；填写正整数则以 `expires_in_days` 更新有效期；已过期 Key 留空返回 422 `apikey.expiry_invalid`，填写新天数即可成功轮换**；轮换若会使有效 Key 超过 50 返回 422 `apikey.limit`（QA 修正）；**未显式提供有效有效期时保留原过期时间（不得清除或延长）**；已吊销轮换 409 `apikey.revoked`；吊销立即失效且保留记录；过期自动失效（`status=expired`，401）；`DELETE` 删除记录（API 允许任意记录；管理页仅对已过期/已吊销显示「删除记录」，有效 Key 不显示）。旧全局 API 令牌作为「兼容令牌」继续有效、权限等同管理员但不能管理 Key。Key 管理审计不含明文。
+- **管理页 `/system/api`**（导航「API 与集成」，仅管理员会话 + CSRF；**有效 API Key 或兼容令牌访问管理接口 403 `forbidden`，未登录/无效或过期凭据 401 `unauthorized`，CSRF 失败 403 `csrf_invalid`**）：2 标签 `#keys`（默认，页内创建表单 + Key 列表 + 一次性密钥结果区 + 兼容令牌只读卡片）与 `#docs`（中文 API 文档 + 公开 OpenAPI 链接）；无 JS 时两面板均可见；创建/轮换成功在 `#api-key-result` 内展示一次明文并可复制，刷新后不再显示；错误用 toast/后端 `message`，不静默。
+- **文档与 OpenAPI**：`/system/api#docs` 内置中文文档（基路径、认证、Key 创建、频道列表参数/字段/示例、错误码、分页、管理 ACL/端口、版本与弃用）；`GET /admin/api/v1/openapi.json`（旧 `/api/v1/openapi.json`）为**公开只读** OpenAPI 3.0.3 JSON（`/channels`、`/health`、`/openapi.json` 与接口元数据），无需登录、不含密钥/真实域名/内部字段；**securitySchemes 含 Bearer 与 `X-API-Token`（apiKey in header），并说明管理员 Cookie 会话兼容；`/channels` schema 明确为 summary 稳定契约，不带 `view` 的完整响应兼容规则写在描述中；`state`/`observed_state` enum 含 `PENDING`**；文档页仅管理员可见。
+- **审计与错误**：Key 管理动作（创建/轮换/吊销/删除，`apikey.*`）记审计（不含明文）；**认证失败（401/403）当前不写审计/事件，列为后续优化**（QA 修正，不得宣称已审计）；缺失/无效/已吊销/过期统一 401 `unauthorized` 防枚举；scope 不足或有效 API Key/兼容令牌访问 Key 管理/仅管理员接口 403 `forbidden`；CSRF 失败 403 `csrf_invalid`；查询非法 422 `channels.invalid_query`；Key 管理 422 `apikey.name_invalid`/`apikey.scope_invalid`/`apikey.expiry_invalid`/`apikey.limit`、404 `apikey.not_found`、409 `apikey.revoked`；错误响应不泄露 Key 是否存在或内部内容。
+- **权限/安全**：管理页与 Key 管理接口仅管理员会话 + CSRF；API Key 不可管理 Key、不可访问管理页或写接口；旧兼容令牌保留既有规则但不可管理 Key；日志/页面/诊断不回显密钥明文。
+- **已知缺口/后续**：认证失败（401/403）未写审计（后续优化）；`last_used_at` 为 best-effort：`apikey.touch` 使用 0.2s 连接/1s 读取的可选超时，失败/超时捕获后不影响鉴权，仅最近使用时间可能不更新（QA 复测 PASS）；API 写操作、更多 scope、更多读取端点、速率限制/IP 白名单、CORS/Webhook、文档多语言（随 BL-09）、兼容令牌迁移下线、已吊销记录自动清理不在 1.0.3。
+- **验收**：见 §8 清单；QA 复测通过（1384 passed / 7 failed 已知环境项，全部 BL-10 断言 PASS）；认证失败审计未实现列为后续；待提交/tag、测试系统部署与浏览器走查验收。
 
 ## 4. 关键流程
 
@@ -408,15 +423,16 @@
 | 监控/告警 | `tvatask metrics/alerts` | `/metrics`、`/alerts`、`/alert/check`；**总览主机曲线** `GET /api/v1/host/metrics?range=…`（2026-12-28；实现中/未验证） |
 | 服务访问协议/访问控制 | — | `GET/PUT /api/v1/publish/settings`（含 `protocol`、`access.stream`/`access.admin`、`viewRoot`；不含 `tls`/`port`）、`POST /api/v1/publish/apply`；`tls-check` 已移除（2026-12-28 最新口径；实现中/未验证）；默认根视图更新不调用 apply |
 | 能力/诊断 | `tvatask capabilities/doctor` | 系统页 |
+| API Key / API 文档（2026-12-30 BL-10） | — | `GET/POST /admin/api/v1/system/api-keys`、`POST .../{id}/rotate|revoke`、`DELETE .../{id}`（仅管理员会话+CSRF）；`GET /admin/api/v1/openapi.json`（公开只读）；`GET /admin/api/v1/channels?view=summary` |
 
 ## 6. 安全与权限
 
 - **管理台登录（2026-12-07 复核：已落地，代码存在）**：用户名 + 密码表单登录；凭据存 `var/state/admin-user.json`（`AdminUserStore`），密码以 BCRYPT 哈希保存，明文不落盘/不写日志；改密递增 `auth_version` 使旧会话失效。暂单用户，未来少量系统管理员。运行态未验证。
 - **改密与重置**：新界面提供「验证旧密码后修改」（`/admin/account/password`，经控制面 `user.passwd`）；CLI `user:init` 初始化、`user:passwd` 重置；登录页「?」提示重置命令。已落地（`41b9b1a`），路径 2026-12-08 起统一迁 `/admin`。
-- API 鉴权：`Authorization: Bearer <token>`；token 与登录口令分离，由 `TVA_API_TOKEN` 或 CLI 轮换。
+- API 鉴权（2026-12-30，BL-10；已实现（代码+单测）；QA 复测通过（1384 passed / 7 failed 已知环境项）；待部署验证）：`Authorization: Bearer <credential>`（兼容 `X-API-Token` 头与管理员会话 Cookie+CSRF），支持多 API Key（scope `channels:read`、可选有效期、轮换/吊销、仅存哈希、明文只创建/轮换显示一次）与旧全局令牌（兼容令牌，`TVA_API_TOKEN`/`var/state/api-token.txt` 继续有效），并与登录口令/会话/CSRF 分离；API Key 仅可只读访问频道列表（强制 summary）与 OpenAPI 元数据，其他接口 403、写接口不支持；Key 管理页/接口仅管理员会话 + CSRF，**有效 API Key/兼容令牌访问返回 403 `forbidden`，未登录/无效凭据 401 `unauthorized`**；管理访问控制继续作用于两端口；密钥明文不入日志/审计/诊断/备份。
 - 会话 + CSRF + frampp IP 控制；写操作校验登录态或 token；危险操作二次确认。
 - 频道名、路径、URL、参数严格校验；禁止路径穿越与 shell 注入。
-- 日志脱敏；Token 可轮换；操作审计。
+- 日志脱敏；Token 可轮换；操作审计。API Key 管理（创建/轮换/吊销/删除记录）记审计但不含密钥明文；**认证失败当前不写审计（后续优化）**；旧兼容令牌标为「兼容令牌」并保留轮换；Key 明文只在创建/轮换响应 `key` 返回一次（`Cache-Control: no-store` 建议）；OpenAPI 公开只读但不含密钥/内部信息。
 - **所有用户可见文字不提技术栈**：页面/页脚/登录/提示/错误/帮助/导出摘要不出现 PHP、SQLite、ffmpeg/ffprobe、Caddy/frampp、MySQL/Redis、nvidia-smi 等名称与版本，统一用中性词（服务端、数据存储、转码引擎、站点服务、GPU 工具）。错误页不回显堆栈、绝对路径、SQL、表名；HTTP 头移除 `X-Powered-By` 与带版本 `Server`。系统设置的工具路径/诊断为管理员配置例外。
 - 状态说明：登录/改密已落地（`AdminUserStore`、`user:init`/`user:passwd`）；开发者内容收敛 T4-19 已落地（`84cbc0d`），T4-19b 残留（概览 digest/spec_hash）亦已清（`ba30608`）。见 02 进度快照。
 
@@ -498,3 +514,5 @@
 - [ ] 内存盘优先：新建 HLS/DASH 输出默认内存盘（有可用 tmpfs 时）、显示挂载点/容量/预计占用；无 tmpfs 或容量不足时明确报错并允许改用磁盘；配置保存与启动自动初始化服务子目录、容器重启后自动重建；内存输出清理间隔更严（兜底 15s、热检查 1s、deleteThreshold 默认 1）；停止/删除频道清空内存输出目录；预览/雪碧图默认落磁盘；配套 HLS 选项（temp_file/independent_segments/program_date_time）生效且不支持的选项被 422 拒绝。
 - [ ] 默认输出跟随服务访问（T4-87/88/98，2026-12-18 补充；已验证（真实站点，W105，2026-12-20，`bd4481e`））：新频道/快速配置的输出目录默认取服务访问缺省根（auto=内存盘优先/磁盘默认；显式根=该根下 `<id>/`），非写死 media/hls；高级配置/编辑显示“跟随服务访问”或自定义目录，实时标明是否为服务访问子目录、匹配前缀/根、类型（内存盘/磁盘/自定义目录）与是否暴露；不在映射根下的自定义目录不生成 URL、不暴露且由用户管理；修改映射的确认列表区分跟随默认与自定义目录。
 - [ ] 频道创建/管理默认简单模式：新建默认 5 项（频道名、频道 ID 自动/手动、输入地址、编码配置、描述）并自动补齐默认，可展开「高级配置」带入已填 5 项；快速创建走同一校验/预检；描述仅展示、不触发重启；编辑时改输入/编码/描述不重置高级配置；切换到高级模式只改界面呈现、不丢配置。\n- [ ] 频道详情默认先显示切片情况、缓存大小、更新情况、更新历史记录；更新历史含更新与异常/重启/清理/源切换记录、保留 24h/500 条；缺失显示「—」/空态不编造；高级信息与诊断入口（5.4.1）在简单模式下仍可达。
+- [ ] 系统 API 与 API Key（2026-12-30，BL-10；已实现（代码+单测）；QA 复测通过（1384 passed / 7 failed 已知环境项）；待部署验证）：`/admin/api/v1` 为主（旧 `/api/v1` 兼容），`GET /admin/api/v1/channels?view=summary` 支持 `limit`（默认 50/最大 200）、`offset`、`q`、`state`（含 `PENDING`，与观察状态枚举一致）、`publish`，按 `name` 稳定排序，返回 `{ok,data:{channels,total,limit,offset}}`；summary 字段仅 `name`/`channel_id`/`description`/`enabled`/`desired_state`/`observed_state`/`publish{status,url,urls}`/`updated_at`(ISO 8601 UTC 或 null)，不暴露 argv/路径/日志/事件原文/凭据；API Key 仅 `scopes=["channels:read"]`、强制 summary、其他接口 403 `forbidden`、写接口不支持，legacy 令牌/管理员会话不带 view 保持原完整响应；Key 创建（名称 1–60 字符、scopes、可选 `expires_in_days` 1–3650/Unix `expires_at`）、列表（`api_keys`/`limit`/`active`/`legacy_token`）、轮换（旧立即失效、已吊销 409 `apikey.revoked`）、吊销（记录保留）、删除记录、过期（`status=expired`、401）；明文仅一次、仅存哈希、不入日志/审计；管理页 `/system/api` 与 Key 管理接口仅管理员会话 + CSRF（**有效 API Key 或兼容令牌访问 403 `forbidden`，未登录/无效凭据 401 `unauthorized`**，CSRF 失败 403 `csrf_invalid`；QA 修正）；管理 IP ACL 不被绕过；401 `unauthorized`、422 `channels.invalid_query`/`apikey.*`、404 `apikey.not_found`。
+- [ ] API 文档与 OpenAPI（2026-12-30，BL-10；已实现（代码+单测）；QA 复测通过（1384 passed / 7 failed 已知环境项）；待部署验证）：`/system/api` 内置中文文档（基路径与旧别名、Bearer、Key 创建/一次性、频道列表参数/字段/示例、错误码 401/403/422、分页、管理 ACL/两端口、版本弃用）；`GET /admin/api/v1/openapi.json`（旧 `/api/v1/openapi.json`）为公开只读 OpenAPI 3.0.3 JSON（`/channels`、`/health`、`/openapi.json` 与接口元数据），无需登录、不含密钥/真实域名/内部字段；文档与实现经契约测试一致；空态/错误就地显示、无密钥泄漏。

@@ -4,6 +4,35 @@ All notable changes to TVATA Live Transcoder are documented here.
 Version status, verification results and known limitations live in this file and in
 release notes — not in the README.
 
+## [1.0.3] — 2026-12-30
+
+> 状态：**待发布（QA 复测通过、发布包已构建并校验；待提交、打 tag、推送与测试系统部署）**。本版本在 1.0.2 基础上新增系统 API、API Key 管理与 API 文档（BL-10）；版本 1.0.3。**提交范围仅 BL-10 相关文件**（含 `CHANGELOG.md`、docs 01/02/03/04/15、`VERSION`、`app.css/js`、相关 `src`、`tests/run.php`、新增 `ApiKey.php`/`ApiOpenApi.php` 等 19 个文件）；工作区中并行 recorder 对 `shared/README.md`、`shared/install/*` 的改动与根 `AGENTS.md` 不包含在本次发布。
+
+**发布包**：`live-transcoder-1.0.3-linux-x86_64.tar.gz`，**476,995 字节**，**148 条目 / 127 文件 / 21 目录**，sha256 `1007bbf1f2f39f6d2af05fc6f5d5191558a7a16262673f84ff35819c09d7826b`；`VERSION=1.0.3`；`MANIFEST`：`subsystem: live-transcoder`、`version: 1.0.3`、`edition: standard`、`files: 126`（实际 127 个文件，`INSTALL.md` 在 MANIFEST 后生成；不含 `port`/`https_port`/`health_path`，属 HEAD 版 `build-package.sh` 字段）；包内 `install/` 为 HEAD 版本（无 recorder/templates 改动）；无 `tests/`/`var/`/`plugins/`/`.git/`/`maintain/`/`templates/`/`AGENTS*`、无密钥/日志/sqlite/备份文件；权限为 109 个 0644 文件、18 个 0755 脚本、21 个 0755 目录，**无 0600**。包在临时副本中恢复 `shared` 为 HEAD 后干净构建（排除并行 recorder 改动）；目标机暂存 `/home/stream/tva2026/releases/1.0.3/`，`sha256sum -c` 通过。
+
+**测试口径（QA 最终复测，临时副本已恢复 `shared` 为 HEAD）**：**1384 passed / 7 failed**；失败均为已知环境/时序项：plugin remove/failed installs 2、w74 history 2、w77 `/dev/shm` prepare 2 + `/dev/shm` 写入异常 1（该异常后其余用例未执行）；**全部 BL-10 断言 PASS**；`node --check app.js`、`git diff --check` PASS。QA 首轮 4 个 FAIL（`state=PENDING` 过滤/OpenAPI 枚举、有效 API Key 访问 Key 管理接口状态码、轮换突破 50 有效 Key 上限、过期 Key 轮换/OpenAPI 认证与文档口径）已修正并复测闭合；认证失败审计明确为未实现/后续。
+
+### Added / 新增
+
+- **系统 API：只读频道列表与稳定投影（BL-10，2026-12-30 用户要求；QA 复测通过）**：基路径以 `/admin/api/v1` 为准（旧 `/api/v1` 兼容别名）；`GET /admin/api/v1/channels` 保持旧完整响应兼容，新增 `view=summary` 稳定投影与筛选/分页（`limit` 默认 50、最大 200、`offset`、`q`、`state`、`publish`；按 `name` 稳定升序），返回 `{ok:true,data:{channels,total,limit,offset}}`；summary 字段 `name`、`channel_id`、`description`、`enabled`、`desired_state`、`observed_state`、`publish:{status,url,urls}`、`updated_at`（ISO 8601 UTC 或 null）；`state` 过滤与 `observed_state` 枚举含 `PENDING`（与运行时状态一致）；不返回 argv/路径/日志/事件原文/凭据/内部诊断；非法查询 422 `channels.invalid_query`。
+- **API Key 管理（BL-10）**：新增 `/system/api`（导航「API 与集成」，仅管理员会话 + CSRF）。**页面为页内表单（非弹窗）**：名称（1–60 字符、`maxlength=60`）、权限范围单选项 `<select>`（当前仅 `channels:read`，显示「频道只读」）、有效期下拉（永不过期/30 天/90 天/365 天；API 另支持 `expires_at` Unix 秒）；创建/轮换的一次性明文在表单下方结果区显示（只读输入框、复制、刷新列表后不可再见）；**轮换确认后提供可选的有效期天数输入（1–3650 整数，prompt）：留空保留原 `expires_at`，填写则以 `expires_in_days` 更新；已过期 Key 留空返回 422 `apikey.expiry_invalid`，填写新天数即可成功轮换；轮换若会使有效 Key 超过 50 返回 422 `apikey.limit`（QA 修正）**。列表列：名称/ID、前缀、范围、创建时间、最近使用、有效期至、状态、操作；有效 Key 为轮换/吊销，已过期可轮换/吊销/删除记录，已吊销可删除记录（**有效 Key 不显示删除记录**；`DELETE /admin/api/v1/system/api-keys/{id}` API 允许删除任意记录）。**轮换有效期策略**：未显式提供正的 `expires_in_days`/`expires_at` 时保留原过期时间（不静默清除或延长）；**原 Key 已过期时必须提供新有效期，否则 422 `apikey.expiry_invalid`**；已吊销轮换 409 `apikey.revoked`。明文仅创建/轮换响应 `key` 返回一次（`Cache-Control: no-store`），仅存 SHA-256 哈希、不入日志/审计/诊断/备份；默认最多 50 个有效 Key（已吊销/已过期记录不占额度；**创建与轮换均在事务内检查上限**）；旧全局 API 令牌继续可用并标为「兼容令牌」；Key 管理动作（创建/轮换/吊销/删除）记审计但不含明文；**认证失败（401/403）当前不写审计（后续优化）**；`last_used_at` 经控制面 `apikey.touch` 更新（**已实现快速降级**：ControlClient 可选超时，touch 使用 0.2s 连接/1s 读取，失败/超时不影响鉴权，仅最近使用时间可能不更新，属 best-effort）。
+- **API 文档与 OpenAPI（BL-10）**：`/system/api` 内置中文 API 文档（基路径与兼容别名、Bearer/兼容 `X-API-Token`/管理员 Cookie+CSRF、Key 创建与一次性显示、频道列表参数/字段/示例/错误码/分页、管理 ACL/两端口、版本与弃用）；`GET /admin/api/v1/openapi.json`（旧 `/api/v1/openapi.json`）提供 OpenAPI 3.0.3 JSON（`/channels`、`/health`、`/openapi.json` 与接口元数据），**公开只读、无需登录**，不含密钥/真实域名/内部字段；`securitySchemes` 同时声明 `bearerAuth`、`apiKeyAuth`（`X-API-Token` in header）与 `cookieAuth`（管理员会话兼容），`/channels` schema 明确为 summary 稳定契约、legacy 完整响应不在 schema 中；`state`/`observed_state` enum 含 `PENDING`。
+
+### Changed / 变更
+
+- **API 路径与错误口径**：对外文档统一使用 `/admin/api/v1`，旧 `/api/v1` 作为兼容别名；缺失/无效/已吊销/过期凭据统一 401 `unauthorized`（不区分原因，防枚举），scope 不足或**有效 API Key/兼容令牌访问 Key 管理/仅管理员接口返回 403 `forbidden`**（未登录/无效或过期凭据 401），CSRF 失败 403 `csrf_invalid`，查询参数非法 422 `channels.invalid_query`，Key 管理 422 `apikey.name_invalid`/`apikey.scope_invalid`/`apikey.expiry_invalid`/`apikey.limit`、404 `apikey.not_found`、409 `apikey.revoked`；管理访问控制对 18100/18443 继续生效，API Key 不绕过。
+- **文档**：`docs/01-design.md` §6.2.1–6.2.3、`docs/03-ui-design.md` §5.8.3、`docs/04-functional-design.md` §3.18、`docs/15-backlog-2026-12-29.md` §11 与 `docs/02-tasks.md` 记录 BL-10 定稿设计与 QA 复测通过状态（目标 1.0.3）；BL-10 状态为已实现（代码+单测）+ QA 复测通过、待部署；其余 Backlog 条目保持待讨论/未排期；系统页“API 访问令牌”标签更新为「兼容令牌（旧全局 Token）」，旧文档中“Token 轮换未实现”的过期表述按实际能力清理（1.0.2 历史记录保留）。
+- **发布范围**：1.0.3 仅包含 BL-10 相关改动；工作区中并行 recorder 的 `shared/README.md`、`shared/install/*` 改动与根 `AGENTS.md` 未提交、未进入发布包；包内 `install/` 为 HEAD 版本。
+
+### Known limitations / 未验证
+
+- 1.0.3 尚未提交、打 tag、推送或部署到测试系统（由 Chief/Deploy Ops 按发布流程执行；测试系统更新结果待部署记录）；发布包在最终提交前构建，若提交前代码/资源再有变更需重新打包（仅回填文档不影响包内容）。
+- **认证失败（401/403）未写审计/事件**（仅 `apikey.*` 管理动作审计，不含明文），列为后续优化；`last_used_at` 为 best-effort（控制面不可用或超过 0.2s/1s 超时则不更新，不影响只读鉴权）。
+- QA 复测有 7 个已知环境/时序失败（plugin 2、w74 2、w77 `/dev/shm` prepare 2 + 写入异常 1，异常后用例未执行）；无真实浏览器/真实站点 18100/18443 验收、无并发创建/枚举时序压测、无速率限制/IP 白名单/CORS/Webhook。
+- 首批仅只读频道列表与 `channels:read`；API 写操作、更多 scope（频道控制/配置写入等）、更多读取端点（详情/健康/发布/事件）、兼容令牌迁移下线时间表、已吊销/已过期记录自动清理不在 1.0.3。
+- API 文档与错误文案首批中文；英文及其他语言随 BL-09 后续；`MANIFEST` 不含 `port`/`https_port`/`health_path`（HEAD 版打包脚本字段，按本次范围未纳入并行 `shared/install` 改动）。
+- 真实浏览器 Key 创建/轮换/吊销/删除记录与 API 调用（401/403/409/422、分页、旧兼容令牌、`/api/v1` 别名、公开 OpenAPI）待测试系统部署后验收；QA 首轮问题已复测闭合（`PENDING`、管理接口 403、轮换上限、OpenAPI/文档口径、last_used_at 快速降级），认证失败审计仍为未实现/后续。
+
 ## [1.0.2] — 2026-12-29
 
 > 状态：**已发布**（2026-12-29，tag `v1.0.2`）。

@@ -62,6 +62,7 @@ final class View
             ['group' => '直播', 'key' => 'profiles', 'href' => '/profiles', 'label' => '编码参数', 'icon' => 'layers'],
             ['group' => '直播', 'key' => 'services', 'href' => '/services', 'label' => '服务访问', 'icon' => 'globe'],
             ['group' => '系统', 'key' => 'system', 'href' => '/system', 'label' => '系统', 'icon' => 'sliders'],
+            ['group' => '系统', 'key' => 'api', 'href' => '/system/api', 'label' => 'API 与集成', 'icon' => 'layers'],
         ];
 
         $navHtml = '';
@@ -1422,7 +1423,7 @@ final class View
       <span class="hint">输出记录设置保存后下一次运行生效；其余设置修改后重新启动服务生效</span>
     </div>
     <div class="kv" style="margin-top:14px">
-      <div class="k">API 访问令牌</div><div class="v">' . self::e($tokenSource) . '</div>
+      <div class="k">兼容令牌（旧全局 Token）</div><div class="v">' . self::e($tokenSource) . '</div>
     </div>
     <div class="config-actions">
       <button class="btn" type="button" data-action="rotate-token" ' . ($tokenSourceKey === 'env' ? 'disabled title="令牌来自环境变量，无法在后台轮换"' : '') . '>轮换令牌</button>
@@ -1446,6 +1447,216 @@ final class View
             . '<div class="card-sub">版本 ' . self::e(self::appVersion()) . '</div></div></div></section>';
 
         return self::layout('系统', 'system', $body, $ctx + ['crumb' => '系统', 'sub' => '运行状态与诊断']);
+    }
+
+    /**
+     * 「API 与集成」页面（BL-10，2026-12-30）：管理 API Key + 内置中文 API 文档。
+     * 列表/页面不回显任何 Key 明文或哈希；明文只在创建/轮换接口响应中出现一次。
+     *
+     * @param array<string,mixed> $data
+     */
+    public static function apiPage(array $data, array $ctx): string
+    {
+        $keys = is_array($data['api_keys'] ?? null) ? $data['api_keys'] : [];
+        $limit = (int)($data['limit'] ?? 50);
+        $active = (int)($data['active'] ?? 0);
+        $version = (string)($data['app_version'] ?? self::appVersion());
+        $versionHtml = self::e($version);
+        $httpPort = (int)($data['http_port'] ?? 18100);
+        $httpsPort = (int)($data['https_port'] ?? 18443);
+        $tokenSourceKey = (string)($data['api_token']['source'] ?? 'missing');
+        $tokenSourceMap = [
+            'env' => '环境变量（后台不可轮换）',
+            'file' => '配置文件（后台可轮换）',
+            'dev' => '开发模式',
+            'missing' => '未配置',
+            'invalid' => '无效',
+        ];
+        $tokenSource = $tokenSourceMap[$tokenSourceKey] ?? '未配置';
+
+        $fmtTime = static function (mixed $value): string {
+            $text = trim((string)($value ?? ''));
+            return $text === '' ? '—' : str_replace(['T', 'Z'], [' ', ' UTC'], $text);
+        };
+
+        $rows = '';
+        foreach ($keys as $key) {
+            if (!is_array($key)) {
+                continue;
+            }
+            $id = (string)($key['id'] ?? '');
+            $name = (string)($key['name'] ?? '');
+            $status = (string)($key['status'] ?? 'active');
+            $statusLabel = match ($status) {
+                'active' => '有效',
+                'expired' => '已过期',
+                'revoked' => '已吊销',
+                default => $status,
+            };
+            $statusPill = $status === 'active' ? 'pill ok' : ($status === 'expired' ? 'pill warn' : 'pill bad');
+            $scopes = is_array($key['scopes'] ?? null) ? implode(', ', array_map(static function (mixed $scope): string {
+                $name = (string)$scope;
+                return $name === 'channels:read' ? '频道只读（channels:read）' : $name;
+            }, $key['scopes'])) : '';
+            $actions = '';
+            // 有效：轮换、吊销；已过期：轮换、吊销、删除记录；已吊销：仅删除记录（避免误删有效 Key）。
+            if ($status !== 'revoked') {
+                $actions .= '<button class="btn btn-sm" type="button" data-action="api-key-rotate" data-key-id="' . self::e($id) . '" data-key-name="' . self::e($name) . '">轮换</button>';
+                $actions .= ' <button class="btn btn-sm" type="button" data-action="api-key-revoke" data-key-id="' . self::e($id) . '" data-key-name="' . self::e($name) . '">吊销</button>';
+            }
+            if ($status !== 'active') {
+                $actions .= ' <button class="btn btn-sm btn-ghost" type="button" data-action="api-key-delete" data-key-id="' . self::e($id) . '" data-key-name="' . self::e($name) . '">删除记录</button>';
+            }
+            $rows .= '<tr>'
+                . '<td><strong>' . self::e($name) . '</strong><div class="sub">' . self::e($id) . '</div></td>'
+                . '<td class="mono">' . self::e((string)($key['prefix'] ?? '')) . '…</td>'
+                . '<td class="mono">' . self::e($scopes) . '</td>'
+                . '<td class="num">' . self::e($fmtTime($key['created_at'] ?? '')) . '</td>'
+                . '<td class="num">' . self::e(($key['last_used_at'] ?? null) === null ? '从不' : $fmtTime($key['last_used_at'])) . '</td>'
+                . '<td class="num">' . self::e(($key['expires_at'] ?? null) === null ? '永不过期' : $fmtTime($key['expires_at'])) . '</td>'
+                . '<td><span class="' . $statusPill . '">' . self::e($statusLabel) . '</span></td>'
+                . '<td class="right">' . $actions . '</td>'
+                . '</tr>';
+        }
+        if ($rows === '') {
+            $rows = '<tr><td colspan="8"><div class="empty">尚未创建 API Key。点击下方「创建 API Key」，明文只在创建或轮换时显示一次。</div></td></tr>';
+        }
+
+        $apiDocHtml = <<<HTML
+<section class="card" style="margin-top:16px">
+  <div class="card-hd"><div><h3 class="card-title">API 文档</h3><div class="card-sub">系统 API v1 · 只读频道列表 · 当前版本 {$versionHtml}</div></div></div>
+  <div class="card-bd">
+    <div class="kv">
+      <div class="k">主 Base URL</div><div class="v mono">/admin/api/v1</div>
+      <div class="k">兼容别名</div><div class="v mono">/api/v1（旧调用方；行为相同）</div>
+      <div class="k">管理端口</div><div class="v">HTTP {$httpPort} / HTTPS {$httpsPort}（同一站点；以部署配置为准）</div>
+      <div class="k">OpenAPI 3</div><div class="v"><a href="/admin/api/v1/openapi.json" target="_blank" rel="noopener">/admin/api/v1/openapi.json</a>（旧路径 <span class="mono">/api/v1/openapi.json</span>；公开只读，不含密钥/真实域名）</div>
+      <div class="k">认证</div><div class="v"><span class="mono">Authorization: Bearer &lt;API Key 或兼容令牌&gt;</span>；也可使用管理员会话 Cookie</div>
+    </div>
+
+    <h4>认证与权限范围</h4>
+    <ul>
+      <li><strong>API Key</strong>：在下方「API Key 管理」创建，请求头携带 <span class="mono">Authorization: Bearer tva_...</span>，也可用 <span class="mono">X-API-Token</span> 头提交。当前仅支持 <span class="mono">channels:read</span> 范围：只能访问 <span class="mono">GET /admin/api/v1/channels</span>，固定返回 summary 投影；访问其它接口返回 <strong>403</strong>。</li>
+      <li><strong>兼容令牌（旧全局 Token）</strong>：原有 Bearer Token 继续可用，权限等同管理员；不带 <span class="mono">view</span> 时保持完整响应兼容。兼容令牌不能管理 API Key（管理接口返回 403）。</li>
+      <li><strong>管理员会话</strong>：登录管理台后的 Cookie 会话可调用全部 API；写操作需附加 CSRF 令牌（<span class="mono">X-CSRF-Token</span> 或 <span class="mono">_csrf</span>），缺失返回 403。</li>
+      <li><strong>公开接口</strong>：<span class="mono">GET /admin/api/v1/health</span> 与 <span class="mono">GET /admin/api/v1/openapi.json</span> 无需认证。</li>
+      <li><strong>401 / 403 / 422</strong>：缺少或无效凭证、Key 已过期/已吊销统一返回 401（不区分原因，避免枚举）；Key 无接口权限返回 403；查询参数非法返回 422（<span class="mono">code=channels.invalid_query</span>）。</li>
+    </ul>
+
+    <h4>GET /admin/api/v1/channels</h4>
+    <p>按 <span class="mono">name</span> 升序稳定排序。API Key 或带 <span class="mono">view=summary</span> 时返回稳定投影并支持筛选/分页；兼容令牌/管理员会话不带 <span class="mono">view</span> 时返回原完整响应（不保证字段稳定）。</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>参数</th><th>类型</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">view</td><td>string</td><td>固定 <span class="mono">summary</span>；其它值 422</td></tr>
+        <tr><td class="mono">limit</td><td>integer</td><td>每页条数，默认 50，最大 200；越界/非整数 422</td></tr>
+        <tr><td class="mono">offset</td><td>integer</td><td>偏移量，默认 0；负数/非整数 422</td></tr>
+        <tr><td class="mono">q</td><td>string</td><td>按 name / channel_id / description 子串筛选（不区分大小写）</td></tr>
+        <tr><td class="mono">state</td><td>string</td><td>按 observed_state 过滤：RUNNING/STARTING/DEGRADED/FAILED/QUARANTINED/ORPHANED/BACKOFF/PENDING/STOPPED/IDLE/PAUSED</td></tr>
+        <tr><td class="mono">publish</td><td>string</td><td>按发布状态过滤：published/unpublished/publishing/error</td></tr>
+      </tbody>
+    </table></div>
+
+    <h4>summary 字段</h4>
+    <div class="table-wrap"><table>
+      <thead><tr><th>字段</th><th>类型</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">name</td><td>string</td><td>频道名</td></tr>
+        <tr><td class="mono">channel_id</td><td>string</td><td>最终频道 ID（用于发布路径/输出目录）</td></tr>
+        <tr><td class="mono">description</td><td>string</td><td>频道描述（可为空）</td></tr>
+        <tr><td class="mono">enabled</td><td>boolean</td><td>配置是否启用</td></tr>
+        <tr><td class="mono">desired_state</td><td>string</td><td>期望状态：on / off</td></tr>
+        <tr><td class="mono">observed_state</td><td>string</td><td>实际状态：RUNNING / STOPPED 等</td></tr>
+        <tr><td class="mono">publish</td><td>object</td><td><span class="mono">{status, url, urls}</span>；status 为 published/unpublished/publishing/error</td></tr>
+        <tr><td class="mono">updated_at</td><td>string|null</td><td>UTC ISO 8601（如 2026-12-30T12:00:00Z）；未知为 null</td></tr>
+      </tbody>
+    </table></div>
+    <p class="hint">投影不包含 argv、路径、日志、事件原文、凭据或内部诊断字段。响应外层固定为 <span class="mono">{ok:true, data:{channels, total, limit, offset}}</span>。</p>
+
+    <h4>示例</h4>
+    <pre class="code-block">curl -s -H "Authorization: Bearer &lt;API_KEY&gt;" \
+  "http://127.0.0.1:{$httpPort}/admin/api/v1/channels?view=summary&amp;limit=50&amp;offset=0"
+
+HTTP/1.1 200 OK
+{
+  "ok": true,
+  "data": {
+    "channels": [
+      {
+        "name": "demo",
+        "channel_id": "demo",
+        "description": "示例频道",
+        "enabled": true,
+        "desired_state": "on",
+        "observed_state": "RUNNING",
+        "publish": {"status": "published", "url": "/demo/playlist.m3u8", "urls": ["/demo/playlist.m3u8"]},
+        "updated_at": "2026-12-30T12:00:00Z"
+      }
+    ],
+    "total": 1,
+    "limit": 50,
+    "offset": 0
+  }
+}</pre>
+    <pre class="code-block">HTTP/1.1 401 Unauthorized
+{"ok": false, "code": "unauthorized", "message": "未授权：API 凭证无效、已过期或已吊销"}
+
+HTTP/1.1 403 Forbidden
+{"ok": false, "code": "forbidden", "message": "该 API Key 仅允许访问 GET /admin/api/v1/channels（只读）"}
+
+HTTP/1.1 422 Unprocessable Entity
+{"ok": false, "code": "channels.invalid_query", "message": "limit 必须是 1-200 的整数"}</pre>
+
+    <h4>管理 ACL、端口与版本政策</h4>
+    <ul>
+      <li>管理面与 API 走同一组管理 ACL（服务访问页「访问控制与协议」）：允许列表为空表示全部允许、屏蔽优先；回环地址与 <span class="mono">/api/v1/health</span> 探活豁免。管理 ACL 同时作用于 HTTP {$httpPort} 与 HTTPS {$httpsPort}。</li>
+      <li>HTTPS {$httpsPort} 默认使用本地自签证书（管理员可自行替换）；客户端需信任对应证书。</li>
+      <li>API 版本为 v1，主路径 <span class="mono">/admin/api/v1</span>；旧 <span class="mono">/api/v1</span> 为兼容别名。当前无弃用计划；如需破坏性变更将新增路径版本并在 CHANGELOG 与文档提前公告。</li>
+      <li>字段只增不删；新增字段视为兼容变更。响应时间统一为 UTC ISO 8601。</li>
+    </ul>
+  </div>
+</section>
+HTML;
+
+        $keysPanel = '<section class="card">
+  <div class="card-hd"><div><h3 class="card-title">API Key 管理</h3><div class="card-sub">API Key 用于外部只读调用（scope=channels:read）；明文只在创建/轮换时显示一次，服务器只保存哈希</div></div></div>
+  <div class="card-bd">
+    <div class="form-grid">
+      <div class="field"><label for="api-key-name">名称</label><input id="api-key-name" type="text" maxlength="60" placeholder="例如：监控脚本" autocomplete="off"></div>
+      <div class="field"><label for="api-key-scope">权限范围</label><select id="api-key-scope"><option value="channels:read">channels:read（只读频道列表）</option></select></div>
+      <div class="field"><label for="api-key-expiry">有效期</label><select id="api-key-expiry"><option value="">永不过期</option><option value="30">30 天</option><option value="90">90 天</option><option value="365">365 天</option></select></div>
+    </div>
+    <div class="config-actions">
+      <button class="btn btn-primary" type="button" data-action="api-key-create">创建 API Key</button>
+      <span class="hint">当前有效 ' . $active . ' / 上限 ' . $limit . ' 个；已吊销/已过期的 Key 不占上限</span>
+    </div>
+    <div id="api-key-result" aria-live="polite"></div>
+    <div class="table-wrap" style="margin-top:12px"><table>
+      <thead><tr><th>名称 / ID</th><th>前缀</th><th>范围</th><th>创建时间</th><th>最近使用</th><th>有效期至</th><th>状态</th><th class="right">操作</th></tr></thead>
+      <tbody>' . $rows . '</tbody>
+    </table></div>
+    <p class="hint">安全说明：Key 明文不会写入日志、审计或数据库；页面与列表不显示完整 Key。轮换后旧 Key 立即失效；未指定新有效期时保留原有效期，已过期 Key 必须指定新的有效期（否则 422）；吊销后立即不可用；已过期/已吊销的 Key 可删除记录（不影响审计事件）。</p>
+  </div>
+</section>
+<section class="card" style="margin-top:16px">
+  <div class="card-hd"><div><h3 class="card-title">兼容令牌（旧全局 Token）</h3><div class="card-sub">保留给已有调用方，权限等同管理员；不能管理 API Key。建议新集成使用 API Key</div></div></div>
+  <div class="card-bd">
+    <div class="kv"><div class="k">当前来源</div><div class="v">' . self::e($tokenSource) . '</div></div>
+    <div class="config-actions">
+      <a class="btn" href="/system">前往系统页管理/轮换</a>
+      <span class="hint">兼容令牌由系统页「运行设置」管理；本页仅展示来源，不重复提供轮换入口</span>
+    </div>
+  </div>
+</section>';
+
+        $body = '<div id="api-tabs" class="tabs" role="tablist" aria-label="API 与集成">'
+            . '<button class="tab active" type="button" role="tab" aria-selected="true" data-api-tab="keys">API Key 管理</button>'
+            . '<button class="tab" type="button" role="tab" aria-selected="false" data-api-tab="docs">API 文档</button>'
+            . '</div>'
+            . '<div class="tab-panel" data-api-panel="keys">' . $keysPanel . '</div>'
+            . '<div class="tab-panel" data-api-panel="docs">' . $apiDocHtml . '</div>';
+
+        return self::layout('API 与集成', 'api', $body, $ctx + ['crumb' => 'API 与集成', 'sub' => 'API Key、认证与接口文档']);
     }
 
     /**
@@ -3161,6 +3372,7 @@ final class View
             'QUARANTINED' => '已暂停',
             'ORPHANED' => '进程异常',
             'BACKOFF' => '等待重试',
+            'PENDING' => '等待调度',
             'STOPPED' => '已停止',
             'IDLE' => '空闲',
             'PAUSED' => '存储保护暂停',

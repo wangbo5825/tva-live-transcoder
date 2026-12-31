@@ -3702,6 +3702,395 @@ TV;
     ]);
     check(($envTokenRotate['code'] ?? '') === 'token.env', 't450b control token env refused');
 
+    // BL-10（2026-12-30）：系统 API —— API Key 格式/哈希/状态、控制面动作与审计、管理页渲染。
+    $bl10Issued = \Streaming\Kernel\ApiKey::issue();
+    check(
+        preg_match('/^tva_[a-f0-9]{8}_[a-f0-9]{64}$/', $bl10Issued['key']) === 1
+            && \Streaming\Kernel\ApiKey::parseId($bl10Issued['key']) === $bl10Issued['id']
+            && $bl10Issued['hash'] === hash('sha256', $bl10Issued['key'])
+            && str_starts_with($bl10Issued['prefix'], 'tva_' . $bl10Issued['id'] . '_')
+            && !str_contains($bl10Issued['prefix'], substr($bl10Issued['key'], -8)),
+        'bl10 api key format/hash/prefix'
+    );
+    check(
+        \Streaming\Kernel\ApiKey::parseId('tva_zzzz_not-a-key') === null
+            && \Streaming\Kernel\ApiKey::parseId('TVA_01234567_' . str_repeat('a', 64)) === null
+            && \Streaming\Kernel\ApiKey::normalizeScopes(['channels:read']) === ['channels:read']
+            && \Streaming\Kernel\ApiKey::normalizeScopes('admin') === null
+            && \Streaming\Kernel\ApiKey::normalizeScopes(null) === ['channels:read']
+            && \Streaming\Kernel\ApiKey::isoTime(0) === null
+            && \Streaming\Kernel\ApiKey::isoTime(1700000000) === '2023-11-14T22:13:20Z',
+        'bl10 api key parse/scope/time'
+    );
+
+    $bl10Store = StateStore::open($tmp . '/bl10.sqlite');
+    $bl10Row = $bl10Store->createApiKey(
+        $bl10Issued['id'], '监控脚本', $bl10Issued['prefix'], $bl10Issued['hash'], ['channels:read'], null, 'test'
+    );
+    $bl10StoredRow = $bl10Store->getApiKey($bl10Issued['id']);
+    $bl10PublicRow = \Streaming\Kernel\ApiKey::publicRow($bl10StoredRow ?? []);
+    check(
+        ($bl10StoredRow['secret_hash'] ?? '') === $bl10Issued['hash']
+            && !str_contains((string)json_encode($bl10Row), $bl10Issued['key'])
+            && !array_key_exists('secret_hash', $bl10PublicRow)
+            && ($bl10PublicRow['prefix'] ?? '') === $bl10Issued['prefix']
+            && ($bl10PublicRow['status'] ?? '') === 'active'
+            && $bl10Store->countActiveApiKeys() === 1,
+        'bl10 store keeps hash, public row omits secret'
+    );
+    $bl10Rotated = \Streaming\Kernel\ApiKey::issue($bl10Issued['id']);
+    $bl10Store->rotateApiKey($bl10Issued['id'], $bl10Rotated['prefix'], $bl10Rotated['hash'], null, true);
+    $bl10AfterRotate = $bl10Store->getApiKey($bl10Issued['id']);
+    check(
+        ($bl10AfterRotate['secret_hash'] ?? '') === $bl10Rotated['hash']
+            && ($bl10AfterRotate['prefix'] ?? '') === $bl10Rotated['prefix']
+            && ($bl10AfterRotate['secret_hash'] ?? '') !== $bl10Issued['hash'],
+        'bl10 store rotate replaces hash/prefix'
+    );
+    $bl10Store->touchApiKeyLastUsed($bl10Issued['id'], 1700000000);
+    check((int)($bl10Store->getApiKey($bl10Issued['id'])['last_used_at'] ?? 0) === 1700000000, 'bl10 store last used');
+    $bl10Store->revokeApiKey($bl10Issued['id'], 1700000001);
+    check(
+        \Streaming\Kernel\ApiKey::status($bl10Store->getApiKey($bl10Issued['id']) ?? []) === 'revoked'
+            && $bl10Store->countActiveApiKeys() === 0,
+        'bl10 store revoke'
+    );
+    $bl10ExpId = bin2hex(random_bytes(4));
+    $bl10ExpIssued = \Streaming\Kernel\ApiKey::issue($bl10ExpId);
+    $bl10Store->createApiKey(
+        $bl10ExpId, '已过期', $bl10ExpIssued['prefix'], $bl10ExpIssued['hash'], ['channels:read'], time() - 10, 'test'
+    );
+    check(
+        \Streaming\Kernel\ApiKey::status($bl10Store->getApiKey($bl10ExpId) ?? []) === 'expired'
+            && $bl10Store->countActiveApiKeys() === 0,
+        'bl10 expired key not active'
+    );
+    $bl10Store->deleteApiKey($bl10ExpId);
+    check($bl10Store->getApiKey($bl10ExpId) === null, 'bl10 store delete');
+
+    // 控制面动作：创建/轮换/吊销/删除、校验、上限，审计不含明文。
+    $bl10Ctrl = new \Streaming\Control\ControlServer(
+        'tcp://127.0.0.1:19990', $bl10Store, $engine, $supervisor, $context, $tokenCtrlCfg, null, null
+    );
+    $bl10CreateResp = $bl10Ctrl->handle([
+        'request_id' => 'req-bl10-create', 'actor' => 'web:admin', 'action' => 'apikey.create',
+        'payload' => ['name' => '监控脚本', 'scopes' => ['channels:read'], 'expires_in_days' => 30, 'created_by' => 'web:admin'],
+    ]);
+    $bl10CreateData = is_array($bl10CreateResp['data'] ?? null) ? $bl10CreateResp['data'] : [];
+    $bl10CreatedKey = (string)($bl10CreateData['key'] ?? '');
+    $bl10CreatedId = (string)($bl10CreateData['api_key']['id'] ?? '');
+    check(
+        ($bl10CreateResp['ok'] ?? false) === true
+            && preg_match('/^tva_' . $bl10CreatedId . '_[a-f0-9]{64}$/', $bl10CreatedKey) === 1
+            && !str_contains((string)json_encode($bl10CreateResp['data'] ?? []), 'secret_hash')
+            && ($bl10CreateData['api_key']['scopes'] ?? []) === ['channels:read']
+            && ($bl10CreateData['api_key']['expires_at'] ?? null) !== null,
+        'bl10 control create key returns one-time secret'
+    );
+    $bl10CtrlRow = $bl10Store->getApiKey($bl10CreatedId);
+    $bl10CreateExpiry = (int)($bl10CtrlRow['expires_at'] ?? 0);
+    check(
+        ($bl10CtrlRow['secret_hash'] ?? '') === hash('sha256', $bl10CreatedKey)
+            && !str_contains((string)json_encode($bl10CtrlRow), $bl10CreatedKey)
+            && ($bl10CtrlRow['created_by'] ?? '') === 'web:admin'
+            && $bl10CreateExpiry > time(),
+        'bl10 control create stores hash only'
+    );
+    $bl10CtrlRotate = $bl10Ctrl->handle([
+        'request_id' => 'req-bl10-rotate', 'actor' => 'web:admin', 'action' => 'apikey.rotate',
+        'payload' => ['id' => $bl10CreatedId],
+    ]);
+    $bl10CtrlNewKey = (string)($bl10CtrlRotate['data']['key'] ?? '');
+    check(
+        ($bl10CtrlRotate['ok'] ?? false) === true
+            && $bl10CtrlNewKey !== ''
+            && $bl10CtrlNewKey !== $bl10CreatedKey
+            && preg_match('/^tva_' . $bl10CreatedId . '_/', $bl10CtrlNewKey) === 1
+            && ($bl10Store->getApiKey($bl10CreatedId)['secret_hash'] ?? '') === hash('sha256', $bl10CtrlNewKey)
+            && ($bl10Store->getApiKey($bl10CreatedId)['secret_hash'] ?? '') !== hash('sha256', $bl10CreatedKey),
+        'bl10 control rotate invalidates old secret'
+    );
+    check(
+        (int)($bl10Store->getApiKey($bl10CreatedId)['expires_at'] ?? 0) === $bl10CreateExpiry,
+        'bl10 control rotate without expiry preserves expires_at'
+    );
+    $bl10RotateExtend = $bl10Ctrl->handle([
+        'request_id' => 'req-bl10-rotate-extend', 'actor' => 'web:admin', 'action' => 'apikey.rotate',
+        'payload' => ['id' => $bl10CreatedId, 'expires_in_days' => 10],
+    ]);
+    $bl10ExtendedExpiry = (int)($bl10Store->getApiKey($bl10CreatedId)['expires_at'] ?? 0);
+    $bl10ExtendKey = (string)($bl10RotateExtend['data']['key'] ?? '');
+    check(
+        ($bl10RotateExtend['ok'] ?? false) === true
+            && $bl10ExtendedExpiry > time()
+            && $bl10ExtendedExpiry <= time() + 10 * 86400 + 5
+            && $bl10ExtendedExpiry !== $bl10CreateExpiry,
+        'bl10 control rotate with new expiry updates expires_at'
+    );
+    $bl10RotateZero = $bl10Ctrl->handle([
+        'request_id' => 'req-bl10-rotate-zero', 'actor' => 'web:admin', 'action' => 'apikey.rotate',
+        'payload' => ['id' => $bl10CreatedId, 'expires_in_days' => 0],
+    ]);
+    $bl10ZeroKey = (string)($bl10RotateZero['data']['key'] ?? '');
+    check(
+        ($bl10RotateZero['ok'] ?? false) === true
+            && $bl10ExtendKey !== '' && $bl10ZeroKey !== ''
+            && (int)($bl10Store->getApiKey($bl10CreatedId)['expires_at'] ?? 0) === $bl10ExtendedExpiry,
+        'bl10 control rotate with 0 keeps existing expiry'
+    );
+    // 已过期 Key 轮换：未提供新有效期拒绝（不静默清除/延长），提供后成功。
+    $bl10Exp2Id = bin2hex(random_bytes(4));
+    $bl10Exp2 = \Streaming\Kernel\ApiKey::issue($bl10Exp2Id);
+    $bl10Store->createApiKey(
+        $bl10Exp2Id, '已过期轮换', $bl10Exp2['prefix'], $bl10Exp2['hash'], ['channels:read'], time() - 60, 'test'
+    );
+    $bl10RotateExpiredNoExpiry = $bl10Ctrl->handle([
+        'request_id' => 'req-bl10-rotate-expired', 'actor' => 'web:admin', 'action' => 'apikey.rotate',
+        'payload' => ['id' => $bl10Exp2Id],
+    ]);
+    $bl10RotateExpiredWithExpiry = $bl10Ctrl->handle([
+        'request_id' => 'req-bl10-rotate-expired-new', 'actor' => 'web:admin', 'action' => 'apikey.rotate',
+        'payload' => ['id' => $bl10Exp2Id, 'expires_in_days' => 5],
+    ]);
+    check(
+        ($bl10RotateExpiredNoExpiry['code'] ?? '') === 'apikey.expiry_invalid'
+            && ($bl10RotateExpiredNoExpiry['status'] ?? 0) === 422
+            && str_contains((string)($bl10RotateExpiredNoExpiry['message'] ?? ''), '已过期 Key 轮换必须提供新的有效期')
+            && ($bl10RotateExpiredWithExpiry['ok'] ?? false) === true
+            && (int)($bl10Store->getApiKey($bl10Exp2Id)['expires_at'] ?? 0) > time(),
+        'bl10 control expired key rotate requires new expiry'
+    );
+    $bl10Store->deleteApiKey($bl10Exp2Id);
+    // 名称长度统一为 1–60：60 通过、61 拒绝。
+    $bl10Name60 = $bl10Ctrl->handle([
+        'request_id' => 'req-bl10-name60', 'actor' => 'web:admin', 'action' => 'apikey.create',
+        'payload' => ['name' => str_repeat('a', 60)],
+    ]);
+    $bl10Name61 = $bl10Ctrl->handle([
+        'request_id' => 'req-bl10-name61', 'actor' => 'web:admin', 'action' => 'apikey.create',
+        'payload' => ['name' => str_repeat('a', 61)],
+    ]);
+    check(
+        ($bl10Name60['ok'] ?? false) === true
+            && ($bl10Name61['code'] ?? '') === 'apikey.name_invalid'
+            && ($bl10Name61['status'] ?? 0) === 422
+            && str_contains((string)($bl10Name61['message'] ?? ''), '60'),
+        'bl10 control name length 60/61'
+    );
+    if (($bl10Name60['ok'] ?? false) === true) {
+        $bl10Store->deleteApiKey((string)($bl10Name60['data']['api_key']['id'] ?? ''));
+    }
+    $bl10AuditBefore = (int)$bl10Store->pdo()->query('SELECT COUNT(*) FROM control_audit')->fetchColumn();
+    $bl10Touch = $bl10Ctrl->handle([
+        'request_id' => 'req-bl10-touch', 'actor' => 'apikey:' . $bl10CreatedId, 'action' => 'apikey.touch',
+        'payload' => ['id' => $bl10CreatedId],
+    ]);
+    $bl10AuditAfter = (int)$bl10Store->pdo()->query('SELECT COUNT(*) FROM control_audit')->fetchColumn();
+    check(
+        ($bl10Touch['ok'] ?? false) === true
+            && (int)($bl10Store->getApiKey($bl10CreatedId)['last_used_at'] ?? 0) > 0
+            && $bl10AuditAfter === $bl10AuditBefore,
+        'bl10 control touch updates last_used without audit'
+    );
+    // 控制面不可达：API Key 鉴权快速降级（touch 失败不阻塞、不改变鉴权结果）。
+    $bl10NoCtrlKernel = new \Streaming\Http\HttpKernel(
+        $tokenCtrlCfg, $bl10Store, $engine,
+        new \Streaming\Control\ControlClient('tcp://127.0.0.1:1'), $context, null, null
+    );
+    $_SERVER['HTTP_AUTHORIZATION'] = 'Bearer ' . $bl10ZeroKey;
+    $bl10PrincipalMethod = new ReflectionMethod($bl10NoCtrlKernel, 'resolvePrincipal');
+    $bl10TouchStart = microtime(true);
+    $bl10Principal = (string)$bl10PrincipalMethod->invoke($bl10NoCtrlKernel);
+    $bl10TouchElapsed = microtime(true) - $bl10TouchStart;
+    unset($_SERVER['HTTP_AUTHORIZATION']);
+    check(
+        $bl10ZeroKey !== '' && $bl10Principal === 'apikey' && $bl10TouchElapsed < 3.0,
+        'bl10 api key auth tolerates touch failure',
+        'principal=' . $bl10Principal . ' elapsed=' . round($bl10TouchElapsed, 3)
+    );
+    // 填满上限后拒绝创建（上限 50 个有效 Key）。
+    $bl10Fill = $bl10Store->countActiveApiKeys();
+    for ($bl10i = $bl10Fill; $bl10i < \Streaming\Kernel\ApiKey::MAX_KEYS; $bl10i++) {
+        $bl10FillIssued = \Streaming\Kernel\ApiKey::issue();
+        $bl10Store->createApiKey(
+            $bl10FillIssued['id'], '填充 ' . $bl10i, $bl10FillIssued['prefix'], $bl10FillIssued['hash'],
+            ['channels:read'], null, 'test'
+        );
+    }
+    $bl10LimitResp = $bl10Ctrl->handle([
+        'request_id' => 'req-bl10-limit', 'actor' => 'web:admin', 'action' => 'apikey.create',
+        'payload' => ['name' => '超限'],
+    ]);
+    check(
+        ($bl10LimitResp['code'] ?? '') === 'apikey.limit' && ($bl10LimitResp['status'] ?? 0) === 422,
+        'bl10 control key limit enforced'
+    );
+    // 有效 Key 已满 50 时，轮换已过期 Key 并赋予新有效期不得突破上限。
+    $bl10Exp3Id = bin2hex(random_bytes(4));
+    $bl10Exp3 = \Streaming\Kernel\ApiKey::issue($bl10Exp3Id);
+    $bl10Store->createApiKey(
+        $bl10Exp3Id, '已过期上限', $bl10Exp3['prefix'], $bl10Exp3['hash'], ['channels:read'], time() - 60, 'test'
+    );
+    $bl10LimitRotate = $bl10Ctrl->handle([
+        'request_id' => 'req-bl10-limit-rotate', 'actor' => 'web:admin', 'action' => 'apikey.rotate',
+        'payload' => ['id' => $bl10Exp3Id, 'expires_in_days' => 5],
+    ]);
+    check(
+        ($bl10LimitRotate['code'] ?? '') === 'apikey.limit'
+            && ($bl10LimitRotate['status'] ?? 0) === 422
+            && $bl10Store->countActiveApiKeys() === \Streaming\Kernel\ApiKey::MAX_KEYS,
+        'bl10 control rotate expired key cannot exceed limit'
+    );
+    $bl10Store->deleteApiKey($bl10Exp3Id);
+    $bl10BadName = $bl10Ctrl->handle([
+        'request_id' => 'req-bl10-badname', 'actor' => 'web:admin', 'action' => 'apikey.create',
+        'payload' => ['name' => '   '],
+    ]);
+    $bl10BadScope = $bl10Ctrl->handle([
+        'request_id' => 'req-bl10-badscope', 'actor' => 'web:admin', 'action' => 'apikey.create',
+        'payload' => ['name' => 'x', 'scopes' => ['admin']],
+    ]);
+    $bl10BadExpiry = $bl10Ctrl->handle([
+        'request_id' => 'req-bl10-badexpiry', 'actor' => 'web:admin', 'action' => 'apikey.create',
+        'payload' => ['name' => 'x', 'expires_in_days' => 4000],
+    ]);
+    check(
+        ($bl10BadName['code'] ?? '') === 'apikey.name_invalid'
+            && ($bl10BadScope['code'] ?? '') === 'apikey.scope_invalid'
+            && ($bl10BadExpiry['code'] ?? '') === 'apikey.expiry_invalid',
+        'bl10 control validates name/scope/expiry'
+    );
+    $bl10RevokeResp = $bl10Ctrl->handle([
+        'request_id' => 'req-bl10-revoke', 'actor' => 'web:admin', 'action' => 'apikey.revoke',
+        'payload' => ['id' => $bl10CreatedId],
+    ]);
+    $bl10RotateRevoked = $bl10Ctrl->handle([
+        'request_id' => 'req-bl10-rotate-revoked', 'actor' => 'web:admin', 'action' => 'apikey.rotate',
+        'payload' => ['id' => $bl10CreatedId],
+    ]);
+    check(
+        ($bl10RevokeResp['ok'] ?? false) === true
+            && ($bl10RevokeResp['data']['api_key']['status'] ?? '') === 'revoked'
+            && ($bl10RotateRevoked['code'] ?? '') === 'apikey.revoked'
+            && ($bl10RotateRevoked['status'] ?? 0) === 409,
+        'bl10 control revoke blocks rotate'
+    );
+    $bl10DeleteResp = $bl10Ctrl->handle([
+        'request_id' => 'req-bl10-delete', 'actor' => 'web:admin', 'action' => 'apikey.delete',
+        'payload' => ['id' => $bl10CreatedId],
+    ]);
+    $bl10DeleteMissing = $bl10Ctrl->handle([
+        'request_id' => 'req-bl10-delete-missing', 'actor' => 'web:admin', 'action' => 'apikey.delete',
+        'payload' => ['id' => $bl10CreatedId],
+    ]);
+    check(
+        ($bl10DeleteResp['ok'] ?? false) === true
+            && $bl10Store->getApiKey($bl10CreatedId) === null
+            && ($bl10DeleteMissing['code'] ?? '') === 'apikey.not_found',
+        'bl10 control delete and not found'
+    );
+    $bl10AuditPlain = 0;
+    foreach ($bl10Store->pdo()->query("SELECT action, detail FROM control_audit WHERE action LIKE 'apikey.%'")->fetchAll() as $bl10AuditRow) {
+        $detail = (string)($bl10AuditRow['detail'] ?? '');
+        if (preg_match('/tva_[a-f0-9]{8}_[a-f0-9]{64}/', $detail) === 1) {
+            $bl10AuditPlain++;
+        }
+    }
+    $bl10DbDump = (string)json_encode($bl10Store->pdo()->query('SELECT * FROM api_keys')->fetchAll());
+    check(
+        $bl10AuditPlain === 0
+            && preg_match('/tva_[a-f0-9]{8}_[a-f0-9]{64}/', $bl10DbDump) !== 1,
+        'bl10 control audit and key table contain no key plaintext'
+    );
+
+    // OpenAPI 与「API 与集成」页面渲染。
+    $bl10Spec = \Streaming\Kernel\ApiOpenApi::build('1.0.3');
+    $bl10SpecJson = (string)json_encode($bl10Spec, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    $bl10StateEnum = $bl10Spec['components']['schemas']['ChannelSummary']['properties']['observed_state']['enum'] ?? [];
+    $bl10SecuritySchemes = $bl10Spec['components']['securitySchemes'] ?? [];
+    check(
+        ($bl10Spec['openapi'] ?? '') === '3.0.3'
+            && ($bl10Spec['info']['version'] ?? '') === '1.0.3'
+            && isset($bl10Spec['paths']['/channels']['get'])
+            && isset($bl10Spec['components']['schemas']['ChannelSummary'])
+            && ($bl10Spec['servers'][0]['url'] ?? '') === '/admin/api/v1'
+            && in_array('PENDING', $bl10StateEnum, true)
+            && (($bl10SecuritySchemes['bearerAuth']['scheme'] ?? '') === 'bearer')
+            && (($bl10SecuritySchemes['apiKeyAuth']['type'] ?? '') === 'apiKey')
+            && (($bl10SecuritySchemes['apiKeyAuth']['in'] ?? '') === 'header')
+            && (($bl10SecuritySchemes['apiKeyAuth']['name'] ?? '') === 'X-API-Token')
+            && (($bl10SecuritySchemes['cookieAuth']['in'] ?? '') === 'cookie')
+            && (($bl10SecuritySchemes['cookieAuth']['name'] ?? '') === 'tva_admin')
+            && isset($bl10Spec['security'][1]['apiKeyAuth'], $bl10Spec['security'][2]['cookieAuth'])
+            && str_contains($bl10SpecJson, 'summary 契约')
+            && str_contains($bl10SpecJson, 'legacy')
+            && !str_contains($bl10SpecJson, 'test-token')
+            && !str_contains($bl10SpecJson, 'dev-token')
+            && !str_contains($bl10SpecJson, 'http://')
+            && !str_contains($bl10SpecJson, 'https://'),
+        'bl10 openapi spec has stable contract, auth schemes, PENDING and no secrets/domains'
+    );
+    $bl10ViewHtml = \Streaming\Http\View::apiPage([
+        'api_keys' => [
+            \Streaming\Kernel\ApiKey::publicRow($bl10CtrlRow ?? []),
+            [
+                'id' => 'deadbeef', 'name' => '旧 Key', 'prefix' => 'tva_deadbeef_1234',
+                'scopes' => ['channels:read'], 'status' => 'revoked',
+                'created_at' => '2026-12-30T00:00:00Z', 'expires_at' => null,
+                'last_used_at' => null, 'revoked_at' => '2026-12-30T01:00:00Z', 'created_by' => 'web:admin',
+            ],
+        ],
+        'limit' => \Streaming\Kernel\ApiKey::MAX_KEYS,
+        'active' => 1,
+        'api_token' => ['source' => 'file'],
+        'app_version' => '1.0.3',
+        'http_port' => 18100,
+        'https_port' => 18443,
+    ], $viewCtx);
+    $bl10OldHash = (string)($bl10CtrlRow['secret_hash'] ?? '');
+    check(
+        str_contains($bl10ViewHtml, 'API Key 管理')
+            && str_contains($bl10ViewHtml, 'API 文档')
+            && str_contains($bl10ViewHtml, '/admin/api/v1/openapi.json')
+            && str_contains($bl10ViewHtml, 'channels:read')
+            && str_contains($bl10ViewHtml, 'GET /admin/api/v1/channels')
+            && str_contains($bl10ViewHtml, '401')
+            && str_contains($bl10ViewHtml, '403')
+            && str_contains($bl10ViewHtml, '422')
+            && str_contains($bl10ViewHtml, 'href="/system/api"')
+            && str_contains($bl10ViewHtml, 'data-api-tab="keys"')
+            && str_contains($bl10ViewHtml, 'data-api-tab="docs"')
+            && str_contains($bl10ViewHtml, 'data-api-panel="keys"')
+            && str_contains($bl10ViewHtml, 'data-api-panel="docs"')
+            && !str_contains($bl10ViewHtml, 'data-action="rotate-token"')
+            && str_contains($bl10ViewHtml, 'href="/system"')
+            && str_contains($bl10ViewHtml, 'data-action="api-key-create"')
+            && str_contains($bl10ViewHtml, 'data-action="api-key-rotate"')
+            && str_contains($bl10ViewHtml, 'data-action="api-key-revoke"')
+            && str_contains($bl10ViewHtml, 'data-action="api-key-delete"')
+            && str_contains($bl10ViewHtml, 'PENDING'),
+        'bl10 api page renders key management, docs and actions'
+    );
+    check(
+        !str_contains($bl10ViewHtml, $bl10CreatedKey)
+            && !str_contains($bl10ViewHtml, $bl10CtrlNewKey)
+            && ($bl10OldHash === '' || !str_contains($bl10ViewHtml, $bl10OldHash)),
+        'bl10 api page never echoes key plaintext or hash'
+    );
+    $bl10AppJs = (string)@file_get_contents($root . '/public/assets/app.js');
+    check(
+        str_contains($bl10AppJs, 'data-action="api-key-create"')
+            && str_contains($bl10AppJs, 'data-action="api-key-rotate"')
+            && str_contains($bl10AppJs, 'data-action="api-key-revoke"')
+            && str_contains($bl10AppJs, 'data-action="api-key-delete"')
+            && str_contains($bl10AppJs, 'data-api-tab')
+            && str_contains($bl10AppJs, '/api/v1/system/api-keys')
+            && str_contains($bl10AppJs, 'api-key-secret')
+            && str_contains($bl10AppJs, 'window.prompt')
+            && str_contains($bl10AppJs, 'expires_in_days'),
+        'bl10 app.js wires api key management and tabs'
+    );
+
     $badKey = $setServer->handle([
         'request_id' => 'req-set-2', 'actor' => 'test', 'action' => 'settings.save',
         'payload' => ['runtime' => ['control.listen' => 'x']],
@@ -7015,6 +7404,550 @@ TV;
         check($incidentsApi['status'] === 200 && is_array($incidentsJson['data']['incidents'] ?? null), 't429 api incidents');
         $monitorPage = httpRequest('GET', $httpBase . '/admin/monitor?window=7d', [], null, $jar);
         check($monitorPage['status'] === 200 && str_contains($monitorPage['body'], '输出质量历史'), 't428 monitor quality window');
+
+        // BL-10（2026-12-30）：系统 API —— OpenAPI、频道列表 summary、API Key 管理与鉴权。
+        $hBl10AnonPage = httpRequest('GET', $httpBase . '/admin/system/api');
+        check(
+            $hBl10AnonPage['status'] === 303 && ($hBl10AnonPage['headers']['location'] ?? '') === '/admin/signin',
+            'bl10 http api page requires login'
+        );
+        $hBl10Page = httpRequest('GET', $httpBase . '/admin/system/api', [], null, $jar);
+        $hBl10PageNeedles = ['API Key 管理', 'API 文档', '/admin/api/v1/openapi.json', 'channels:read', 'GET /admin/api/v1/channels', 'href="/admin/system/api"', 'API 与集成', 'PENDING'];
+        $hBl10PageMissing = array_values(array_filter($hBl10PageNeedles, static fn (string $n): bool => !str_contains($hBl10Page['body'], $n)));
+        check(
+            $hBl10Page['status'] === 200
+                && $hBl10PageMissing === []
+                && !httpBodyLeaksInternal($hBl10Page['body']),
+            'bl10 http api page renders management and docs',
+            'status=' . $hBl10Page['status'] . ' missing=' . implode('|', $hBl10PageMissing) . ' leak=' . (httpBodyLeaksInternal($hBl10Page['body']) ? '1' : '0')
+        );
+
+        $hBl10SpecResp = httpRequest('GET', $httpBase . '/admin/api/v1/openapi.json');
+        $hBl10Spec = json_decode($hBl10SpecResp['body'], true);
+        check(
+            $hBl10SpecResp['status'] === 200
+                && is_array($hBl10Spec)
+                && ($hBl10Spec['openapi'] ?? '') === '3.0.3'
+                && ($hBl10Spec['info']['version'] ?? '') === trim((string)file_get_contents($root . '/VERSION'))
+                && isset($hBl10Spec['paths']['/channels']['get'])
+                && (($hBl10Spec['components']['securitySchemes']['apiKeyAuth']['name'] ?? '') === 'X-API-Token')
+                && (($hBl10Spec['components']['securitySchemes']['cookieAuth']['in'] ?? '') === 'cookie')
+                && in_array('PENDING', $hBl10Spec['components']['schemas']['ChannelSummary']['properties']['observed_state']['enum'] ?? [], true)
+                && str_contains($hBl10SpecResp['body'], 'summary 契约')
+                && !str_contains($hBl10SpecResp['body'], 'test-token')
+                && !str_contains($hBl10SpecResp['body'], 'secret_hash'),
+            'bl10 http openapi public json',
+            substr($hBl10SpecResp['body'], 0, 160)
+        );
+        $hBl10SpecAlias = httpRequest('GET', $httpBase . '/api/v1/openapi.json');
+        check($hBl10SpecAlias['status'] === 200 && str_contains($hBl10SpecAlias['body'], '"openapi"'), 'bl10 http openapi alias');
+
+        $hBl10Legacy = httpRequest('GET', $httpBase . '/api/v1/channels', $apiHeaders);
+        $hBl10LegacyJson = json_decode($hBl10Legacy['body'], true);
+        $hBl10LegacyChannel = is_array($hBl10LegacyJson['data']['channels'][0] ?? null) ? $hBl10LegacyJson['data']['channels'][0] : [];
+        check(
+            $hBl10Legacy['status'] === 200
+                && array_key_exists('outputs', $hBl10LegacyChannel)
+                && !array_key_exists('total', $hBl10LegacyJson['data'] ?? []),
+            'bl10 http legacy token keeps full channels response'
+        );
+
+        $hBl10Summary = httpRequest('GET', $httpBase . '/admin/api/v1/channels?view=summary', $apiHeaders);
+        $hBl10SummaryJson = json_decode($hBl10Summary['body'], true);
+        $hBl10SummaryData = is_array($hBl10SummaryJson['data'] ?? null) ? $hBl10SummaryJson['data'] : [];
+        $hBl10Rows = is_array($hBl10SummaryData['channels'] ?? null) ? $hBl10SummaryData['channels'] : [];
+        $hBl10Names = array_map(static fn (array $r): string => (string)($r['name'] ?? ''), $hBl10Rows);
+        $hBl10SortedNames = $hBl10Names;
+        sort($hBl10SortedNames, SORT_STRING);
+        $hBl10First = is_array($hBl10Rows[0] ?? null) ? $hBl10Rows[0] : [];
+        $hBl10ExpectedKeys = ['channel_id', 'description', 'desired_state', 'enabled', 'name', 'observed_state', 'publish', 'updated_at'];
+        $hBl10ActualKeys = array_keys($hBl10First);
+        sort($hBl10ActualKeys);
+        check(
+            $hBl10Summary['status'] === 200
+                && ($hBl10SummaryData['total'] ?? -1) === count($hBl10Rows)
+                && ($hBl10SummaryData['limit'] ?? -1) === 50
+                && ($hBl10SummaryData['offset'] ?? -1) === 0
+                && $hBl10Names === $hBl10SortedNames
+                && $hBl10ActualKeys === $hBl10ExpectedKeys
+                && array_keys((array)($hBl10First['publish'] ?? [])) === ['status', 'url', 'urls']
+                && ($hBl10First['updated_at'] === null || preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/', (string)$hBl10First['updated_at']) === 1),
+            'bl10 http summary projection fields and sort',
+            'keys=' . implode(',', $hBl10ActualKeys)
+        );
+
+        $hBl10Paged = httpRequest('GET', $httpBase . '/admin/api/v1/channels?view=summary&limit=2&offset=1', $apiHeaders);
+        $hBl10PagedJson = json_decode($hBl10Paged['body'], true);
+        $hBl10PagedRows = is_array($hBl10PagedJson['data']['channels'] ?? null) ? $hBl10PagedJson['data']['channels'] : [];
+        check(
+            $hBl10Paged['status'] === 200
+                && ($hBl10PagedJson['data']['limit'] ?? 0) === 2
+                && ($hBl10PagedJson['data']['offset'] ?? -1) === 1
+                && ($hBl10PagedJson['data']['total'] ?? -1) === count($hBl10Rows)
+                && count($hBl10PagedRows) === max(0, min(2, count($hBl10Rows) - 1))
+                && array_column($hBl10PagedRows, 'name') === array_slice($hBl10Names, 1, 2),
+            'bl10 http summary limit offset pagination'
+        );
+
+        $hBl10QNeedle = strtoupper((string)($hBl10Names[0] ?? 'demo'));
+        $hBl10Q = httpRequest('GET', $httpBase . '/admin/api/v1/channels?view=summary&q=' . rawurlencode($hBl10QNeedle), $apiHeaders);
+        $hBl10QJson = json_decode($hBl10Q['body'], true);
+        $hBl10QRows = is_array($hBl10QJson['data']['channels'] ?? null) ? $hBl10QJson['data']['channels'] : [];
+        $hBl10QOk = $hBl10QRows !== [];
+        foreach ($hBl10QRows as $hBl10QRow) {
+            $hBl10QHay = strtoupper((string)($hBl10QRow['name'] ?? '') . ' ' . (string)($hBl10QRow['channel_id'] ?? '') . ' ' . (string)($hBl10QRow['description'] ?? ''));
+            if (!str_contains($hBl10QHay, $hBl10QNeedle)) {
+                $hBl10QOk = false;
+            }
+        }
+        check($hBl10Q['status'] === 200 && $hBl10QOk, 'bl10 http summary q filter');
+
+        $hBl10StateNeedle = strtolower((string)($hBl10First['observed_state'] ?? 'STOPPED'));
+        $hBl10ByState = httpRequest('GET', $httpBase . '/admin/api/v1/channels?view=summary&state=' . rawurlencode($hBl10StateNeedle), $apiHeaders);
+        $hBl10ByStateJson = json_decode($hBl10ByState['body'], true);
+        $hBl10ByStateRows = is_array($hBl10ByStateJson['data']['channels'] ?? null) ? $hBl10ByStateJson['data']['channels'] : [];
+        $hBl10StateOk = $hBl10ByStateRows !== [];
+        foreach ($hBl10ByStateRows as $hBl10StateRow) {
+            if (($hBl10StateRow['observed_state'] ?? '') !== strtoupper($hBl10StateNeedle)) {
+                $hBl10StateOk = false;
+            }
+        }
+        check($hBl10ByState['status'] === 200 && $hBl10StateOk, 'bl10 http summary state filter');
+
+        $hBl10PublishNeedle = (string)($hBl10First['publish']['status'] ?? '');
+        $hBl10ByPublish = httpRequest('GET', $httpBase . '/admin/api/v1/channels?view=summary&publish=' . rawurlencode($hBl10PublishNeedle), $apiHeaders);
+        $hBl10ByPublishJson = json_decode($hBl10ByPublish['body'], true);
+        $hBl10ByPublishRows = is_array($hBl10ByPublishJson['data']['channels'] ?? null) ? $hBl10ByPublishJson['data']['channels'] : [];
+        $hBl10PublishOk = $hBl10PublishNeedle !== '' && $hBl10ByPublishRows !== [];
+        foreach ($hBl10ByPublishRows as $hBl10PublishRow) {
+            if (((string)($hBl10PublishRow['publish']['status'] ?? '')) !== $hBl10PublishNeedle) {
+                $hBl10PublishOk = false;
+            }
+        }
+        check($hBl10ByPublish['status'] === 200 && $hBl10PublishOk, 'bl10 http summary publish filter');
+
+        $hBl10BadQueries = ['view=full', 'view=summary&limit=0', 'view=summary&limit=201', 'view=summary&limit=abc', 'view=summary&offset=-1', 'view=summary&state=BOGUS', 'view=summary&publish=bogus'];
+        $hBl10BadQueryOk = true;
+        foreach ($hBl10BadQueries as $hBl10Query) {
+            $hBl10BadResp = httpRequest('GET', $httpBase . '/admin/api/v1/channels?' . $hBl10Query, $apiHeaders);
+            $hBl10BadJson = json_decode($hBl10BadResp['body'], true);
+            if (!($hBl10BadResp['status'] === 422 && ($hBl10BadJson['code'] ?? '') === 'channels.invalid_query')) {
+                $hBl10BadQueryOk = false;
+            }
+        }
+        check($hBl10BadQueryOk, 'bl10 http summary invalid query 422');
+
+        $hBl10CsrfHeaders = ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf];
+        $hBl10Create = httpRequest(
+            'POST',
+            $httpBase . '/admin/api/v1/system/api-keys',
+            $hBl10CsrfHeaders,
+            (string)json_encode(['name' => 'HTTP 测试', 'scopes' => ['channels:read'], 'expires_in_days' => 0]),
+            $jar
+        );
+        $hBl10CreateJson = json_decode($hBl10Create['body'], true);
+        $hBl10Key = (string)($hBl10CreateJson['data']['key'] ?? '');
+        $hBl10KeyId = (string)($hBl10CreateJson['data']['api_key']['id'] ?? '');
+        check(
+            $hBl10Create['status'] === 200
+                && ($hBl10CreateJson['ok'] ?? false) === true
+                && preg_match('/^tva_[a-f0-9]{8}_[a-f0-9]{64}$/', $hBl10Key) === 1
+                && $hBl10KeyId !== ''
+                && !str_contains($hBl10Create['body'], 'secret_hash'),
+            'bl10 http create api key returns one-time secret',
+            'status=' . $hBl10Create['status'] . ' body=' . substr($hBl10Create['body'], 0, 160)
+        );
+
+        $hBl10NoCsrf = httpRequest(
+            'POST',
+            $httpBase . '/admin/api/v1/system/api-keys',
+            ['Content-Type' => 'application/json'],
+            (string)json_encode(['name' => 'no-csrf']),
+            $jar
+        );
+        check(
+            $hBl10NoCsrf['status'] === 403 && str_contains($hBl10NoCsrf['body'], 'csrf_invalid'),
+            'bl10 http key management requires csrf'
+        );
+
+        $hBl10LegacyManageGet = httpRequest('GET', $httpBase . '/admin/api/v1/system/api-keys', $apiHeaders);
+        $hBl10LegacyManagePost = httpRequest(
+            'POST',
+            $httpBase . '/admin/api/v1/system/api-keys',
+            ['Content-Type' => 'application/json'] + $apiHeaders,
+            (string)json_encode(['name' => 'legacy-managed'])
+        );
+        check(
+            $hBl10LegacyManageGet['status'] === 403 && str_contains($hBl10LegacyManageGet['body'], 'forbidden')
+                && $hBl10LegacyManagePost['status'] === 403,
+            'bl10 http legacy token cannot manage api keys'
+        );
+        $hBl10AnonManage = httpRequest('GET', $httpBase . '/admin/api/v1/system/api-keys');
+        check($hBl10AnonManage['status'] === 401, 'bl10 http api key management requires admin session');
+
+        $hBl10List = httpRequest('GET', $httpBase . '/admin/api/v1/system/api-keys', [], null, $jar);
+        $hBl10ListJson = json_decode($hBl10List['body'], true);
+        $hBl10ListKeys = is_array($hBl10ListJson['data']['api_keys'] ?? null) ? $hBl10ListJson['data']['api_keys'] : [];
+        $hBl10ListedIds = array_column($hBl10ListKeys, 'id');
+        check(
+            $hBl10List['status'] === 200
+                && in_array($hBl10KeyId, $hBl10ListedIds, true)
+                && str_contains($hBl10List['body'], '兼容令牌')
+                && !str_contains($hBl10List['body'], $hBl10Key)
+                && !str_contains($hBl10List['body'], 'secret_hash'),
+            'bl10 http key list shows metadata only'
+        );
+
+        $hBl10Store = StateStore::open($httpRoot . '/var/state/transcoder.sqlite');
+        $hBl10Stored = $hBl10Store->getApiKey($hBl10KeyId);
+        check(
+            ($hBl10Stored['secret_hash'] ?? '') === hash('sha256', $hBl10Key)
+                && !str_contains((string)json_encode($hBl10Stored), $hBl10Key),
+            'bl10 http db stores key hash only'
+        );
+        $hBl10AuditPlain = 0;
+        foreach ($hBl10Store->pdo()->query("SELECT detail FROM control_audit WHERE action LIKE 'apikey.%'")->fetchAll() as $hBl10AuditRow) {
+            $hBl10Detail = (string)($hBl10AuditRow['detail'] ?? '');
+            if ($hBl10Key !== '' && str_contains($hBl10Detail, $hBl10Key)) {
+                $hBl10AuditPlain++;
+            }
+        }
+        $hBl10AuditActions = array_column($hBl10Store->pdo()->query("SELECT DISTINCT action FROM control_audit WHERE action LIKE 'apikey.%'")->fetchAll(), 'action');
+        check(
+            $hBl10AuditPlain === 0 && in_array('apikey.create', $hBl10AuditActions, true),
+            'bl10 http key create audited without plaintext'
+        );
+
+        // state=PENDING 是 Supervisor::aggregate 可能写入的实际 observed_state，过滤必须接受。
+        $hBl10PendingName = '';
+        $hBl10PendingOrig = '';
+        foreach ($hBl10Names as $hBl10Candidate) {
+            $hBl10PendingStmt = $hBl10Store->pdo()->prepare('SELECT observed_state FROM channels WHERE name = :name');
+            $hBl10PendingStmt->execute([':name' => $hBl10Candidate]);
+            $hBl10FoundState = $hBl10PendingStmt->fetchColumn();
+            $hBl10PendingStmt->closeCursor();
+            if ($hBl10FoundState !== false) {
+                $hBl10PendingName = $hBl10Candidate;
+                $hBl10PendingOrig = (string)$hBl10FoundState;
+                break;
+            }
+        }
+        $hBl10PendingOk = false;
+        if ($hBl10PendingName !== '') {
+            $hBl10Store->pdo()->prepare("UPDATE channels SET observed_state = 'PENDING' WHERE name = :name")->execute([':name' => $hBl10PendingName]);
+            $hBl10PendingResp = httpRequest('GET', $httpBase . '/admin/api/v1/channels?view=summary&state=pending', $apiHeaders);
+            $hBl10PendingJson = json_decode($hBl10PendingResp['body'], true);
+            $hBl10PendingRows = is_array($hBl10PendingJson['data']['channels'] ?? null) ? $hBl10PendingJson['data']['channels'] : [];
+            $hBl10PendingOk = $hBl10PendingResp['status'] === 200
+                && in_array($hBl10PendingName, array_column($hBl10PendingRows, 'name'), true);
+            foreach ($hBl10PendingRows as $hBl10PendingRow) {
+                if (($hBl10PendingRow['observed_state'] ?? '') !== 'PENDING') {
+                    $hBl10PendingOk = false;
+                }
+            }
+            $hBl10Store->pdo()->prepare('UPDATE channels SET observed_state = :state WHERE name = :name')->execute([':state' => $hBl10PendingOrig, ':name' => $hBl10PendingName]);
+        }
+        check($hBl10PendingOk, 'bl10 http state=PENDING filter');
+
+        $hBl10Page2 = httpRequest('GET', $httpBase . '/admin/system/api', [], null, $jar);
+        check(
+            $hBl10Page2['status'] === 200
+                && str_contains($hBl10Page2['body'], 'HTTP 测试')
+                && !str_contains($hBl10Page2['body'], $hBl10Key),
+            'bl10 http api page lists key name but not secret'
+        );
+
+        $hBl10KeyHeaders = ['Authorization' => 'Bearer ' . $hBl10Key];
+        $hBl10KeyChannels = httpRequest('GET', $httpBase . '/admin/api/v1/channels', $hBl10KeyHeaders);
+        $hBl10KeyJson = json_decode($hBl10KeyChannels['body'], true);
+        $hBl10KeyData = is_array($hBl10KeyJson['data'] ?? null) ? $hBl10KeyJson['data'] : [];
+        $hBl10KeyRows = is_array($hBl10KeyData['channels'] ?? null) ? $hBl10KeyData['channels'] : [];
+        $hBl10KeyFirst = is_array($hBl10KeyRows[0] ?? null) ? $hBl10KeyRows[0] : [];
+        $hBl10KeyFirstKeys = array_keys($hBl10KeyFirst);
+        sort($hBl10KeyFirstKeys);
+        check(
+            $hBl10KeyChannels['status'] === 200
+                && ($hBl10KeyData['total'] ?? -1) === count($hBl10KeyRows)
+                && isset($hBl10KeyData['limit'], $hBl10KeyData['offset'])
+                && $hBl10KeyFirstKeys === $hBl10ExpectedKeys
+                && !str_contains($hBl10KeyChannels['body'], '"outputs"')
+                && !str_contains($hBl10KeyChannels['body'], '"argv"'),
+            'bl10 http api key gets summary projection only'
+        );
+        $hBl10ListUsed = httpRequest('GET', $httpBase . '/admin/api/v1/system/api-keys', [], null, $jar);
+        $hBl10ListUsedJson = json_decode($hBl10ListUsed['body'], true);
+        $hBl10UsedAt = null;
+        foreach ((array)($hBl10ListUsedJson['data']['api_keys'] ?? []) as $hBl10UsedRow) {
+            if (($hBl10UsedRow['id'] ?? '') === $hBl10KeyId) {
+                $hBl10UsedAt = $hBl10UsedRow['last_used_at'] ?? null;
+            }
+        }
+        check(
+            $hBl10UsedAt !== null && $hBl10UsedAt !== '',
+            'bl10 http api key use updates last_used_at'
+        );
+        $hBl10KeyAlias = httpRequest('GET', $httpBase . '/api/v1/channels', $hBl10KeyHeaders);
+        check(
+            $hBl10KeyAlias['status'] === 200 && str_contains($hBl10KeyAlias['body'], '"total"'),
+            'bl10 http api key works on legacy alias with summary'
+        );
+        $hBl10KeyForbiddenSystem = httpRequest('GET', $httpBase . '/admin/api/v1/system', $hBl10KeyHeaders);
+        $hBl10KeyForbiddenWrite = httpRequest(
+            'POST',
+            $httpBase . '/admin/api/v1/channels',
+            ['Content-Type' => 'application/json'] + $hBl10KeyHeaders,
+            '{}'
+        );
+        check(
+            $hBl10KeyForbiddenSystem['status'] === 403
+                && str_contains($hBl10KeyForbiddenSystem['body'], 'forbidden')
+                && $hBl10KeyForbiddenWrite['status'] === 403,
+            'bl10 http api key forbidden on other endpoints'
+        );
+        // 有效 API Key 访问 Key 管理接口：403 forbidden（未登录/无效凭据才 401）。
+        $hBl10KeyManageGet = httpRequest('GET', $httpBase . '/admin/api/v1/system/api-keys', $hBl10KeyHeaders);
+        $hBl10KeyManagePost = httpRequest(
+            'POST',
+            $httpBase . '/admin/api/v1/system/api-keys',
+            ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf] + $hBl10KeyHeaders,
+            '{"name":"by-key"}'
+        );
+        check(
+            $hBl10KeyManageGet['status'] === 403 && str_contains($hBl10KeyManageGet['body'], 'forbidden')
+                && $hBl10KeyManagePost['status'] === 403 && str_contains($hBl10KeyManagePost['body'], 'forbidden'),
+            'bl10 http valid api key cannot manage keys 403'
+        );
+        $hBl10KeyHeaderAuth = httpRequest('GET', $httpBase . '/admin/api/v1/channels', ['X-API-Token' => $hBl10Key]);
+        check(
+            $hBl10KeyHeaderAuth['status'] === 200 && str_contains($hBl10KeyHeaderAuth['body'], '"total"'),
+            'bl10 http X-API-Token header auth works'
+        );
+        $hBl10KeyHealth = httpRequest('GET', $httpBase . '/admin/api/v1/health', $hBl10KeyHeaders);
+        check(in_array($hBl10KeyHealth['status'], [200, 503], true), 'bl10 http health remains public');
+
+        $hBl10BadKey = httpRequest('GET', $httpBase . '/admin/api/v1/channels', ['Authorization' => 'Bearer tva_00000000_' . str_repeat('0', 64)]);
+        $hBl10BadKeyJson = json_decode($hBl10BadKey['body'], true);
+        check(
+            $hBl10BadKey['status'] === 401
+                && ($hBl10BadKeyJson['code'] ?? '') === 'unauthorized'
+                && str_contains($hBl10BadKey['body'], '未授权：API 凭证无效、已过期或已吊销'),
+            'bl10 http invalid key unified 401'
+        );
+
+        $hBl10Store->pdo()->prepare('UPDATE api_keys SET expires_at = :at WHERE id = :id')->execute([':at' => time() - 10, ':id' => $hBl10KeyId]);
+        $hBl10Expired = httpRequest('GET', $httpBase . '/admin/api/v1/channels', $hBl10KeyHeaders);
+        check(
+            $hBl10Expired['status'] === 401 && str_contains($hBl10Expired['body'], '未授权：API 凭证无效、已过期或已吊销'),
+            'bl10 http expired key 401'
+        );
+        $hBl10ListExpired = httpRequest('GET', $httpBase . '/admin/api/v1/system/api-keys', [], null, $jar);
+        $hBl10ListExpiredJson = json_decode($hBl10ListExpired['body'], true);
+        $hBl10ExpiredStatus = '';
+        foreach ((array)($hBl10ListExpiredJson['data']['api_keys'] ?? []) as $hBl10ListRow) {
+            if (($hBl10ListRow['id'] ?? '') === $hBl10KeyId) {
+                $hBl10ExpiredStatus = (string)($hBl10ListRow['status'] ?? '');
+            }
+        }
+        check($hBl10ExpiredStatus === 'expired', 'bl10 http key list reports expired status');
+
+        // 已过期 Key 轮换未提供新有效期 → 422，原 Key 不变；提供新有效期后成功。
+        $hBl10RotateExpired = httpRequest(
+            'POST',
+            $httpBase . '/admin/api/v1/system/api-keys/' . $hBl10KeyId . '/rotate',
+            $hBl10CsrfHeaders,
+            '{}',
+            $jar
+        );
+        check(
+            $hBl10RotateExpired['status'] === 422
+                && str_contains($hBl10RotateExpired['body'], 'apikey.expiry_invalid')
+                && str_contains($hBl10RotateExpired['body'], '已过期 Key 轮换必须提供新的有效期'),
+            'bl10 http rotate expired without new expiry 422',
+            'status=' . $hBl10RotateExpired['status'] . ' body=' . substr($hBl10RotateExpired['body'], 0, 180)
+        );
+        $hBl10StillExpired = httpRequest('GET', $httpBase . '/admin/api/v1/channels', $hBl10KeyHeaders);
+        check($hBl10StillExpired['status'] === 401, 'bl10 http expired key unchanged after rejected rotate');
+
+        $hBl10Rotate = httpRequest(
+            'POST',
+            $httpBase . '/admin/api/v1/system/api-keys/' . $hBl10KeyId . '/rotate',
+            $hBl10CsrfHeaders,
+            (string)json_encode(['expires_in_days' => 30]),
+            $jar
+        );
+        $hBl10RotateJson = json_decode($hBl10Rotate['body'], true);
+        $hBl10NewKey = (string)($hBl10RotateJson['data']['key'] ?? '');
+        check(
+            $hBl10Rotate['status'] === 200
+                && $hBl10KeyId !== ''
+                && preg_match('/^tva_' . preg_quote($hBl10KeyId, '/') . '_[a-f0-9]{64}$/', $hBl10NewKey) === 1
+                && $hBl10NewKey !== $hBl10Key,
+            'bl10 http rotate returns new one-time key'
+        );
+        $hBl10OldAfter = httpRequest('GET', $httpBase . '/admin/api/v1/channels', $hBl10KeyHeaders);
+        check($hBl10OldAfter['status'] === 401, 'bl10 http old key invalid after rotate');
+        $hBl10NewHeaders = ['Authorization' => 'Bearer ' . $hBl10NewKey];
+        $hBl10NewAfter = httpRequest('GET', $httpBase . '/admin/api/v1/channels', $hBl10NewHeaders);
+        check($hBl10NewAfter['status'] === 200, 'bl10 http new key works after rotate');
+
+        $hBl10Revoke = httpRequest(
+            'POST',
+            $httpBase . '/admin/api/v1/system/api-keys/' . $hBl10KeyId . '/revoke',
+            $hBl10CsrfHeaders,
+            '{}',
+            $jar
+        );
+        check($hBl10Revoke['status'] === 200 && str_contains($hBl10Revoke['body'], '"revoked"'), 'bl10 http revoke key');
+        $hBl10RevokedUse = httpRequest('GET', $httpBase . '/admin/api/v1/channels', $hBl10NewHeaders);
+        check($hBl10RevokedUse['status'] === 401, 'bl10 http revoked key 401');
+        $hBl10RotateRevoked = httpRequest(
+            'POST',
+            $httpBase . '/admin/api/v1/system/api-keys/' . $hBl10KeyId . '/rotate',
+            $hBl10CsrfHeaders,
+            '{}',
+            $jar
+        );
+        check(
+            $hBl10RotateRevoked['status'] === 409 && str_contains($hBl10RotateRevoked['body'], 'apikey.revoked'),
+            'bl10 http rotate revoked key 409'
+        );
+
+        $hBl10Delete = httpRequest(
+            'DELETE',
+            $httpBase . '/admin/api/v1/system/api-keys/' . $hBl10KeyId,
+            ['X-CSRF-Token' => $apiCsrf],
+            null,
+            $jar
+        );
+        $hBl10DeleteJson = json_decode($hBl10Delete['body'], true);
+        check(
+            $hBl10Delete['status'] === 200 && ($hBl10DeleteJson['data']['deleted'] ?? false) === true,
+            'bl10 http delete key',
+            'status=' . $hBl10Delete['status'] . ' body=' . substr($hBl10Delete['body'], 0, 180)
+        );
+        $hBl10ListAfter = httpRequest('GET', $httpBase . '/admin/api/v1/system/api-keys', [], null, $jar);
+        $hBl10AfterJson = json_decode($hBl10ListAfter['body'], true);
+        $hBl10AfterKeys = is_array($hBl10AfterJson['data']['api_keys'] ?? null) ? $hBl10AfterJson['data']['api_keys'] : [];
+        check(
+            !in_array($hBl10KeyId, array_column($hBl10AfterKeys, 'id'), true),
+            'bl10 http deleted key leaves list'
+        );
+
+        $hBl10BadScope = httpRequest('POST', $httpBase . '/admin/api/v1/system/api-keys', $hBl10CsrfHeaders, (string)json_encode(['name' => 'bad', 'scopes' => ['admin']]), $jar);
+        $hBl10BadName = httpRequest('POST', $httpBase . '/admin/api/v1/system/api-keys', $hBl10CsrfHeaders, (string)json_encode(['name' => '   ']), $jar);
+        $hBl10BadNameLong = httpRequest('POST', $httpBase . '/admin/api/v1/system/api-keys', $hBl10CsrfHeaders, (string)json_encode(['name' => str_repeat('b', 61)]), $jar);
+        $hBl10BadExpiry = httpRequest('POST', $httpBase . '/admin/api/v1/system/api-keys', $hBl10CsrfHeaders, (string)json_encode(['name' => 'bad', 'expires_in_days' => 4000]), $jar);
+        check(
+            $hBl10BadScope['status'] === 422 && str_contains($hBl10BadScope['body'], 'apikey.scope_invalid')
+                && $hBl10BadName['status'] === 422 && str_contains($hBl10BadName['body'], 'apikey.name_invalid')
+                && $hBl10BadNameLong['status'] === 422 && str_contains($hBl10BadNameLong['body'], 'apikey.name_invalid')
+                && $hBl10BadExpiry['status'] === 422 && str_contains($hBl10BadExpiry['body'], 'apikey.expiry_invalid'),
+            'bl10 http key validation errors'
+        );
+
+        // expires_at（Unix 秒）HTTP 参数可用于创建。
+        $hBl10ExpiresAt = time() + 3600;
+        $hBl10CreateAt = httpRequest(
+            'POST',
+            $httpBase . '/admin/api/v1/system/api-keys',
+            $hBl10CsrfHeaders,
+            (string)json_encode(['name' => '绝对到期', 'expires_at' => $hBl10ExpiresAt]),
+            $jar
+        );
+        $hBl10CreateAtJson = json_decode($hBl10CreateAt['body'], true);
+        $hBl10CreateAtId = (string)($hBl10CreateAtJson['data']['api_key']['id'] ?? '');
+        check(
+            $hBl10CreateAt['status'] === 200
+                && ($hBl10CreateAtJson['data']['api_key']['expires_at'] ?? '') === gmdate('Y-m-d\TH:i:s\Z', $hBl10ExpiresAt)
+                && $hBl10CreateAtId !== '',
+            'bl10 http create key with expires_at'
+        );
+        if ($hBl10CreateAtId !== '') {
+            httpRequest('DELETE', $httpBase . '/admin/api/v1/system/api-keys/' . $hBl10CreateAtId, ['X-CSRF-Token' => $apiCsrf], null, $jar);
+        }
+
+        // 未过期 Key 轮换未指定有效期：保留原 expires_at（HTTP 层）。
+        $hBl10Create2 = httpRequest(
+            'POST',
+            $httpBase . '/admin/api/v1/system/api-keys',
+            $hBl10CsrfHeaders,
+            (string)json_encode(['name' => '保留有效期', 'expires_in_days' => 30]),
+            $jar
+        );
+        $hBl10Create2Json = json_decode($hBl10Create2['body'], true);
+        $hBl10Key2 = (string)($hBl10Create2Json['data']['key'] ?? '');
+        $hBl10Key2Id = (string)($hBl10Create2Json['data']['api_key']['id'] ?? '');
+        $hBl10Expiry2 = $hBl10Create2Json['data']['api_key']['expires_at'] ?? null;
+        $hBl10Rotate2 = httpRequest(
+            'POST',
+            $httpBase . '/admin/api/v1/system/api-keys/' . $hBl10Key2Id . '/rotate',
+            $hBl10CsrfHeaders,
+            '{}',
+            $jar
+        );
+        $hBl10Rotate2Json = json_decode($hBl10Rotate2['body'], true);
+        $hBl10Key2New = (string)($hBl10Rotate2Json['data']['key'] ?? '');
+        $hBl10List2 = httpRequest('GET', $httpBase . '/admin/api/v1/system/api-keys', [], null, $jar);
+        $hBl10List2Json = json_decode($hBl10List2['body'], true);
+        $hBl10Expiry2After = null;
+        foreach ((array)($hBl10List2Json['data']['api_keys'] ?? []) as $hBl10List2Row) {
+            if (($hBl10List2Row['id'] ?? '') === $hBl10Key2Id) {
+                $hBl10Expiry2After = $hBl10List2Row['expires_at'] ?? null;
+            }
+        }
+        check(
+            $hBl10Key2 !== '' && $hBl10Key2Id !== ''
+                && $hBl10Rotate2['status'] === 200
+                && $hBl10Key2New !== '' && $hBl10Key2New !== $hBl10Key2
+                && $hBl10Expiry2 !== null && $hBl10Expiry2After === $hBl10Expiry2,
+            'bl10 http rotate without expiry preserves expires_at'
+        );
+        if ($hBl10Key2Id !== '') {
+            httpRequest('DELETE', $httpBase . '/admin/api/v1/system/api-keys/' . $hBl10Key2Id, ['X-CSRF-Token' => $apiCsrf], null, $jar);
+        }
+
+        // 管理员会话读接口（读不需要 CSRF）与旧令牌其它 API 兼容保持。
+        $hBl10SessionChannels = httpRequest('GET', $httpBase . '/admin/api/v1/channels?view=summary&limit=1', [], null, $jar);
+        check($hBl10SessionChannels['status'] === 200 && str_contains($hBl10SessionChannels['body'], '"total"'), 'bl10 http session read with view=summary');
+        $hBl10LegacyServices = httpRequest('GET', $httpBase . '/api/v1/services', $apiHeaders);
+        check($hBl10LegacyServices['status'] === 200, 'bl10 http legacy token other api unaffected');
+        $hBl10ApiKeyServices = httpRequest('GET', $httpBase . '/api/v1/services', $hBl10KeyHeaders);
+        check($hBl10ApiKeyServices['status'] === 401, 'bl10 http revoked old key cannot access other api');
+
+        // 有效 Key 已满 50 时，HTTP 轮换已过期 Key 并赋予新有效期必须 422，不得突破上限。
+        $hBl10LimitIds = [];
+        $hBl10ActiveNow = $hBl10Store->countActiveApiKeys();
+        for ($hBl10i = $hBl10ActiveNow; $hBl10i < \Streaming\Kernel\ApiKey::MAX_KEYS; $hBl10i++) {
+            $hBl10Fill = \Streaming\Kernel\ApiKey::issue();
+            $hBl10Store->createApiKey(
+                $hBl10Fill['id'], 'HTTP 填充 ' . $hBl10i, $hBl10Fill['prefix'], $hBl10Fill['hash'],
+                ['channels:read'], null, 'test'
+            );
+            $hBl10LimitIds[] = $hBl10Fill['id'];
+        }
+        $hBl10LimitExpId = bin2hex(random_bytes(4));
+        $hBl10LimitExp = \Streaming\Kernel\ApiKey::issue($hBl10LimitExpId);
+        $hBl10Store->createApiKey(
+            $hBl10LimitExpId, 'HTTP 过期上限', $hBl10LimitExp['prefix'], $hBl10LimitExp['hash'],
+            ['channels:read'], time() - 60, 'test'
+        );
+        $hBl10LimitRotateResp = httpRequest(
+            'POST',
+            $httpBase . '/admin/api/v1/system/api-keys/' . $hBl10LimitExpId . '/rotate',
+            $hBl10CsrfHeaders,
+            (string)json_encode(['expires_in_days' => 5]),
+            $jar
+        );
+        check(
+            $hBl10LimitRotateResp['status'] === 422
+                && str_contains($hBl10LimitRotateResp['body'], 'apikey.limit')
+                && $hBl10Store->countActiveApiKeys() === \Streaming\Kernel\ApiKey::MAX_KEYS,
+            'bl10 http rotate expired key cannot exceed limit'
+        );
+        $hBl10Store->deleteApiKey($hBl10LimitExpId);
+        foreach ($hBl10LimitIds as $hBl10LimitId) {
+            $hBl10Store->deleteApiKey($hBl10LimitId);
+        }
     }
 
     // 阶段2：UI 对齐原型的数据与渲染。
@@ -12261,7 +13194,8 @@ TV;
     $hostViewSrc = (string)file_get_contents($root . '/src/Http/View.php');
     $hostJsSrc = (string)file_get_contents($root . '/public/assets/app.js');
     $hostCssSrc = (string)file_get_contents($root . '/public/assets/app.css');
-    $hostAuthPos = strpos($hostHttpSrc, "if (!\$this->authorize(\$mutating))");
+    // BL-10（2026-12-30）：鉴权改为 resolvePrincipal（兼容令牌/API Key/会话）；host 路由仍须在其后。
+    $hostAuthPos = strpos($hostHttpSrc, '$principal = $this->resolvePrincipal();');
     $hostRoutePos = strpos($hostHttpSrc, '/api/v1/host/metrics');
     check(
         is_array($hostDashData['hostSeries'] ?? null)

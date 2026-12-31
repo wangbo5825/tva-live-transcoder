@@ -1266,6 +1266,117 @@ final class StateStore
         return $deleted;
     }
 
+    /**
+     * 创建 API Key（BL-10，2026-12-30）：只保存哈希与前缀，明文不落库。
+     *
+     * @param list<string> $scopes
+     * @return array<string,mixed>
+     */
+    public function createApiKey(
+        string $id,
+        string $name,
+        string $prefix,
+        string $secretHash,
+        array $scopes,
+        ?int $expiresAt,
+        string $createdBy,
+        ?int $now = null,
+    ): array {
+        $now = $now ?? $this->now();
+        $stmt = $this->pdo->prepare(
+            'INSERT INTO api_keys (id, name, prefix, secret_hash, scopes, created_at, expires_at, last_used_at, revoked_at, created_by)
+             VALUES (:id, :name, :prefix, :hash, :scopes, :created, :expires, NULL, NULL, :by)'
+        );
+        $stmt->execute([
+            ':id' => $id,
+            ':name' => $name,
+            ':prefix' => $prefix,
+            ':hash' => $secretHash,
+            ':scopes' => implode(',', $scopes),
+            ':created' => $now,
+            ':expires' => $expiresAt,
+            ':by' => $createdBy,
+        ]);
+        return $this->getApiKey($id) ?? [];
+    }
+
+    /**
+     * @return array<string,mixed>|null
+     */
+    public function getApiKey(string $id): ?array
+    {
+        $stmt = $this->pdo->prepare('SELECT * FROM api_keys WHERE id = :id');
+        $stmt->execute([':id' => $id]);
+        $row = $stmt->fetch();
+        return is_array($row) ? $row : null;
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    public function listApiKeys(): array
+    {
+        return $this->pdo->query('SELECT * FROM api_keys ORDER BY created_at DESC, id ASC')->fetchAll();
+    }
+
+    /** 未吊销且未过期的 Key 数量（用于创建上限校验）。 */
+    public function countActiveApiKeys(?int $now = null): int
+    {
+        $now = $now ?? $this->now();
+        $stmt = $this->pdo->prepare(
+            'SELECT COUNT(*) FROM api_keys WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at = 0 OR expires_at > :now)'
+        );
+        $stmt->execute([':now' => $now]);
+        return (int)$stmt->fetchColumn();
+    }
+
+    /** 认证成功后记录最近使用时间（只更新时间戳，不含任何密钥材料）。 */
+    public function touchApiKeyLastUsed(string $id, ?int $at = null): void
+    {
+        $stmt = $this->pdo->prepare('UPDATE api_keys SET last_used_at = :at WHERE id = :id');
+        $stmt->execute([':at' => $at ?? $this->now(), ':id' => $id]);
+    }
+
+    /**
+     * 轮换密钥：立即替换哈希/前缀，旧明文失效；默认保留原有效期，显式传入时替换。
+     */
+    public function rotateApiKey(
+        string $id,
+        string $prefix,
+        string $secretHash,
+        ?int $expiresAt,
+        bool $replaceExpiry = false,
+    ): bool {
+        $sets = ['prefix = :prefix', 'secret_hash = :hash', 'last_used_at = NULL'];
+        $params = [':prefix' => $prefix, ':hash' => $secretHash, ':id' => $id];
+        if ($replaceExpiry) {
+            $sets[] = 'expires_at = :expires';
+            $params[':expires'] = $expiresAt;
+        }
+        $stmt = $this->pdo->prepare(
+            'UPDATE api_keys SET ' . implode(', ', $sets) . ' WHERE id = :id AND revoked_at IS NULL'
+        );
+        $stmt->execute($params);
+        return $stmt->rowCount() > 0;
+    }
+
+    /** 吊销 Key；已吊销保持不变（返回是否处于吊销状态）。 */
+    public function revokeApiKey(string $id, ?int $at = null): bool
+    {
+        $stmt = $this->pdo->prepare(
+            'UPDATE api_keys SET revoked_at = COALESCE(revoked_at, :at) WHERE id = :id'
+        );
+        $stmt->execute([':at' => $at ?? $this->now(), ':id' => $id]);
+        return $stmt->rowCount() > 0;
+    }
+
+    public function deleteApiKey(string $id): bool
+    {
+        $stmt = $this->pdo->prepare('DELETE FROM api_keys WHERE id = :id');
+        $stmt->execute([':id' => $id]);
+        return $stmt->rowCount() > 0;
+    }
+
     public function healthCheck(): array
     {
         $integrity = $this->pdo->query('PRAGMA quick_check')->fetchColumn();

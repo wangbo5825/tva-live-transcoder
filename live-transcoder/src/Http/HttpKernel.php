@@ -10,6 +10,8 @@ use Streaming\Control\ControlClient;
 use Streaming\Control\ControlUnavailable;
 use Streaming\Infrastructure\StateStore;
 use Streaming\Kernel\AlertEvaluator;
+use Streaming\Kernel\ApiKey;
+use Streaming\Kernel\ApiOpenApi;
 use Streaming\Kernel\ConfigException;
 use Streaming\Kernel\ConfigLoader;
 use Streaming\Kernel\ExtensionRegistry;
@@ -32,6 +34,12 @@ final class HttpError extends \RuntimeException
 final class HttpKernel
 {
     private bool $isApi = false;
+
+    /** 当前 API 请求主体：legacy|apikey|session|invalid|none（BL-10，2026-12-30）。 */
+    private string $principal = 'none';
+
+    /** API Key 认证成功时的数据库行（仅用于 scope 判断，不含明文）。 */
+    private ?array $apiKeyRow = null;
 
     private readonly AdminUserStore $users;
 
@@ -75,6 +83,8 @@ final class HttpKernel
             $path = '/';
         }
         $this->isApi = false;
+        $this->principal = 'none';
+        $this->apiKeyRow = null;
         if (str_starts_with($path, '/admin/api/')) {
             // 管理面 API 统一在 /admin/api/v1/*，内部按 /api/v1/* 处理。
             $this->isApi = true;
@@ -152,7 +162,7 @@ final class HttpKernel
         }
 
         // 未注册的路径直接 404：避免社区版出现插件页面（如激活页）的可访问入口。
-        $knownPath = in_array($path, ['/', '/signin', '/logout', '/account/password', '/channels', '/channels/new', '/system', '/system/diagnostics', '/monitor', '/profiles', '/services'], true)
+        $knownPath = in_array($path, ['/', '/signin', '/logout', '/account/password', '/channels', '/channels/new', '/system', '/system/diagnostics', '/system/api', '/monitor', '/profiles', '/services'], true)
             || preg_match('#^/channels/[^/]+/edit$#', $path) === 1
             || preg_match('#^/channels/[^/]+$#', $path) === 1
             || preg_match('#^/legacy(/.*)?$#', $path) === 1;
@@ -244,6 +254,13 @@ final class HttpKernel
 
         if ($path === '/system/diagnostics') {
             $this->downloadDiagnostics();
+            return;
+        }
+        if ($path === '/system/api') {
+            if ($method !== 'GET') {
+                throw new HttpError(405, '请使用 GET');
+            }
+            $this->htmlResponse(View::apiPage($this->apiPageData(), $ctx));
             return;
         }
         if ($path === '/monitor') {
@@ -588,8 +605,30 @@ final class HttpKernel
             return;
         }
 
-        $mutating = !in_array($method, ['GET', 'HEAD'], true);
-        if (!$this->authorize($mutating)) {
+        // OpenAPI 描述公开只读（不含密钥/真实域名），供文档页与外部工具抓取。
+        if ($method === 'GET' && $path === '/api/v1/openapi.json') {
+            $version = trim((string)@file_get_contents(dirname(__DIR__, 2) . '/VERSION'));
+            $this->json(ApiOpenApi::build(
+                $version !== '' ? $version : '0.0.0',
+                (string)($this->config['api']['session'] ?? 'tva_admin')
+            ));
+            return;
+        }
+
+        $principal = $this->resolvePrincipal();
+
+        // API Key 管理仅管理员会话 + CSRF；兼容令牌/API Key 均不能管理 Key（BL-10）。
+        if (str_starts_with($path, '/api/v1/system/api-keys')) {
+            $this->handleApiKeyManagement($method, $path, $principal);
+            return;
+        }
+
+        if ($principal === 'invalid' || $principal === 'none') {
+            if ($principal === 'invalid') {
+                // 统一口径：格式错误、不存在、已吊销、已过期返回同一 401，不泄露 Key 是否存在。
+                $this->json(['ok' => false, 'code' => 'unauthorized', 'message' => '未授权：API 凭证无效、已过期或已吊销'], 401);
+                return;
+            }
             $configured = trim((string)($this->config['api']['token'] ?? '')) !== '';
             $source = (string)($this->config['api']['token_source'] ?? '');
             $message = $configured
@@ -598,6 +637,31 @@ final class HttpKernel
                     ? '未授权：API 令牌无效（长度不足 8 位），请重新生成 var/state/api-token.txt 或设置 TVA_API_TOKEN'
                     : '未授权：API 令牌未配置（请设置 TVA_API_TOKEN 或运行安装脚本生成 var/state/api-token.txt；开发环境可设 TVA_ENV=dev）');
             $this->json(['ok' => false, 'code' => 'unauthorized', 'message' => $message], 401);
+            return;
+        }
+
+        // API Key（scope=channels:read）只允许读取频道列表 summary 投影，其它接口一律 403。
+        if ($principal === 'apikey') {
+            if (
+                $method === 'GET'
+                && $path === '/api/v1/channels'
+                && is_array($this->apiKeyRow)
+                && ApiKey::hasScope($this->apiKeyRow, ApiKey::SCOPE_CHANNELS_READ)
+            ) {
+                $this->respondChannelList(true);
+                return;
+            }
+            $this->json([
+                'ok' => false,
+                'code' => 'forbidden',
+                'message' => '该 API Key 仅允许访问 GET /admin/api/v1/channels（只读）',
+            ], 403);
+            return;
+        }
+
+        $mutating = !in_array($method, ['GET', 'HEAD'], true);
+        if ($principal === 'session' && $mutating && !$this->csrfRequestOk()) {
+            $this->json(['ok' => false, 'code' => 'csrf_invalid', 'message' => 'CSRF 校验失败，请刷新页面后重试'], 403);
             return;
         }
 
@@ -737,7 +801,7 @@ final class HttpKernel
         }
 
         if ($method === 'GET' && $path === '/api/v1/channels') {
-            $this->json(['ok' => true, 'data' => ['channels' => $this->channelListData()['channels']]]);
+            $this->respondChannelList(false);
             return;
         }
 
@@ -1937,6 +2001,27 @@ final class HttpKernel
             error_log('[capabilities] refresh failed: ' . $e->getMessage());
             $this->json(['ok' => false, 'message' => '重新检测失败，请稍后重试'], 500);
         }
+    }
+
+    /**
+     * 「API 与集成」页面数据（BL-10，2026-12-30）：Key 列表只含可展示字段，绝不含哈希/明文。
+     *
+     * @return array<string,mixed>
+     */
+    private function apiPageData(): array
+    {
+        $keys = array_map(static fn (array $row): array => ApiKey::publicRow($row), $this->store->listApiKeys());
+        $version = trim((string)@file_get_contents(dirname(__DIR__, 2) . '/VERSION'));
+        return [
+            'api_keys' => $keys,
+            'limit' => ApiKey::MAX_KEYS,
+            'active' => $this->store->countActiveApiKeys(),
+            'scopes' => ApiKey::SCOPES,
+            'api_token' => ['source' => (string)($this->config['api']['token_source'] ?? 'missing')],
+            'app_version' => $version !== '' ? $version : '0.0.0',
+            'http_port' => (int)($this->config['site']['port'] ?? 18100),
+            'https_port' => 18443,
+        ];
     }
 
     private function systemData(): array
@@ -4285,6 +4370,9 @@ final class HttpKernel
             'channel.not_found', 'config.not_found', 'profile.not_found', 'output.not_found' => 404,
             'config.conflict', 'profile.exists', 'profile.in_use' => 409,
             'config.invalid', 'config.empty', 'config.too_large', 'channel.invalid', 'quality.unavailable', 'preflight.failed', 'profile.invalid', 'settings.invalid', 'publish.invalid', 'tools.invalid', 'tools.unavailable', 'task.invalid' => 422,
+            'apikey.name_invalid', 'apikey.scope_invalid', 'apikey.expiry_invalid', 'apikey.limit' => 422,
+            'apikey.revoked' => 409,
+            'apikey.not_found' => 404,
             'profile.not_found', 'output.not_found', 'publish.not_found', 'task.not_found' => 404,
             'control.unavailable', 'publish.tool_missing', 'publish.site_missing' => 503,
             'settings.write_failed' => 500,
@@ -4332,28 +4420,321 @@ final class HttpKernel
         $this->redirect('/admin');
     }
 
-    private function authorize(bool $mutating): bool
+    /**
+     * 解析当前 API 请求主体（BL-10，2026-12-30）：兼容全局令牌 > API Key > 管理员会话。
+     * 显式 Bearer 凭证无效时不回落会话，统一返回 invalid，避免错误凭证被静默当登录。
+     */
+    private function resolvePrincipal(): string
     {
-        $token = (string)($this->config['api']['token'] ?? '');
+        $legacy = (string)($this->config['api']['token'] ?? '');
         $provided = '';
         $header = (string)($_SERVER['HTTP_AUTHORIZATION'] ?? '');
         if (preg_match('/^Bearer\s+(.+)$/i', $header, $m) === 1) {
             $provided = trim($m[1]);
         }
         if ($provided === '' && isset($_SERVER['HTTP_X_API_TOKEN'])) {
-            $provided = (string)$_SERVER['HTTP_X_API_TOKEN'];
+            $provided = trim((string)$_SERVER['HTTP_X_API_TOKEN']);
         }
-        if ($token !== '' && $provided !== '' && hash_equals($token, $provided)) {
-            return true;
+        if ($provided !== '') {
+            if ($legacy !== '' && hash_equals($legacy, $provided)) {
+                return $this->principal = 'legacy';
+            }
+            $id = ApiKey::parseId($provided);
+            $row = $id !== null ? $this->store->getApiKey($id) : null;
+            // 始终计算哈希，避免通过响应时间判断 Key 是否存在。
+            $hash = ApiKey::hash($provided);
+            if ($row !== null && hash_equals((string)($row['secret_hash'] ?? ''), $hash)) {
+                if (ApiKey::isUsable($row)) {
+                    // last_used_at 是状态写入，按约定经控制面更新；用较短超时并快速降级，
+                    // 控制面不可用/无响应时不阻塞只读 API 鉴权（2026-12-30 QA）。
+                    try {
+                        $this->control->request('apikey.touch', ['id' => $id], 'apikey:' . $id, null, 0.2, 1);
+                    } catch (\Throwable $e) {
+                        // 忽略：仅影响 last_used_at 统计，不影响本次鉴权结果。
+                    }
+                    $this->apiKeyRow = $row;
+                    return $this->principal = 'apikey';
+                }
+                return $this->principal = 'invalid';
+            }
+            return $this->principal = 'invalid';
         }
-        if (!$this->isAuthed()) {
-            return false;
+        if ($this->isAuthed()) {
+            return $this->principal = 'session';
         }
-        if (!$mutating) {
-            return true;
-        }
+        return $this->principal = 'none';
+    }
+
+    private function csrfRequestOk(): bool
+    {
         $csrf = (string)($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ($_POST['_csrf'] ?? ''));
         return $csrf !== '' && hash_equals((string)($_SESSION['csrf'] ?? ''), $csrf);
+    }
+
+    /**
+     * 旧鉴权辅助方法保留（供既有内部调用/断言）：兼容令牌、API Key、管理员会话统一判定。
+     * 具体接口的授权（API Key 仅 channels:read、Key 管理仅会话）由 handleApi 单独执行。
+     */
+    private function authorize(bool $mutating = false): bool
+    {
+        $principal = $this->resolvePrincipal();
+        if ($principal === 'legacy' || $principal === 'apikey') {
+            return true;
+        }
+        if ($principal === 'session') {
+            return !$mutating || $this->csrfRequestOk();
+        }
+        return false;
+    }
+
+    /**
+     * API Key 管理接口（管理员会话 + CSRF；兼容令牌/API Key 不可管理 Key）。
+     */
+    private function handleApiKeyManagement(string $method, string $path, string $principal): void
+    {
+        // 有效 API Key 已认证但无管理权限：统一 403（与「API Key 仅可 GET channels，其它接口 403」一致）。
+        if ($principal === 'apikey') {
+            $this->json([
+                'ok' => false,
+                'code' => 'forbidden',
+                'message' => '该 API Key 仅允许访问 GET /admin/api/v1/channels（只读），不能管理 API Key',
+            ], 403);
+            return;
+        }
+        if (!$this->isAuthed() || $principal !== 'session') {
+            $legacy = $principal === 'legacy';
+            $this->json([
+                'ok' => false,
+                'code' => $legacy ? 'forbidden' : 'unauthorized',
+                'message' => $legacy
+                    ? 'API Key 管理仅允许管理员会话操作，兼容令牌不能管理 Key'
+                    : '未授权：请先登录管理台',
+            ], $legacy ? 403 : 401);
+            return;
+        }
+        $mutating = !in_array($method, ['GET', 'HEAD'], true);
+        if ($mutating && !$this->csrfRequestOk()) {
+            $this->json(['ok' => false, 'code' => 'csrf_invalid', 'message' => 'CSRF 校验失败，请刷新页面后重试'], 403);
+            return;
+        }
+        if ($method === 'GET' && $path === '/api/v1/system/api-keys') {
+            $keys = array_map(static fn (array $row): array => ApiKey::publicRow($row), $this->store->listApiKeys());
+            $this->json(['ok' => true, 'data' => [
+                'api_keys' => $keys,
+                'limit' => ApiKey::MAX_KEYS,
+                'active' => $this->store->countActiveApiKeys(),
+                'legacy_token' => [
+                    'source' => (string)($this->config['api']['token_source'] ?? ''),
+                    'label' => '兼容令牌（旧全局 Token）',
+                ],
+            ]]);
+            return;
+        }
+        if ($method === 'POST' && $path === '/api/v1/system/api-keys') {
+            $body = $this->jsonBody();
+            $payload = [
+                'name' => $body['name'] ?? '',
+                'scopes' => $body['scopes'] ?? ApiKey::DEFAULT_SCOPES,
+                'created_by' => $this->actor(),
+            ];
+            foreach (['expires_in_days', 'expires_at'] as $field) {
+                if (array_key_exists($field, $body)) {
+                    $payload[$field] = $body[$field];
+                }
+            }
+            // 一次性明文响应禁止缓存/历史记录。
+            header('Cache-Control: no-store');
+            $this->respondControl($this->forward('apikey.create', $payload));
+            return;
+        }
+        if (preg_match('#^/api/v1/system/api-keys/([a-f0-9]{8})/(rotate|revoke)$#', $path, $m) === 1) {
+            if ($method !== 'POST') {
+                throw new HttpError(405, '请使用 POST');
+            }
+            $body = $this->jsonBody();
+            $payload = ['id' => $m[1]];
+            if ($m[2] === 'rotate') {
+                foreach (['expires_in_days', 'expires_at'] as $field) {
+                    if (array_key_exists($field, $body)) {
+                        $payload[$field] = $body[$field];
+                    }
+                }
+                header('Cache-Control: no-store');
+            }
+            $this->respondControl($this->forward($m[2] === 'rotate' ? 'apikey.rotate' : 'apikey.revoke', $payload));
+            return;
+        }
+        if (preg_match('#^/api/v1/system/api-keys/([a-f0-9]{8})$#', $path, $m) === 1) {
+            if ($method !== 'DELETE') {
+                throw new HttpError(405, '请使用 DELETE');
+            }
+            $this->respondControl($this->forward('apikey.delete', ['id' => $m[1]]));
+            return;
+        }
+        throw new HttpError(404, '接口不存在');
+    }
+
+    /**
+     * 频道列表响应（BL-10，2026-12-30）。
+     *
+     * 兼容令牌/管理员会话不带 view 时保持旧完整响应；view=summary 或 API Key 使用
+     * 稳定 summary 投影（仅字段：name/channel_id/description/enabled/desired_state/
+     * observed_state/publish{status,url,urls}/updated_at），并支持筛选、分页、按 name 排序。
+     */
+    private function respondChannelList(bool $forceSummary): void
+    {
+        $viewRaw = $_GET['view'] ?? null;
+        if (is_array($viewRaw)) {
+            $this->channelQueryError('view 必须是字符串');
+            return;
+        }
+        $view = $viewRaw === null ? '' : strtolower(trim((string)$viewRaw));
+        if ($view !== '' && $view !== 'summary') {
+            $this->channelQueryError('view 仅支持 summary');
+            return;
+        }
+        if (!$forceSummary && $view !== 'summary') {
+            $this->json(['ok' => true, 'data' => ['channels' => $this->channelListData()['channels']]]);
+            return;
+        }
+
+        $limit = 50;
+        if (array_key_exists('limit', $_GET)) {
+            $raw = $_GET['limit'];
+            if (!is_string($raw) || !ctype_digit($raw) || (int)$raw < 1 || (int)$raw > 200) {
+                $this->channelQueryError('limit 必须是 1-200 的整数');
+                return;
+            }
+            $limit = (int)$raw;
+        }
+        $offset = 0;
+        if (array_key_exists('offset', $_GET)) {
+            $raw = $_GET['offset'];
+            if (!is_string($raw) || !ctype_digit($raw) || (int)$raw > 1000000000) {
+                $this->channelQueryError('offset 必须是非负整数');
+                return;
+            }
+            $offset = (int)$raw;
+        }
+        $q = '';
+        if (array_key_exists('q', $_GET)) {
+            $raw = $_GET['q'];
+            if (!is_string($raw)) {
+                $this->channelQueryError('q 必须是字符串');
+                return;
+            }
+            $q = trim($raw);
+        }
+        $state = '';
+        if (array_key_exists('state', $_GET)) {
+            $raw = $_GET['state'];
+            if (!is_string($raw)) {
+                $this->channelQueryError('state 必须是字符串');
+                return;
+            }
+            $state = strtoupper(trim($raw));
+            // 与 Supervisor::aggregate()/initialize 可能写入的 observed_state 保持一致（2026-12-30 QA：补 PENDING）。
+            $validStates = ['RUNNING', 'STARTING', 'DEGRADED', 'FAILED', 'QUARANTINED', 'ORPHANED', 'BACKOFF', 'PENDING', 'STOPPED', 'IDLE', 'PAUSED'];
+            if ($state !== '' && !in_array($state, $validStates, true)) {
+                $this->channelQueryError('state 非法：' . $state);
+                return;
+            }
+        }
+        $publish = '';
+        if (array_key_exists('publish', $_GET)) {
+            $raw = $_GET['publish'];
+            if (!is_string($raw)) {
+                $this->channelQueryError('publish 必须是字符串');
+                return;
+            }
+            $publish = strtolower(trim($raw));
+            $validPublish = ['published', 'unpublished', 'publishing', 'error'];
+            if ($publish !== '' && !in_array($publish, $validPublish, true)) {
+                $this->channelQueryError('publish 非法：' . $publish);
+                return;
+            }
+        }
+
+        $channels = [];
+        foreach ($this->channelListData()['channels'] as $channel) {
+            if (!is_array($channel)) {
+                continue;
+            }
+            $row = $this->channelSummaryProjection($channel);
+            if ($state !== '' && $row['observed_state'] !== $state) {
+                continue;
+            }
+            if ($publish !== '' && $row['publish']['status'] !== $publish) {
+                continue;
+            }
+            if ($q !== '' && !$this->channelSummaryMatches($row, $q)) {
+                continue;
+            }
+            $channels[] = $row;
+        }
+        usort($channels, static fn (array $a, array $b): int => strcmp((string)$a['name'], (string)$b['name']));
+        $total = count($channels);
+        $this->json(['ok' => true, 'data' => [
+            'channels' => array_values(array_slice($channels, $offset, $limit)),
+            'total' => $total,
+            'limit' => $limit,
+            'offset' => $offset,
+        ]]);
+    }
+
+    private function channelQueryError(string $message): void
+    {
+        $this->json(['ok' => false, 'code' => 'channels.invalid_query', 'message' => $message], 422);
+    }
+
+    /**
+     * 稳定对外投影：固定字段，不含 argv/路径/日志/事件原文/凭据/内部诊断/管理台全量字段。
+     *
+     * @param array<string,mixed> $channel
+     * @return array<string,mixed>
+     */
+    private function channelSummaryProjection(array $channel): array
+    {
+        $publish = is_array($channel['publish'] ?? null) ? $channel['publish'] : [];
+        $urls = array_values(array_filter(
+            (array)($publish['urls'] ?? ($channel['publish_urls'] ?? [])),
+            'is_string'
+        ));
+        $url = trim((string)($publish['url'] ?? ''));
+        if ($url === '' && $urls !== []) {
+            $url = (string)$urls[0];
+        }
+        return [
+            'name' => (string)($channel['name'] ?? ''),
+            'channel_id' => (string)($channel['channel_id'] ?? ''),
+            'description' => (string)($channel['description'] ?? ''),
+            'enabled' => (bool)($channel['enabled'] ?? false),
+            'desired_state' => (string)($channel['desired'] ?? 'off'),
+            'observed_state' => (string)($channel['observed'] ?? 'STOPPED'),
+            'publish' => [
+                'status' => (string)($publish['status'] ?? 'unpublished'),
+                'url' => $url,
+                'urls' => $urls,
+            ],
+            'updated_at' => ApiKey::isoTime($channel['updated_at'] ?? 0),
+        ];
+    }
+
+    /**
+     * @param array<string,mixed> $row
+     */
+    private function channelSummaryMatches(array $row, string $query): bool
+    {
+        $needle = function_exists('mb_strtolower') ? mb_strtolower($query) : strtolower($query);
+        foreach (['name', 'channel_id', 'description'] as $field) {
+            $haystack = (string)($row[$field] ?? '');
+            $haystack = function_exists('mb_strtolower') ? mb_strtolower($haystack) : strtolower($haystack);
+            $pos = function_exists('mb_strpos') ? mb_strpos($haystack, $needle) : strpos($haystack, $needle);
+            if ($pos !== false) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private function isAuthed(): bool

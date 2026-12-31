@@ -215,6 +215,21 @@ CREATE TABLE IF NOT EXISTS host_metrics_samples (
     extra           TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_host_metrics_samples_at ON host_metrics_samples(at);
+
+-- BL-10（2026-12-30）：系统 API Key；只保存 sha256 哈希，明文只在创建/轮换时返回一次。
+CREATE TABLE IF NOT EXISTS api_keys (
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    prefix          TEXT NOT NULL,
+    secret_hash     TEXT NOT NULL,
+    scopes          TEXT NOT NULL DEFAULT 'channels:read',
+    created_at      INTEGER NOT NULL,
+    expires_at      INTEGER,
+    last_used_at    INTEGER,
+    revoked_at      INTEGER,
+    created_by      TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_prefix ON api_keys(prefix);
 SQL);
         $this->ensureTaskColumns($pdo);
         $this->ensureTaskRunColumns($pdo);

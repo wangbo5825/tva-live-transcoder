@@ -122,6 +122,13 @@ final class ControlServer
         $actor = (string)($request['actor'] ?? 'unknown');
         $action = (string)($request['action'] ?? '');
         $payload = is_array($request['payload'] ?? null) ? $request['payload'] : [];
+        // API Key 每次认证只需更新 last_used_at，不逐次写审计（避免审计表按 API 调用量膨胀）。
+        $audit = function (string $result, string $code, string $detail = '') use ($requestId, $actor, $action, $payload): void {
+            if ($action === 'apikey.touch') {
+                return;
+            }
+            $this->store->audit($requestId, $actor, $action, $payload['channel'] ?? null, $result, $code, $detail);
+        };
 
         $duplicate = $this->store->pdo()->prepare('SELECT result, code FROM control_audit WHERE request_id = :id');
         $duplicate->execute([':id' => $requestId]);
@@ -138,23 +145,23 @@ final class ControlServer
 
         try {
             $data = $this->dispatch($action, $payload);
-            $this->store->audit($requestId, $actor, $action, $payload['channel'] ?? null, 'ok', 'ok');
+            $audit('ok', 'ok');
             return ['ok' => true, 'request_id' => $requestId, 'code' => 'ok', 'data' => $data];
         } catch (ConfigException $e) {
             $errors = [];
             foreach ($e->errors as $error) {
                 $errors[] = ['field' => $error->field, 'message' => $error->message];
             }
-            $this->store->audit($requestId, $actor, $action, $payload['channel'] ?? null, 'error', 'config.invalid', $e->getMessage());
+            $audit('error', 'config.invalid', $e->getMessage());
             return ['ok' => false, 'request_id' => $requestId, 'code' => 'config.invalid', 'message' => $e->getMessage(), 'errors' => $errors];
         } catch (PreflightException $e) {
-            $this->store->audit($requestId, $actor, $action, $payload['channel'] ?? null, 'error', 'preflight.failed', $e->getMessage());
+            $audit('error', 'preflight.failed', $e->getMessage());
             return ['ok' => false, 'request_id' => $requestId, 'code' => 'preflight.failed', 'message' => $e->getMessage(), 'data' => $e->results];
         } catch (ControlError $e) {
-            $this->store->audit($requestId, $actor, $action, $payload['channel'] ?? null, 'error', $e->errorCode, $e->getMessage());
+            $audit('error', $e->errorCode, $e->getMessage());
             return ['ok' => false, 'request_id' => $requestId, 'code' => $e->errorCode, 'message' => $e->getMessage(), 'status' => $e->status];
         } catch (\Throwable $e) {
-            $this->store->audit($requestId, $actor, $action, $payload['channel'] ?? null, 'error', 'internal', $e->getMessage());
+            $audit('error', 'internal', $e->getMessage());
             return ['ok' => false, 'request_id' => $requestId, 'code' => 'internal', 'message' => $e->getMessage()];
         }
     }
@@ -197,6 +204,11 @@ final class ControlServer
             'profile.assign' => $this->assignProfile($payload),
             'settings.save' => $this->saveSettings($payload),
             'token.rotate' => $this->rotateToken(),
+            'apikey.create' => $this->createApiKey($payload),
+            'apikey.rotate' => $this->rotateApiKey($payload),
+            'apikey.revoke' => $this->revokeApiKey($payload),
+            'apikey.delete' => $this->deleteApiKey($payload),
+            'apikey.touch' => $this->touchApiKey($payload),
             'publish.save' => $this->savePublish($payload),
             'publish.delete' => $this->deletePublish($payload),
             'publish.test' => $this->testPublish($payload),
@@ -1735,6 +1747,223 @@ final class ControlServer
             throw new ControlError('token.write_failed', '令牌轮换失败，请检查数据目录权限', 500);
         }
         return ['token' => $token, 'source' => 'file', 'note' => '旧令牌已失效，请更新调用方'];
+    }
+
+    /**
+     * 创建 API Key（BL-10，2026-12-30）：只落库哈希/前缀，明文只在本次响应返回一次。
+     * 审计由 handle() 统一记录（不含明文）。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function createApiKey(array $payload): array
+    {
+        $name = trim((string)($payload['name'] ?? ''));
+        if ($name === '') {
+            throw new ControlError('apikey.name_invalid', 'API Key 名称必填', 422);
+        }
+        $nameLength = function_exists('mb_strlen') ? mb_strlen($name) : strlen($name);
+        if ($nameLength > \Streaming\Kernel\ApiKey::MAX_NAME_LENGTH) {
+            throw new ControlError('apikey.name_invalid', 'API Key 名称不能超过 ' . \Streaming\Kernel\ApiKey::MAX_NAME_LENGTH . ' 个字符', 422);
+        }
+        if (preg_match('/[\x00-\x1f\x7f]/', $name) === 1) {
+            throw new ControlError('apikey.name_invalid', 'API Key 名称包含非法控制字符', 422);
+        }
+        $scopes = \Streaming\Kernel\ApiKey::normalizeScopes($payload['scopes'] ?? null);
+        if ($scopes === null) {
+            throw new ControlError('apikey.scope_invalid', '仅支持 scope: ' . implode(', ', \Streaming\Kernel\ApiKey::SCOPES), 422);
+        }
+        $expiry = $this->apiKeyExpiryFromPayload($payload)['expires_at'];
+        $createdBy = trim((string)($payload['created_by'] ?? ''));
+        if (strlen($createdBy) > 120) {
+            $createdBy = substr($createdBy, 0, 120);
+        }
+        $issued = \Streaming\Kernel\ApiKey::issue();
+        // 上限检查与插入放在同一事务内，避免并发创建突破 MAX_KEYS。
+        $row = $this->store->transaction(function () use ($issued, $name, $scopes, $expiry, $createdBy): array {
+            if ($this->store->countActiveApiKeys() >= \Streaming\Kernel\ApiKey::MAX_KEYS) {
+                throw new ControlError(
+                    'apikey.limit',
+                    'API Key 数量已达上限（' . \Streaming\Kernel\ApiKey::MAX_KEYS . ' 个有效 Key）',
+                    422
+                );
+            }
+            return $this->store->createApiKey(
+                $issued['id'],
+                $name,
+                $issued['prefix'],
+                $issued['hash'],
+                $scopes,
+                $expiry,
+                $createdBy
+            );
+        });
+        return [
+            'key' => $issued['key'],
+            'api_key' => \Streaming\Kernel\ApiKey::publicRow($row),
+            'note' => '密钥仅显示一次，请立即复制保存；服务器只保存哈希',
+        ];
+    }
+
+    /**
+     * 轮换 API Key：同一 Key ID 立即换新密钥，旧明文立即失效。
+     * 有效期规则（2026-12-30 收尾）：未显式提供正的 expires_in_days/expires_at 时保留原过期时间，
+     * 不得静默清除或延长；原 Key 已过期时必须显式提供新的有效期，否则 422。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function rotateApiKey(array $payload): array
+    {
+        $id = trim((string)($payload['id'] ?? ''));
+        if (preg_match('/^[a-f0-9]{8}$/', $id) !== 1) {
+            throw new ControlError('apikey.not_found', 'API Key 不存在', 404);
+        }
+        $row = $this->store->getApiKey($id);
+        if ($row === null) {
+            throw new ControlError('apikey.not_found', 'API Key 不存在', 404);
+        }
+        if ((int)($row['revoked_at'] ?? 0) > 0) {
+            throw new ControlError('apikey.revoked', 'API Key 已吊销，无法轮换', 409);
+        }
+        $expiryInfo = $this->apiKeyExpiryFromPayload($payload);
+        if ($expiryInfo['provided']) {
+            $expiry = $expiryInfo['expires_at'];
+        } else {
+            // 保留原有效期：原无过期仍无过期，原有过期时间（含已过期）原样保留。
+            $current = (int)($row['expires_at'] ?? 0);
+            $expiry = $current > 0 ? $current : null;
+            if ($expiry !== null && $expiry <= time()) {
+                throw new ControlError(
+                    'apikey.expiry_invalid',
+                    '已过期 Key 轮换必须提供新的有效期（expires_in_days 或 expires_at）',
+                    422
+                );
+            }
+        }
+        $issued = \Streaming\Kernel\ApiKey::issue($id);
+        // 已过期/非有效 Key 轮换后若变为有效，必须复查有效 Key 上限，防止绕过 MAX_KEYS；
+        // 检查与更新放在同一事务内，避免并发轮换突破上限（2026-12-30 QA）。
+        $ok = $this->store->transaction(function () use ($id, $row, $issued, $expiry): bool {
+            if (\Streaming\Kernel\ApiKey::status($row) !== 'active'
+                && $this->store->countActiveApiKeys() >= \Streaming\Kernel\ApiKey::MAX_KEYS
+            ) {
+                throw new ControlError(
+                    'apikey.limit',
+                    'API Key 数量已达上限（' . \Streaming\Kernel\ApiKey::MAX_KEYS . ' 个有效 Key）',
+                    422
+                );
+            }
+            return $this->store->rotateApiKey($id, $issued['prefix'], $issued['hash'], $expiry, true);
+        });
+        if (!$ok) {
+            throw new ControlError('apikey.not_found', 'API Key 不存在', 404);
+        }
+        return [
+            'key' => $issued['key'],
+            'api_key' => \Streaming\Kernel\ApiKey::publicRow($this->store->getApiKey($id) ?? []),
+            'note' => '旧密钥已立即失效，新密钥仅显示一次，请立即复制保存',
+        ];
+    }
+
+    /**
+     * 吊销 API Key：立即失效，密钥材料保留哈希但不再可用于认证。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function revokeApiKey(array $payload): array
+    {
+        $id = trim((string)($payload['id'] ?? ''));
+        if (preg_match('/^[a-f0-9]{8}$/', $id) !== 1) {
+            throw new ControlError('apikey.not_found', 'API Key 不存在', 404);
+        }
+        $row = $this->store->getApiKey($id);
+        if ($row === null) {
+            throw new ControlError('apikey.not_found', 'API Key 不存在', 404);
+        }
+        $this->store->revokeApiKey($id);
+        return ['api_key' => \Streaming\Kernel\ApiKey::publicRow($this->store->getApiKey($id) ?? [])];
+    }
+
+    /**
+     * 删除 API Key 记录（已吊销或不再需要的 Key）。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function deleteApiKey(array $payload): array
+    {
+        $id = trim((string)($payload['id'] ?? ''));
+        if (preg_match('/^[a-f0-9]{8}$/', $id) !== 1) {
+            throw new ControlError('apikey.not_found', 'API Key 不存在', 404);
+        }
+        if (!$this->store->deleteApiKey($id)) {
+            throw new ControlError('apikey.not_found', 'API Key 不存在', 404);
+        }
+        return ['id' => $id, 'deleted' => true];
+    }
+
+    /**
+     * 记录 API Key 最近使用时间（每次认证成功后由 HTTP 层触发；不写审计，避免按调用量膨胀）。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function touchApiKey(array $payload): array
+    {
+        $id = trim((string)($payload['id'] ?? ''));
+        if (preg_match('/^[a-f0-9]{8}$/', $id) !== 1) {
+            throw new ControlError('apikey.not_found', 'API Key 不存在', 404);
+        }
+        $row = $this->store->getApiKey($id);
+        if ($row === null || (int)($row['revoked_at'] ?? 0) > 0) {
+            throw new ControlError('apikey.not_found', 'API Key 不存在或已吊销', 404);
+        }
+        $this->store->touchApiKeyLastUsed($id);
+        return ['id' => $id];
+    }
+
+    /**
+     * 解析 API Key 有效期：expires_in_days（1..3650）或 expires_at（必须晚于当前时间）。
+     * `provided=false` 表示未显式提供“正的有效期”：创建时为永久，轮换时保留原值；
+     * 显式 `expires_in_days=0`/空视为未提供（轮换不清除原有效期）。
+     *
+     * @param array<string,mixed> $payload
+     * @return array{provided:bool,expires_at:?int}
+     */
+    private function apiKeyExpiryFromPayload(array $payload): array
+    {
+        $now = time();
+        if (array_key_exists('expires_at', $payload) && $payload['expires_at'] !== null && $payload['expires_at'] !== '') {
+            $raw = $payload['expires_at'];
+            if (!is_int($raw) && !(is_string($raw) && ctype_digit($raw))) {
+                throw new ControlError('apikey.expiry_invalid', 'expires_at 必须是 Unix 时间戳（秒）', 422);
+            }
+            $ts = (int)$raw;
+            if ($ts <= $now) {
+                throw new ControlError('apikey.expiry_invalid', '过期时间必须晚于当前时间', 422);
+            }
+            if ($ts > $now + \Streaming\Kernel\ApiKey::MAX_EXPIRY_DAYS * 86400) {
+                throw new ControlError('apikey.expiry_invalid', '过期时间不能超过 ' . \Streaming\Kernel\ApiKey::MAX_EXPIRY_DAYS . ' 天', 422);
+            }
+            return ['provided' => true, 'expires_at' => $ts];
+        }
+        if (array_key_exists('expires_in_days', $payload)) {
+            $raw = $payload['expires_in_days'];
+            if ($raw === null || $raw === '' || $raw === 0 || $raw === '0') {
+                return ['provided' => false, 'expires_at' => null];
+            }
+            if (!is_int($raw) && !(is_string($raw) && ctype_digit($raw))) {
+                throw new ControlError('apikey.expiry_invalid', 'expires_in_days 必须是整数天数', 422);
+            }
+            $days = (int)$raw;
+            if ($days < 1 || $days > \Streaming\Kernel\ApiKey::MAX_EXPIRY_DAYS) {
+                throw new ControlError('apikey.expiry_invalid', '有效期必须在 1 到 ' . \Streaming\Kernel\ApiKey::MAX_EXPIRY_DAYS . ' 天之间', 422);
+            }
+            return ['provided' => true, 'expires_at' => $now + $days * 86400];
+        }
+        return ['provided' => false, 'expires_at' => null];
     }
 
     /**

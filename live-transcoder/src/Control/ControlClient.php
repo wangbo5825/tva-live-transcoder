@@ -13,9 +13,18 @@ final class ControlClient
     public function __construct(private readonly string $listen) {}
 
     /**
+     * @param float $connectTimeout 连接超时（秒）；默认 5s，轻量动作可显式缩短
+     * @param int $readTimeout 读取超时（秒）；默认 30s
      * @return array<string,mixed>
      */
-    public function request(string $action, array $payload = [], string $actor = 'cli', ?string $requestId = null): array
+    public function request(
+        string $action,
+        array $payload = [],
+        string $actor = 'cli',
+        ?string $requestId = null,
+        float $connectTimeout = 5.0,
+        int $readTimeout = 30,
+    ): array
     {
         $request = [
             'request_id' => $requestId ?? ('req_' . bin2hex(random_bytes(8))),
@@ -26,11 +35,11 @@ final class ControlClient
 
         // 连接 5s；读取 30s：publish.apply / publish.save 会做 validate + 重启 frankenphp
         // 并等站点恢复，单次可能 5~10s，不能按普通查询的 3s 超时处理。
-        $socket = @stream_socket_client($this->listen, $errno, $errstr, 5.0);
+        $socket = @stream_socket_client($this->listen, $errno, $errstr, $connectTimeout);
         if (!is_resource($socket)) {
             throw new ControlUnavailable($errstr !== '' ? $errstr : '无法连接 transcoderd');
         }
-        stream_set_timeout($socket, 30);
+        stream_set_timeout($socket, $readTimeout);
         $line = json_encode($request, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n";
         if (@fwrite($socket, $line) === false) {
             fclose($socket);

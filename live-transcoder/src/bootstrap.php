@@ -46,6 +46,8 @@ require_once __DIR__ . '/Kernel/CapabilityIndex.php';
 require_once __DIR__ . '/Kernel/CapabilityProbe.php';
 require_once __DIR__ . '/Kernel/EncoderCatalog.php';
 require_once __DIR__ . '/Kernel/ApiToken.php';
+require_once __DIR__ . '/Kernel/ApiKey.php';
+require_once __DIR__ . '/Kernel/ApiOpenApi.php';
 require_once __DIR__ . '/Kernel/HookRunner.php';
 require_once __DIR__ . '/Kernel/StreamTools.php';
 require_once __DIR__ . '/Kernel/SourceProbe.php';

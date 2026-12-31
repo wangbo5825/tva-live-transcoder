@@ -2047,6 +2047,198 @@
     });
   }
 
+  // 「API 与集成」页标签（BL-10，2026-12-30）：hash #keys（默认）/#docs 切换，无 JS 时两个面板全部可读。
+  if (document.querySelector("[data-api-tab]")) {
+    const apiTabButtons = Array.from(document.querySelectorAll("[data-api-tab]"));
+    const apiTabPanels = Array.from(document.querySelectorAll("[data-api-panel]"));
+    const activateApiTab = (name) => {
+      let target = String(name || "keys");
+      if (!apiTabButtons.some((tab) => tab.dataset.apiTab === target)) {
+        target = "keys";
+      }
+      apiTabButtons.forEach((tab) => {
+        const on = tab.dataset.apiTab === target;
+        tab.classList.toggle("active", on);
+        tab.setAttribute("aria-selected", on ? "true" : "false");
+      });
+      apiTabPanels.forEach((panel) => {
+        panel.hidden = panel.dataset.apiPanel !== target;
+      });
+    };
+    activateApiTab((window.location.hash || "#keys").replace("#", ""));
+    document.addEventListener("click", (event) => {
+      const tab = event.target.closest("[data-api-tab]");
+      if (!tab) return;
+      const name = String(tab.dataset.apiTab || "keys");
+      activateApiTab(name);
+      if (window.location.hash !== "#" + name) {
+        window.location.hash = name;
+      }
+    });
+    window.addEventListener("hashchange", () => {
+      activateApiTab((window.location.hash || "#keys").replace("#", ""));
+    });
+  }
+
+  // 系统 API Key 管理（BL-10，2026-12-30）：创建/轮换只显示一次明文，列表不回显；吊销/删除后刷新。
+  if (document.querySelector('[data-action="api-key-create"]')) {
+    const resultBox = document.getElementById("api-key-result");
+    const showApiKeySecret = (secret, note) => {
+      if (!resultBox || !secret) return;
+      resultBox.innerHTML = "";
+      const label = document.createElement("div");
+      label.className = "inline-note warn";
+      label.textContent = note || "新 API Key 只显示一次，请立即复制保存；刷新页面后不再显示";
+      const wrap = document.createElement("div");
+      wrap.className = "config-actions";
+      const input = document.createElement("input");
+      input.type = "text";
+      input.readOnly = true;
+      input.id = "api-key-secret";
+      input.value = secret;
+      input.style.minWidth = "420px";
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.className = "btn";
+      copy.textContent = "复制";
+      copy.addEventListener("click", () => {
+        input.select();
+        if (navigator.clipboard && window.isSecureContext) {
+          navigator.clipboard.writeText(secret).then(() => toast("已复制", "ok")).catch(() => {});
+        } else {
+          document.execCommand("copy");
+          toast("已复制", "ok");
+        }
+      });
+      const refresh = document.createElement("button");
+      refresh.type = "button";
+      refresh.className = "btn btn-primary";
+      refresh.textContent = "我已保存，刷新列表";
+      refresh.addEventListener("click", () => window.location.reload());
+      wrap.appendChild(input);
+      wrap.appendChild(copy);
+      wrap.appendChild(refresh);
+      resultBox.appendChild(label);
+      resultBox.appendChild(wrap);
+    };
+
+    document.addEventListener("click", async (event) => {
+      const createBtn = event.target.closest('[data-action="api-key-create"]');
+      if (createBtn) {
+        const nameInput = document.getElementById("api-key-name");
+        const name = nameInput ? nameInput.value.trim() : "";
+        if (!name) {
+          toast("请填写 API Key 名称", "error");
+          return;
+        }
+        const scopeSel = document.getElementById("api-key-scope");
+        const expirySel = document.getElementById("api-key-expiry");
+        const scope = scopeSel ? scopeSel.value : "channels:read";
+        const daysRaw = expirySel ? expirySel.value : "";
+        createBtn.disabled = true;
+        try {
+          const payload = {
+            name: name,
+            scopes: [scope],
+            expires_in_days: daysRaw === "" ? 0 : Number(daysRaw),
+          };
+          const { response, data } = await api("/api/v1/system/api-keys", { method: "POST", body: JSON.stringify(payload) });
+          if (!(response.ok && data && data.ok)) {
+            toast((data && data.message) || "创建失败", "error");
+            createBtn.disabled = false;
+            return;
+          }
+          const result = (data.data || {});
+          showApiKeySecret(String(result.key || ""), String(result.note || ""));
+          toast("API Key 已创建，请立即保存明文", "ok");
+          if (nameInput) {
+            nameInput.value = "";
+          }
+        } catch (e) {
+          toast("请求失败：" + e.message, "error");
+        }
+        createBtn.disabled = false;
+        return;
+      }
+
+      const rotateBtn = event.target.closest('[data-action="api-key-rotate"]');
+      if (rotateBtn) {
+        const id = String(rotateBtn.dataset.keyId || "");
+        const name = String(rotateBtn.dataset.keyName || id);
+        if (!id || !window.confirm("轮换后旧 API Key 立即失效，调用方需更新为新的 Key：" + name + "。确认轮换？")) return;
+        // 有效期：留空保留原值；已过期 Key 必须填写新的有效天数（由后端 422 兜底校验）。
+        const daysInput = window.prompt("轮换 " + name + "：输入新的有效期天数（1-3650）；留空保留原有效期（已过期 Key 必须填写）", "");
+        if (daysInput === null) return;
+        const daysText = daysInput.trim();
+        const rotatePayload = {};
+        if (daysText !== "") {
+          if (!/^\d+$/.test(daysText) || Number(daysText) < 1 || Number(daysText) > 3650) {
+            toast("有效期需为 1-3650 的整数天数", "error");
+            return;
+          }
+          rotatePayload.expires_in_days = Number(daysText);
+        }
+        rotateBtn.disabled = true;
+        try {
+          const { response, data } = await api("/api/v1/system/api-keys/" + encodeURIComponent(id) + "/rotate", { method: "POST", body: JSON.stringify(rotatePayload) });
+          if (!(response.ok && data && data.ok)) {
+            toast((data && data.message) || "轮换失败", "error");
+            rotateBtn.disabled = false;
+            return;
+          }
+          const result = (data.data || {});
+          showApiKeySecret(String(result.key || ""), String(result.note || ""));
+          toast("API Key 已轮换，旧 Key 已失效", "ok");
+        } catch (e) {
+          toast("请求失败：" + e.message, "error");
+        }
+        rotateBtn.disabled = false;
+        return;
+      }
+
+      const revokeBtn = event.target.closest('[data-action="api-key-revoke"]');
+      if (revokeBtn) {
+        const id = String(revokeBtn.dataset.keyId || "");
+        const name = String(revokeBtn.dataset.keyName || id);
+        if (!id || !window.confirm("吊销后该 API Key 立即不可用，且不能恢复：" + name + "。确认吊销？")) return;
+        revokeBtn.disabled = true;
+        try {
+          const { response, data } = await api("/api/v1/system/api-keys/" + encodeURIComponent(id) + "/revoke", { method: "POST", body: "{}" });
+          if (response.ok && data && data.ok) {
+            toast("API Key 已吊销", "ok");
+            setTimeout(() => window.location.reload(), 500);
+            return;
+          }
+          toast((data && data.message) || "吊销失败", "error");
+        } catch (e) {
+          toast("请求失败：" + e.message, "error");
+        }
+        revokeBtn.disabled = false;
+        return;
+      }
+
+      const deleteBtn = event.target.closest('[data-action="api-key-delete"]');
+      if (deleteBtn) {
+        const id = String(deleteBtn.dataset.keyId || "");
+        const name = String(deleteBtn.dataset.keyName || id);
+        if (!id || !window.confirm("删除后将移除 API Key 记录（已吊销的 Key 不再出现在列表）：" + name + "。确认删除？")) return;
+        deleteBtn.disabled = true;
+        try {
+          const { response, data } = await api("/api/v1/system/api-keys/" + encodeURIComponent(id), { method: "DELETE" });
+          if (response.ok && data && data.ok) {
+            toast("API Key 已删除", "ok");
+            setTimeout(() => window.location.reload(), 500);
+            return;
+          }
+          toast((data && data.message) || "删除失败", "error");
+        } catch (e) {
+          toast("请求失败：" + e.message, "error");
+        }
+        deleteBtn.disabled = false;
+      }
+    });
+  }
+
   // 转码能力重新检测（T4-19）：刷新探测缓存后重载页面。
   if (document.querySelector('[data-action="refresh-capabilities"]')) {
     document.addEventListener("click", async (event) => {
