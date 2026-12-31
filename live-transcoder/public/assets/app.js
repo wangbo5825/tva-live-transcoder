@@ -3508,3 +3508,185 @@
   }
   startPolling();
 })();
+
+/* ===== 2026-12-31（1.0.4）：频道 HLS 预览播放器 =====
+ * 浏览器原生 HLS 优先；否则懒加载随包本地 hls.js（不引用外部 CDN）。
+ * 不自动播放；加载失败/浏览器不支持给明确原因与重试；页面隐藏时暂停。 */
+(() => {
+  "use strict";
+
+  const hlsScripts = new Map();
+  const hlsInstances = new Map();
+
+  function loadHlsScript(src) {
+    if (window.Hls) {
+      return Promise.resolve(window.Hls);
+    }
+    if (hlsScripts.has(src)) {
+      return hlsScripts.get(src);
+    }
+    const promise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = src;
+      script.async = true;
+      script.dataset.hlsLoader = "1";
+      script.addEventListener("load", () => {
+        if (window.Hls) {
+          resolve(window.Hls);
+        } else {
+          hlsScripts.delete(src);
+          reject(new Error("hls.js 未初始化"));
+        }
+      });
+      script.addEventListener("error", () => {
+        hlsScripts.delete(src);
+        reject(new Error("hls.js 加载失败"));
+      });
+      document.head.appendChild(script);
+    });
+    hlsScripts.set(src, promise);
+    return promise;
+  }
+
+  function setStatus(player, text, isError = false, withRetry = false) {
+    const status = player.querySelector("[data-preview-status]");
+    if (!status) {
+      return;
+    }
+    status.textContent = text;
+    status.classList.toggle("warn", isError);
+    if (!withRetry) {
+      return;
+    }
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "btn btn-sm";
+    retry.textContent = "重试";
+    retry.addEventListener("click", () => {
+      teardown(player);
+      initPlayer(player);
+    });
+    status.appendChild(document.createTextNode(" "));
+    status.appendChild(retry);
+  }
+
+  function teardown(player) {
+    const video = player.querySelector("[data-preview-video]");
+    if (!video) {
+      return;
+    }
+    const hls = hlsInstances.get(video);
+    if (hls) {
+      try {
+        hls.destroy();
+      } catch (e) {
+        /* 忽略释放异常 */
+      }
+      hlsInstances.delete(video);
+    }
+    video.onerror = null;
+    video.removeAttribute("src");
+    try {
+      video.load();
+    } catch (e) {
+      /* 忽略 */
+    }
+    delete video.dataset.previewInit;
+  }
+
+  function initPlayer(player) {
+    const video = player.querySelector("[data-preview-video]");
+    if (!video || video.dataset.previewInit === "1") {
+      return;
+    }
+    const src = video.dataset.src || "";
+    if (!src) {
+      setStatus(player, "暂无可播放的输出");
+      return;
+    }
+    video.dataset.previewInit = "1";
+    setStatus(player, "加载预览…");
+
+    const fail = (message) => {
+      setStatus(player, "预览加载失败：" + message, true, true);
+    };
+    const nativeHls = video.canPlayType("application/vnd.apple.mpegurl") !== ""
+      || video.canPlayType("application/x-mpegURL") !== "";
+    if (nativeHls) {
+      video.src = src;
+      video.onerror = () => fail("无法加载预览流");
+      setStatus(player, "使用浏览器原生 HLS 播放（不自动播放）");
+      return;
+    }
+
+    loadHlsScript(video.dataset.hlsSrc || "/assets/vendor/hls.light.min.js")
+      .then((Hls) => {
+        if (!Hls || typeof Hls.isSupported !== "function" || !Hls.isSupported()) {
+          setStatus(player, "当前浏览器不支持 HLS 播放，请更换浏览器或检查设备解码能力", true, true);
+          return;
+        }
+        const hls = new Hls({ enableWorker: true, lowLatencyMode: false });
+        hlsInstances.set(video, hls);
+        let recovered = false;
+        hls.on(Hls.Events.ERROR, (event, data) => {
+          if (!data || !data.fatal) {
+            return;
+          }
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !recovered) {
+            recovered = true;
+            setStatus(player, "预览加载失败：网络错误，正在重试…", true);
+            hls.startLoad();
+            return;
+          }
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recovered) {
+            recovered = true;
+            setStatus(player, "预览加载失败：媒体错误，正在恢复…", true);
+            hls.recoverMediaError();
+            return;
+          }
+          fail(data.details || data.type || "未知错误");
+        });
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          setStatus(player, "预览已就绪（不自动播放）");
+        });
+        hls.loadSource(src);
+        hls.attachMedia(video);
+      })
+      .catch((error) => {
+        fail((error && error.message) || "hls.js 加载失败");
+      });
+  }
+
+  function initAll() {
+    document.querySelectorAll("[data-preview-player]").forEach(initPlayer);
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      document.querySelectorAll("[data-preview-video]").forEach((video) => {
+        try {
+          video.pause();
+        } catch (e) {
+          /* 忽略 */
+        }
+      });
+    }
+  });
+
+  window.addEventListener("pagehide", () => {
+    hlsInstances.forEach((hls) => {
+      try {
+        hls.destroy();
+      } catch (e) {
+        /* 忽略 */
+      }
+    });
+    hlsInstances.clear();
+  });
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initAll);
+  } else {
+    initAll();
+  }
+})();

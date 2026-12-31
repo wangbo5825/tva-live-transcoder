@@ -665,6 +665,23 @@ final class HttpKernel
             return;
         }
 
+        // 2026-12-31（1.0.4）：管理面只读预览流/预览图代理。
+        // 仅管理员会话 Cookie（同源 <video>/<img> 自动携带）；兼容令牌与 API Key 不开放。
+        if (preg_match('#^/api/v1/channels/([^/]+)/preview/(.+)$#', $path, $m) === 1) {
+            if (!in_array($method, ['GET', 'HEAD'], true)) {
+                throw new HttpError(405, '请使用 GET');
+            }
+            $this->handlePreviewFile($this->safeName(rawurldecode($m[1])), rawurldecode($m[2]), $principal);
+            return;
+        }
+        if (preg_match('#^/api/v1/channels/([^/]+)/preview-image/([^/]+)$#', $path, $m) === 1) {
+            if (!in_array($method, ['GET', 'HEAD'], true)) {
+                throw new HttpError(405, '请使用 GET');
+            }
+            $this->handlePreviewImage($this->safeName(rawurldecode($m[1])), rawurldecode($m[2]), $principal);
+            return;
+        }
+
         if ($method === 'GET' && $path === '/api/v1/metrics') {
             $this->json(['ok' => true, 'data' => $this->metricsPayload()]);
             return;
@@ -4249,20 +4266,146 @@ final class HttpKernel
     }
 
     /**
-     * 预览图列表：读取媒体目录下的 preview 文件（若存在）。
+     * 频道配置数据（tvlist 原文）；解析失败返回空数组（只读展示不抛异常）。
+     *
+     * @param array<string,mixed>|null $info
+     * @return array<string,mixed>
+     */
+    private function channelConfigData(string $name, ?array $info = null): array
+    {
+        $info ??= $this->configInfo($name);
+        $raw = (string)($info['raw'] ?? '');
+        if ($raw === '') {
+            return [];
+        }
+        try {
+            return (new \Streaming\Kernel\ConfigLoader())->loadString($raw, $name)->data ?? [];
+        } catch (\Throwable $e) {
+            return [];
+        }
+    }
+
+    /**
+     * 2026-12-31（1.0.4）：解析频道预览 HLS 输出目录与入口。
+     * 优先主任务行的 output_target（含默认/内存盘/服务访问解析后的真实目录），
+     * 其次配置内第一个 HLS 输出 path；entry 优先 playlist.m3u8，旧目录回落 master.m3u8。
+     *
+     * @param array<string,mixed>|null $info
+     * @return array{dir:string,entry:string}
+     */
+    private function previewStreamFor(string $name, ?array $info = null): array
+    {
+        $info ??= $this->configInfo($name);
+        $configData = $this->channelConfigData($name, $info);
+        $tasks = $this->store->listTasks($name);
+        $main = null;
+        foreach ($tasks as $task) {
+            if ((string)($task['role'] ?? '') === 'main') {
+                $main = $task;
+                break;
+            }
+        }
+        if ($main === null && $tasks !== []) {
+            $main = $tasks[0];
+        }
+        $dir = '';
+        if ($main !== null) {
+            $resolved = \Streaming\Kernel\StreamSummary::outputDir($configData, $main);
+            if (strtolower((string)($resolved['kind'] ?? '')) === 'hls') {
+                $dir = rtrim((string)($resolved['dir'] ?? ''), '/\\');
+            }
+        }
+        if ($dir === '') {
+            foreach ((array)($configData['outputs'] ?? []) as $output) {
+                if (is_array($output) && strtolower((string)($output['type'] ?? '')) === 'hls') {
+                    $path = trim((string)($output['path'] ?? ''));
+                    if ($path !== '') {
+                        $dir = rtrim($path, '/\\');
+                        break;
+                    }
+                }
+            }
+        }
+        $entry = '';
+        if ($dir !== '') {
+            if (is_file($dir . '/playlist.m3u8')) {
+                $entry = 'playlist.m3u8';
+            } elseif (is_file($dir . '/master.m3u8')) {
+                $entry = 'master.m3u8';
+            }
+        }
+        return ['dir' => $dir, 'entry' => $entry];
+    }
+
+    /**
+     * 预览图目录解析：优先显式 preview.path；否则内存盘输出 <media>/preview/<channel_id>；
+     * 否则 HLS 输出目录下 preview/；兼容旧 <media>/<name>/preview 只读回落。
+     *
+     * @param array<string,mixed>|null $info
+     */
+    private function previewImageDirFor(string $name, ?array $info = null): string
+    {
+        $info ??= $this->configInfo($name);
+        $configData = $this->channelConfigData($name, $info);
+        $explicit = trim((string)($configData['preview']['path'] ?? ''));
+        if ($explicit !== '' && preg_match('#^(/|[A-Za-z]:[\\\\/])#', $explicit) === 1
+            && preg_match('#(^|[\\\\/])\.\.([\\\\/]|$)#', $explicit) !== 1) {
+            return rtrim($explicit, '/\\');
+        }
+        $mediaRoot = rtrim((string)($this->config['paths']['media'] ?? ''), '/\\');
+        $channelId = $this->channelIdForName($name);
+        $hasMemory = strtolower((string)($configData['storage']['type'] ?? 'disk')) === 'tmpfs';
+        foreach ((array)($configData['outputs'] ?? []) as $output) {
+            if (is_array($output) && strtolower((string)($output['storage']['mode'] ?? '')) === 'memory') {
+                $hasMemory = true;
+                break;
+            }
+        }
+        $candidates = [];
+        if ($hasMemory && $mediaRoot !== '' && $channelId !== '') {
+            $candidates[] = $mediaRoot . '/preview/' . $channelId;
+        }
+        $stream = $this->previewStreamFor($name, $info);
+        if ($stream['dir'] !== '') {
+            $candidates[] = rtrim($stream['dir'], '/\\') . '/preview';
+        }
+        if ($mediaRoot !== '' && $name !== '') {
+            $candidates[] = $mediaRoot . '/' . $name . '/preview';
+        }
+        foreach (array_values(array_unique($candidates)) as $candidate) {
+            if (is_dir($candidate)) {
+                return $candidate;
+            }
+        }
+        return '';
+    }
+
+    /**
+     * 预览图列表：按实际预览目录读取图片；URL 走管理面只读图片代理。
      *
      * @return list<array<string,mixed>>
      */
     private function previewsPayload(string $name): array
     {
-        $dir = rtrim((string)($this->config['paths']['media'] ?? ''), '/\\') . '/' . $name . '/preview';
+        $dir = $this->previewImageDirFor($name);
+        if ($dir === '' || !is_dir($dir)) {
+            return [];
+        }
+        $root = realpath($dir);
         $previews = [];
-        foreach (glob($dir . '/*.{jpg,jpeg,png}', GLOB_BRACE) ?: [] as $file) {
+        foreach (glob($dir . '/*.{jpg,jpeg,png,webp,JPG,JPEG,PNG,WEBP}', GLOB_BRACE) ?: [] as $file) {
+            $real = realpath($file);
+            if ($root === false || $real === false || !is_file($real)
+                || !str_starts_with($real, $root . DIRECTORY_SEPARATOR)) {
+                continue;
+            }
+            $base = basename($file);
             $previews[] = [
-                'name' => basename($file),
+                'name' => $base,
                 'path' => $file,
-                'size' => (int)@filesize($file),
-                'at' => (int)@filemtime($file),
+                'url' => '/admin/api/v1/channels/' . rawurlencode($name) . '/preview-image/' . rawurlencode($base),
+                'size' => (int)@filesize($real),
+                'at' => (int)@filemtime($real),
             ];
         }
         usort($previews, static fn (array $a, array $b): int => $b['at'] <=> $a['at']);
@@ -4270,55 +4413,182 @@ final class HttpKernel
     }
 
     /**
-     * 播放摘要：从 HLS 输出目录读取 playlist.m3u8 的真实信息（旧目录回落 master.m3u8）。
+     * 播放摘要：从 HLS 输出目录读取 playlist.m3u8（旧目录回落 master.m3u8）的真实信息。
      *
      * @return array<string,mixed>
      */
     private function playlistPayload(string $name): array
     {
         $info = $this->configInfo($name);
-        foreach ($info['outputs'] as $output) {
-            if (!is_array($output) || strtolower((string)($output['type'] ?? '')) !== 'hls') {
-                continue;
-            }
-            $dir = (string)($output['path'] ?? '');
-            if ($dir === '') {
-                continue;
-            }
-            $playlistPath = rtrim($dir, '/\\') . '/playlist.m3u8';
-            if (!is_file($playlistPath)) {
-                // 兼容旧目录：改名前的输出只有 master.m3u8。
-                $playlistPath = rtrim($dir, '/\\') . '/master.m3u8';
-            }
-            if (!is_file($playlistPath)) {
-                return ['available' => false, 'path' => $dir, 'reason' => 'playlist 尚未生成'];
-            }
-            $lines = file($playlistPath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
-            $mediaSequence = null;
-            $endList = false;
-            $variants = 0;
-            foreach ($lines as $line) {
-                if (preg_match('/#EXT-X-MEDIA-SEQUENCE:(\d+)/', $line, $m) === 1) {
-                    $mediaSequence = (int)$m[1];
-                }
-                if (str_contains($line, '#EXT-X-ENDLIST')) {
-                    $endList = true;
-                }
-                if (str_starts_with($line, '#EXT-X-STREAM-INF')) {
-                    $variants++;
-                }
-            }
-            return [
-                'available' => true,
-                'path' => $dir,
-                'master' => $playlistPath,
-                'media_sequence' => $mediaSequence,
-                'endlist' => $endList,
-                'variants' => $variants,
-                'updated_at' => (int)@filemtime($playlistPath),
-            ];
+        $stream = $this->previewStreamFor($name, $info);
+        $dir = $stream['dir'];
+        if ($dir === '' || !is_dir($dir)) {
+            return ['available' => false, 'path' => $dir, 'reason' => '该频道没有 HLS 输出'];
         }
-        return ['available' => false, 'path' => '', 'reason' => '该频道没有 HLS 输出'];
+        $entry = $stream['entry'];
+        if ($entry === '') {
+            return ['available' => false, 'path' => $dir, 'reason' => 'playlist 尚未生成'];
+        }
+        $playlistPath = rtrim($dir, '/\\') . '/' . $entry;
+        $lines = file($playlistPath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+        $mediaSequence = null;
+        $endList = false;
+        $variants = 0;
+        foreach ($lines as $line) {
+            if (preg_match('/#EXT-X-MEDIA-SEQUENCE:(\d+)/', $line, $m) === 1) {
+                $mediaSequence = (int)$m[1];
+            }
+            if (str_contains($line, '#EXT-X-ENDLIST')) {
+                $endList = true;
+            }
+            if (str_starts_with($line, '#EXT-X-STREAM-INF')) {
+                $variants++;
+            }
+        }
+        return [
+            'available' => true,
+            'path' => $dir,
+            'entry' => $entry,
+            'master' => $playlistPath,
+            'media_sequence' => $mediaSequence,
+            'endlist' => $endList,
+            'variants' => $variants,
+            'updated_at' => (int)@filemtime($playlistPath),
+        ];
+    }
+
+    /**
+     * 预览相对路径校验：允许 1–4 层安全子目录（ABR 的 rendition_x.m3u8 / rendition_x/seg.ts），
+     * 拒绝空段、.、..、反斜杠、控制字符与非常规字符。
+     */
+    private function normalizePreviewRel(string $rel): ?string
+    {
+        if ($rel === '' || strlen($rel) > 255 || str_contains($rel, "\0") || str_contains($rel, '\\')) {
+            return null;
+        }
+        $parts = explode('/', $rel);
+        if (count($parts) > 4) {
+            return null;
+        }
+        foreach ($parts as $part) {
+            if ($part === '' || $part === '.' || $part === '..') {
+                return null;
+            }
+            if (preg_match('/^[A-Za-z0-9._-]+$/', $part) !== 1) {
+                return null;
+            }
+        }
+        return implode('/', $parts);
+    }
+
+    /**
+     * 2026-12-31（1.0.4）：管理面只读预览流代理。
+     * 从频道 HLS 输出目录读取 playlist/master/变体/切片/init；仅管理员会话；只读、no-store。
+     */
+    private function handlePreviewFile(string $name, string $rel, string $principal): void
+    {
+        if ($principal !== 'session') {
+            $this->json(['ok' => false, 'code' => 'forbidden', 'message' => '预览仅对已登录管理员开放'], 403);
+            return;
+        }
+        $info = $this->configInfo($name);
+        if (!$info['exists'] && $this->store->getChannel($name) === null) {
+            throw new HttpError(404, "频道不存在: {$name}");
+        }
+        $safeRel = $this->normalizePreviewRel($rel);
+        if ($safeRel === null) {
+            throw new HttpError(403, '预览路径不合法');
+        }
+        $ext = strtolower(pathinfo($safeRel, PATHINFO_EXTENSION));
+        $mimes = [
+            'm3u8' => 'application/vnd.apple.mpegurl',
+            'ts' => 'video/mp2t',
+            'm4s' => 'video/iso.segment',
+            'mp4' => 'video/mp4',
+            'aac' => 'audio/aac',
+        ];
+        if (!isset($mimes[$ext])) {
+            throw new HttpError(403, '不支持预览该文件类型');
+        }
+        $stream = $this->previewStreamFor($name, $info);
+        $dir = $stream['dir'];
+        if ($dir === '' || !is_dir($dir)) {
+            throw new HttpError(404, '暂无可播放的输出');
+        }
+        $root = realpath($dir);
+        $file = realpath($dir . '/' . $safeRel);
+        if ($root === false || $file === false || !is_file($file)) {
+            throw new HttpError(404, '预览文件不存在');
+        }
+        if ($file !== $root && !str_starts_with($file, $root . DIRECTORY_SEPARATOR)) {
+            throw new HttpError(403, '预览路径越界');
+        }
+        $this->streamPreviewFile($file, $mimes[$ext]);
+    }
+
+    /**
+     * 2026-12-31（1.0.4）：管理面只读预览图代理（仅管理员会话；jpg/jpeg/png；单 basename）。
+     */
+    private function handlePreviewImage(string $name, string $file, string $principal): void
+    {
+        if ($principal !== 'session') {
+            $this->json(['ok' => false, 'code' => 'forbidden', 'message' => '预览仅对已登录管理员开放'], 403);
+            return;
+        }
+        $info = $this->configInfo($name);
+        if (!$info['exists'] && $this->store->getChannel($name) === null) {
+            throw new HttpError(404, "频道不存在: {$name}");
+        }
+        if (preg_match('/^[A-Za-z0-9._-]+$/', $file) !== 1 || $file === '.' || $file === '..') {
+            throw new HttpError(403, '预览图路径不合法');
+        }
+        $ext = strtolower(pathinfo($file, PATHINFO_EXTENSION));
+        $mimes = ['jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'png' => 'image/png', 'webp' => 'image/webp'];
+        if (!isset($mimes[$ext])) {
+            throw new HttpError(403, '不支持预览该图片类型');
+        }
+        $dir = $this->previewImageDirFor($name, $info);
+        if ($dir === '' || !is_dir($dir)) {
+            throw new HttpError(404, '暂无预览图');
+        }
+        $root = realpath($dir);
+        $real = realpath($dir . '/' . $file);
+        if ($root === false || $real === false || !is_file($real)) {
+            throw new HttpError(404, '预览图不存在');
+        }
+        if (!str_starts_with($real, $root . DIRECTORY_SEPARATOR)) {
+            throw new HttpError(403, '预览图路径越界');
+        }
+        $this->streamPreviewFile($real, $mimes[$ext]);
+    }
+
+    /**
+     * 只读流式输出预览文件（分块读取，避免整文件进内存）；HEAD 只发头。
+     */
+    private function streamPreviewFile(string $file, string $mime): void
+    {
+        $size = (int)@filesize($file);
+        header('Content-Type: ' . $mime);
+        if ($size >= 0) {
+            header('Content-Length: ' . $size);
+        }
+        header('Cache-Control: no-store');
+        header('X-Content-Type-Options: nosniff');
+        if (strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'HEAD') {
+            return;
+        }
+        $handle = @fopen($file, 'rb');
+        if ($handle === false) {
+            throw new HttpError(404, '预览文件不可用');
+        }
+        while (!feof($handle)) {
+            $chunk = fread($handle, 65536);
+            if ($chunk === false) {
+                break;
+            }
+            echo $chunk;
+        }
+        fclose($handle);
     }
 
     private function decodeQuality(?array $row): ?array

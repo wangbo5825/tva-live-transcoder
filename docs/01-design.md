@@ -867,6 +867,8 @@ summary: outputs=5, encodeUnits=3, merged=2
 
 ### 2.7.10 预览图输出
 
+> **2026-12-31 用户要求（预览修复；已实现（代码+单测）；QA 复测通过（1405 passed / 11 failed 环境/时序项；预览断言 24 条 PASS）；发布包已构建校验；待提交/tag、部署与真实站点验证）**：预览成为基本功能，简单模式频道详情提供「预览」卡片，高级「预览」tab 使用真实播放器；预览图/预览流经管理面只读代理读取，目录解析与安全边界见 §6.2.4（03 §5.4.4、04 §3.19）。
+
 预览图是独立输出，不参与转码单元合并，用于看板、巡检和第三方预览。
 
 | 字段 | 默认 | 说明 |
@@ -2014,6 +2016,8 @@ transcoderd run [--interval=1000]
 | GET/POST | `/api/v1/system/api-keys` | **2026-12-30 BL-10（已实现（代码+单测）；QA 复测通过（1384 passed / 7 failed 已知环境项）；待部署验证）**：列出/创建 API Key；仅管理员会话 + CSRF；创建明文仅返回一次（见 §6.2.2） |
 | POST | `/api/v1/system/api-keys/{id}/rotate\|revoke` | **2026-12-30 BL-10（已实现（代码+单测）；QA 复测通过（1384 passed / 7 failed 已知环境项）；待部署验证）**：轮换（旧立即失效）或吊销；仅管理员会话 + CSRF |
 | DELETE | `/api/v1/system/api-keys/{id}` | **2026-12-30 BL-10（已实现（代码+单测）；QA 复测通过（1384 passed / 7 failed 已知环境项）；待部署验证）**：删除 Key 记录（仅管理员会话 + CSRF；管理页 1.0.3 默认仅对已吊销/已过期记录暴露，需二次确认） |
+| GET/HEAD | `/api/v1/channels/{name}/preview/{file}` | **2026-12-31 用户要求（已实现（代码+单测）；QA 复测通过（1405 passed / 11 failed 环境/时序项；预览断言 24 条 PASS）；发布包已构建校验；待提交/tag、部署与真实站点验证）**：管理面只读预览流代理（playlist/master/variant/切片/init；管理员会话+管理 ACL；未登录 401、兼容令牌/API Key 403；见 §6.2.4） |
+| GET/HEAD | `/api/v1/channels/{name}/preview-image/{file}` | **2026-12-31 用户要求（已实现（代码+单测）；QA 复测通过（1405 passed / 11 failed 环境/时序项；预览断言 24 条 PASS）；发布包已构建校验；待提交/tag、部署与真实站点验证）**：管理面只读预览图代理（jpg/jpeg/png/webp；管理员会话+管理 ACL；未登录 401、兼容令牌/API Key 403；见 §6.2.4） |
 | GET | `/api/v1/channels/{name}/service-summary` | **已发布（0.7.0），`a245f77`（T4-90）**：详情基本视图汇总（状态、切片情况、缓存大小、更新情况） |
 | GET | `/api/v1/channels/{name}/update-history?limit=&since=&kind=` | **已发布（0.7.0），`a245f77`（T4-90）**：更新历史记录分页/筛选（保留 24h/500 条） |
 
@@ -2078,6 +2082,20 @@ transcoderd run [--interval=1000]
 - **OpenAPI 3 JSON（公开只读）**：`GET /admin/api/v1/openapi.json`（旧 `/api/v1/openapi.json` 兼容），OpenAPI `3.0.3`；描述稳定对外契约：`/channels`、`/health`、`/openapi.json` 自身；`servers` 使用相对路径 `/admin/api/v1` 与 `/api/v1`；仅含接口元数据，不含密钥/真实域名/内部管理台完整响应字段。**无需登录/凭据即可读取**（公开只读；配合文档页与外部工具导入）；不返回任何密钥或部署敏感信息。**安全方案与响应契约（QA 修正）**：`securitySchemes` 同时声明 `bearerAuth`（Bearer）与 `X-API-Token`（apiKey in header），并说明管理员 Cookie 会话可调用全部 API（写操作需 CSRF）；`/channels` 响应 schema 明确为 **summary 稳定契约**，兼容令牌/管理员会话不带 `view` 时返回旧完整响应的兼容规则写在描述中、不混入 summary schema；`state`/`observed_state` enum 含 `PENDING`。文档页提供该地址的复制/打开入口。
 - **版本与弃用**：`/admin/api/v1` 作为 v1 稳定接口；新增字段/端点保持向后兼容；删除字段、改类型、改语义需升 API 版本或提供过渡期，并在文档页与 CHANGELOG/发布说明中提前说明；旧 `/api/v1` 兼容别名与 `/admin/api/v1` 同语义，不单独扩展新能力。
 - **一致性**：文档页/OpenAPI 与实际路由、参数、字段、错误码保持一致；契约测试与真实请求验收覆盖；文档首批中文，英文与其他语言随 BL-09 后续。错误码与字段若实现阶段微调，必须同步更新文档页、OpenAPI 与 01/04 设计记录，保持稳定。
+
+#### 6.2.4 预览流与预览图只读代理（2026-12-31 用户要求；已实现（代码+单测）；QA 复测通过（1405 passed / 11 failed 环境/时序项；预览断言 24 条 PASS）；发布包已构建校验；待提交/tag、部署与真实站点验证）
+
+- **目的**：让管理台频道详情可实际播放 HLS 预览、显示真实预览图；修复 `View::detailPreview()` 仅有 `▶` 占位与文件路径、`serviceBasicView()` 无预览、前端无 `<video>`/HLS 播放器，以及 `previewsPayload()` 读 `<media>/<name>/preview` 与实际目录不一致的问题（设计说明见 03 §5.4.4、04 §3.19）。
+- **接口（路径省略 `/admin` 前缀；旧 `/api/v1` 兼容）**：
+  - `GET /api/v1/channels/{name}/preview/{file}`：读取该频道 HLS 输出目录中的 `playlist.m3u8`/`master.m3u8`/variant `.m3u8`/切片 `.ts`/`.m4s`/`init.mp4` 等预览所需文件。
+  - `GET/HEAD /api/v1/channels/{name}/preview-image/{file}`：读取该频道预览目录下的 `jpg/jpeg/png/webp` 图片。
+- **文件与路径校验**：`{file}` 仅允许安全相对路径：单 basename 或 1–4 层安全子目录（每段 `[A-Za-z0-9._-]+`，禁止 `\`、`.`、`..`、空段、空名、控制字符；ABR 的 `rendition_0.m3u8` 与 `rendition_0/seg_*.ts` 需可在同一预览路径下播放）；仅允许白名单扩展名（预览流：`.m3u8`、`.ts`、`.m4s`、`.mp4`、`.aac` 等实现支持的 HLS 类型；预览图：`.jpg`、`.jpeg`、`.png`、`.webp`）；解析后的真实路径必须位于该频道的 HLS 输出目录（含其允许的 variant/init 子目录）或解析出的预览目录内，拒绝符号链接/`..` 越界；不提供目录列表、不读取其它频道或任意主机路径。校验失败返回 403/404（不泄露绝对路径）；实现按允许类型/路径校验保持一致并在文档/测试中覆盖。
+- **认证/权限**：仅管理员会话 Cookie（同源 `<video>`/`<img>` 自动携带）；**未登录 401，兼容令牌与 API Key 403**，不向 API Key/兼容令牌开放；受管理访问控制（`publish.access.admin`）与 18100（HTTP）/18443（HTTPS）两管理端口约束；不能绕过 ACL。仅 GET/HEAD，只读，不写文件、不启动/停止任务、不修改发布/访问策略；不要求频道已发布，`publish.policy=none`/未发布频道管理员仍可预览且不改变公开状态；预览访问与对外发布 URL 相互独立。
+- **预览目录解析（修复）**：按实际生成位置读取——优先显式 `preview.path`；否则内存盘输出频道使用 `<paths.media>/preview/<channel_id>`；否则使用该频道 HLS 输出目录下的 `preview/`；旧 `<paths.media>/<name>/preview` 若存在可作为只读回落。必须使用最终 `channel_id` 而非仅频道名；不得读取其它频道目录。预览图保留/清理沿用既有 `preview.retention`，不改变生成逻辑。**预览流目录解析**：优先主任务行已解析的 `output_target`（覆盖默认/内存盘/服务访问解析后的实际目录），其次配置内第一个 HLS 输出 `path`；入口优先 `playlist.m3u8`，ABR/旧目录回落 `master.m3u8`（`previewStreamFor` 已修复）。
+- **响应与缓存**：返回对应媒体类型（`m3u8` 为 HLS 播放列表 MIME；`ts/m4s/mp4/aac` 为对应视频/音频 MIME；图片为 `image/jpeg|png|webp`）；`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`Content-Length`，大文件按流式/分块读取，HEAD 只发头，避免整文件载入内存；**未实现 `Range`/206（仅完整文件流式），Safari fMP4 Range 未验证**；`streamPreviewFile` 未调用 `session_write_close()`，传输期间持会话锁（单管理员影响有限，后续优化）；错误响应不缓存；失败返回中性错误，不包含 Cookie/密钥/绝对路径。
+- **安全/兼容**：预览接口只读并纳入现有管理鉴权、CSRF（写操作无关）与访问控制；不在 URL 中携带密钥；不改变频道配置、发布入口、流/管理 ACL 与任务状态；不影响主转码、清理与状态采集；不新增外部可见端口或 CDN 依赖；页面不显示物理路径，但 `previewsPayload()` 管理 API 响应仍含绝对 `path` 字段（仅管理员会话/兼容令牌可见，页面不展示；后续可移除）；ABR 目录若同时残留旧 `playlist.m3u8` 与新 `master.m3u8`，当前优先 `playlist.m3u8`（正常仅一个入口时无影响，真实 ABR 待验收）。
+- **前端依赖（已实现）**：浏览器原生 HLS 支持时直接 `<video>` 播放；否则懒加载随包本地 `hls.js` **1.5.17**（`public/assets/vendor/hls.light.min.js`，296,474 字节；`public/assets/vendor/hls.LICENSE`，Apache-2.0；归属已写入 `NOTICE`；不引用外部 CDN）；无原生 HLS 且 hls.js 不可用/加载失败时显示明确提示；不自动播放；频道停止/未运行显示实际状态提示、已有可读切片仍可播放；不支持 DRM/加密流；真实浏览器（Chrome/Firefox hls.js、Safari 原生 HLS）与 18100/18443 真实站点待验收。详见 03 §5.4.4。
+
 
 **API 实现状态（以 `src/Http/HttpKernel.php::handleApi()` 为准，2026-12-07 复核）**：
 

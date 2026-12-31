@@ -14,6 +14,13 @@ their own licenses, including but not limited to:
   - Caddy (https://caddyserver.com) — Apache License 2.0
   - SQLite (https://sqlite.org) — public domain
 
+The product also redistributes the following client-side library in
+public/assets/vendor/ (see public/assets/vendor/hls.LICENSE for the full
+license text):
+
+  - hls.js 1.5.17 (https://github.com/video-dev/hls.js) — Apache License 2.0
+    Copyright (c) 2017 Dailymotion
+
 Refer to each project for its exact license terms. This repository does not
 redistribute those programs; installations obtain them separately.
 

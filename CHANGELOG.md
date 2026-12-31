@@ -4,6 +4,38 @@ All notable changes to TVATA Live Transcoder are documented here.
 Version status, verification results and known limitations live in this file and in
 release notes — not in the README.
 
+## [1.0.4] — 2026-12-31
+
+> 状态：**实现完成（代码+单测）；QA 复测通过（1405 passed / 11 failed，环境/时序项；1.0.4 预览断言 24 条 PASS）；发布包已构建校验；待提交/tag/部署验收**。本版本修复频道预览：预览成为基本功能，简单模式详情可直接播放，高级模式预览不再只有占位与路径，预览图显示真实缩略图。
+
+**发布包**：`live-transcoder-1.0.4-linux-x86_64.tar.gz`，**576,492 字节**，**151 条目 / 129 文件 / 22 目录**，sha256 `fe7922b5f14ecff0f3a88491971e2e31dd2d1abe12358f430049910b00b8d50f`；`VERSION=1.0.4`，`MANIFEST`：`version: 1.0.4`、`edition: standard`、`port: 18100`、`https_port: 18443`、`health_path: /api/v1/health`、`files: 127`（实际 129 文件，差 2 为计数后写入的 `MANIFEST`/`INSTALL.md`）；包内含 `public/assets/vendor/hls.light.min.js`（296,474 字节）+ `hls.LICENSE`（1,338 字节），`NOTICE` 含归属；111 文件 0644、18 脚本 0755、22 目录 0755、无 0600；无 tests/var/plugins/.git/密钥/日志/sqlite/pem/`publish.json`/AGENTS；已上传目标机 `/home/stream/tva2026/releases/1.0.4/`，`sha256sum -c` 通过；未部署、未提交。
+**测试口径**：开发自测（完整仓库临时副本，frampp PHP 8.5.9；PHP_BINARY shim；`/dev/shm` 写入 try/catch）**1409 passed / 7 failed**；QA 临时副本复测 **1405 passed / 11 failed**（总断言 1416），多出的 4 项为 t303 时序波动。11 项失败均为已知环境/时序项：t303 4、plugin remove/failed installs 2、w74 history 2、w77 `/dev/shm` prepare 2 + `/dev/shm` 写入异常 1（该异常后其余用例未执行），与本次预览改动无关；**1.0.4 预览断言 24 条全部 PASS**（简单/高级预览 HTML、空态、ABR 入口、停止/策略 none 预览、流/图片路由 401/403、路径遍历与符号链接越界拒绝、扩展名、Content-Type、`no-store`、嵌套切片、目录解析、webp、hls.js 资源与许可、JS 接线等）；`node --check public/assets/app.js`、`git diff --check`、改动 PHP `TOKEN_PARSE` 通过。
+
+### Added / 新增
+
+- **简单模式详情「预览」卡片（2026-12-31 用户要求；已实现，代码+单测）**：频道详情在「状态与操作」之后新增「预览」卡片（第 2 张，首屏可见；原切片/缓存/更新/历史顺延）；含真实 HLS 视频播放器与最近 6 张预览图缩略图（时间/大小），不再只藏在「高级信息」；无 playlist/无图给明确空态。
+- **真实 HLS 预览播放器（简单模式与高级模式「预览」tab 共用）**：浏览器原生 HLS 支持时直接 `<video>`；否则懒加载随包本地 `hls.js`（**1.5.17**，`public/assets/vendor/hls.light.min.js` 296,474 字节 + `public/assets/vendor/hls.LICENSE`，Apache-2.0，归属已写入 `NOTICE`；不引用外部 CDN）；不自动播放；无 playlist/加载失败/浏览器不支持均显示明确原因与重试，不伪造可播放；页面隐藏时暂停预览；**频道停止/未运行显示实际状态提示，已有可读切片仍可播放**；**`publish.policy=none` 或未发布时管理员仍可预览且不改变公开状态/发布策略**；高级「预览」tab 保留 HLS 摘要（master/playlist、MEDIA-SEQUENCE、ENDLIST、档位、状态）与输出信息，并显示最多 12 张预览图。
+- **管理面预览只读代理**：`GET/HEAD /admin/api/v1/channels/{name}/preview/{file}`（旧 `/api/v1` 兼容）读取该频道 HLS 输出目录中的 playlist/master/variant/切片/`init.mp4` 等；`GET /admin/api/v1/channels/{name}/preview-image/{file}` 读取预览图（**jpg/jpeg/png/webp**）；**仅管理员会话 Cookie**（未登录 401，兼容令牌与 API Key 403），受管理访问控制与 18100/18443 两管理端口约束；`{file}` 为安全相对路径（单 basename 或 1–4 层安全子目录，支持 ABR 的 `rendition_x.m3u8` 与 `rendition_x/seg_*.ts`），扩展名白名单（流：`m3u8/ts/m4s/mp4/aac`；图片：`jpg/jpeg/png/webp`）、真实路径边界校验、拒绝符号链接越界、不列目录/不跨频道；只读、`no-store`、`X-Content-Type-Options: nosniff`、正确 Content-Type、`Content-Length` 流式输出，不写文件、不改任务/发布/访问策略，不要求频道已发布。
+- **预览图目录解析修复**：优先显式 `preview.path`；否则内存盘输出 `<paths.media>/preview/<channel_id>`；否则该频道 HLS 输出目录下 `preview/`；兼容旧 `<paths.media>/<name>/preview` 只读回落；使用最终 `channel_id`，不读其它频道目录；`previews` API 返回管理面图片代理 URL，UI 显示真实缩略图与时间/大小（支持 webp）。
+- **预览 HLS 输出目录解析**：优先主任务行已解析的 `output_target`（覆盖默认/内存盘/服务访问解析后的真实目录），其次配置内第一个 HLS 输出 `path`；入口优先 `playlist.m3u8`，ABR/旧目录回落 `master.m3u8`。
+
+### Fixed / 修复
+
+- 修复高级模式「预览」只有 `▶` 占位与服务器文件路径、无法播放视频；简单模式详情缺少预览区块。
+- 修复预览图读取目录（原固定 `<media>/<name>/preview`）与实际生成目录不一致导致图片无法显示；改为管理面图片代理返回真实缩略图/图库，并支持 webp。
+- 修复旧 `playlistPayload` 只读配置内显式输出路径、对默认/内存盘/服务访问解析目录取不到播放摘要的问题；停止/未运行频道显示状态提示并保留已有切片可播放；`publish.policy=none`/未发布频道管理员仍可预览。
+
+### Known limitations / 未验证
+
+- 1.0.4 QA 复测已通过、发布包已构建校验并上传目标机暂存；待提交、打 tag 与部署验收。真实浏览器（Chrome/Firefox 的 hls.js、Safari 原生 HLS、移动端）与真实站点 18100/18443 的播放/预览图/HTTPS/ACL、HEAD/Range/并发/大文件场景均待验证。
+- 7 类既有失败（QA 本机 11 项：t303 4、plugin 目录 rename 2、w74 history 2、w77 `/dev/shm` 不可写 2 + 异常 1）均为环境/时序项，与 1.0.4 无关；**测试环境加固**已登记为 `docs/02-tasks.md` 的 1.0.4 后跟进项（含 t303 轮询/注入时钟、`/dev/shm` 显式 SKIP 等），不阻塞本次发布。
+- 预览流仅支持完整文件流式与 HEAD，**未实现 `Range`/206**；Safari 对 fMP4 发起范围请求时可能只能取得完整文件，真实浏览器待验收。
+- `streamPreviewFile` 未调用 `session_write_close()`，流传输期间持有 PHP 会话锁；单管理员场景影响有限，并发预览/大文件性能待验证（后续优化）。
+- ABR 目录若同时残留旧 `playlist.m3u8` 与新 `master.m3u8`，预览当前优先 `playlist.m3u8`；正常产出仅一个入口时应无影响，真实 ABR 双档播放与客户端选档待验收。
+- `previewsPayload()` 管理 API 响应仍保留绝对 `path` 字段（仅管理员会话/兼容令牌可见，页面不展示）；UI 不显示物理路径，后续可移除以收紧管理 API 字段。
+- 视频播放依赖浏览器原生 HLS 或 MSE + 本地 `hls.js` 1.5.17；不支持 MSE/无原生 HLS 的浏览器只能提示不支持；DRM/加密流与浏览器不支持的解码格式不在预览范围。
+- 预览代理只读、仅管理员会话；不改变对外发布/访问策略；不新增独立端口；不影响主转码与清理。
+
 ## [1.0.3] — 2026-12-30
 
 > 状态：**待发布（QA 复测通过、发布包已构建并校验；待提交、打 tag、推送与测试系统部署）**。本版本在 1.0.2 基础上新增系统 API、API Key 管理与 API 文档（BL-10）；版本 1.0.3。**提交范围仅 BL-10 相关文件**（含 `CHANGELOG.md`、docs 01/02/03/04/15、`VERSION`、`app.css/js`、相关 `src`、`tests/run.php`、新增 `ApiKey.php`/`ApiOpenApi.php` 等 19 个文件）；工作区中并行 recorder 对 `shared/README.md`、`shared/install/*` 的改动与根 `AGENTS.md` 不包含在本次发布。

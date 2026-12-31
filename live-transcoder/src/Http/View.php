@@ -3146,14 +3146,96 @@ HTML;
     }
 
     /**
-     * 预览：HLS 播放摘要来自 playlist.m3u8 真实文件（旧目录回落 master.m3u8）；预览图来自媒体目录。
+     * 2026-12-31（1.0.4）：预览流地址（管理面只读代理）；只输出相对地址，不含服务器路径。
+     *
+     * @param array<string,mixed> $playlist
+     */
+    private static function previewStreamUrl(string $name, array $playlist): string
+    {
+        if (empty($playlist['available'])) {
+            return '';
+        }
+        $entry = (string)($playlist['entry'] ?? basename((string)($playlist['master'] ?? '')));
+        if ($entry === '' || preg_match('/^[A-Za-z0-9._-]+$/', $entry) !== 1) {
+            return '';
+        }
+        return '/admin/api/v1/channels/' . rawurlencode($name) . '/preview/' . rawurlencode($entry);
+    }
+
+    /**
+     * 预览播放器（简单模式卡片与高级「预览」tab 共用）。
+     * 无 playlist/不可播时给明确空态；有输出时渲染真实 <video>，由 app.js 选择原生 HLS 或随包本地 hls.js。
+     *
+     * @param array<string,mixed> $data
+     */
+    private static function previewPlayerHtml(string $name, array $data): string
+    {
+        $playlist = is_array($data['playlist'] ?? null) ? $data['playlist'] : [];
+        $channel = is_array($data['channel'] ?? null) ? $data['channel'] : [];
+        $observed = strtoupper((string)($channel['observed_state'] ?? ''));
+        // 频道未运行/已停止时显示真实状态；若已有可读切片仍允许播放，不伪造“运行中”。
+        $stateHint = '';
+        if ($observed !== '' && !in_array($observed, ['RUNNING', 'STARTING', 'DEGRADED'], true)) {
+            $stateHint = '<div class="hint" data-preview-state>频道当前状态：' . self::e(self::stateLabel($observed)) . '</div>';
+        }
+        $url = self::previewStreamUrl($name, $playlist);
+        if ($url === '') {
+            $reason = (string)($playlist['reason'] ?? '无输出');
+            return $stateHint . '<div class="empty preview-empty" data-preview-empty>暂无可播放的输出：' . self::e($reason) . '</div>';
+        }
+        $hlsSrc = self::assetUrl('/assets/vendor/hls.light.min.js');
+        return $stateHint
+            . '<div class="preview-player" data-preview-player>'
+            . '<video class="preview-video" data-preview-video data-src="' . self::e($url) . '"'
+            . ' data-hls-src="' . self::e($hlsSrc) . '" controls playsinline preload="metadata" aria-label="HLS 预览"></video>'
+            . '<div class="hint preview-status" data-preview-status>加载预览…</div>'
+            . '</div>';
+    }
+
+    /**
+     * 预览图相册：真实缩略图（管理面只读图片代理）+ 时间/大小；无图给空态。
+     *
+     * @param list<array<string,mixed>> $previews
+     */
+    private static function previewGalleryHtml(array $previews, string $name, int $limit = 12): string
+    {
+        $items = '';
+        foreach (array_slice($previews, 0, $limit) as $preview) {
+            if (!is_array($preview)) {
+                continue;
+            }
+            $file = (string)($preview['name'] ?? '');
+            if ($file === '') {
+                continue;
+            }
+            $url = (string)($preview['url'] ?? '');
+            if ($url === '') {
+                $url = '/admin/api/v1/channels/' . rawurlencode($name) . '/preview-image/' . rawurlencode($file);
+            }
+            $items .= '<figure class="preview-thumb">'
+                . '<a href="' . self::e($url) . '" target="_blank" rel="noopener" title="查看大图">'
+                . '<img loading="lazy" src="' . self::e($url) . '" alt="' . self::e($file) . '"></a>'
+                . '<figcaption>' . self::e(date('m-d H:i:s', (int)($preview['at'] ?? 0)))
+                . ' · ' . self::e(self::formatBytes((int)($preview['size'] ?? 0))) . '</figcaption>'
+                . '</figure>';
+        }
+        if ($items === '') {
+            return '<div class="empty">暂无预览图</div>';
+        }
+        return '<div class="preview-gallery" data-preview-gallery>' . $items . '</div>';
+    }
+
+    /**
+     * 预览：HLS 播放摘要来自 playlist.m3u8 真实文件（旧目录回落 master.m3u8）；
+     * 播放器与预览图相册使用管理面只读代理（1.0.4 修复：不再只有 ▶ 占位与服务器路径）。
      *
      * @param array<string,mixed> $data
      */
     private static function detailPreview(array $data): string
     {
+        $name = (string)($data['name'] ?? '');
         $playlist = is_array($data['playlist'] ?? null) ? $data['playlist'] : [];
-        $previews = $data['previews'] ?? [];
+        $previews = is_array($data['previews'] ?? null) ? $data['previews'] : [];
         $available = !empty($playlist['available']);
         $info = '<div class="kv">'
             . '<div class="k">播放列表</div><div class="v">' . self::e($available ? basename((string)($playlist['master'] ?? '')) : '—') . '</div>'
@@ -3162,25 +3244,14 @@ HTML;
             . '<div class="k">档位</div><div class="v">' . self::e($playlist['variants'] ?? '—') . '</div>'
             . '<div class="k">状态</div><div class="v">' . self::e($available ? '输出正常' : (string)($playlist['reason'] ?? '无输出')) . '</div>'
             . '</div>';
-        $gallery = '';
-        foreach (array_slice($previews, 0, 12) as $preview) {
-            $gallery .= '<div class="source-item"><div class="source-main">'
-                . '<div class="source-url">' . self::e($preview['name']) . '</div>'
-                . '<div class="source-meta">' . self::e(date('m-d H:i:s', (int)$preview['at'])) . ' · ' . (int)($preview['size'] ?? 0) . ' 字节</div>'
-                . '</div></div>';
-        }
-        $galleryHtml = $gallery !== ''
-            ? '<section class="card"><div class="card-hd"><div><h3 class="card-title">预览图</h3><div class="card-sub">最近 12 张</div></div></div>'
-                . '<div class="card-bd">' . $gallery . '</div></section>'
-            : '';
         return '<div class="grid-2">'
             . '<section class="card"><div class="card-hd"><div><h3 class="card-title">HLS 预览</h3><div class="card-sub">仅用于验证输出</div></div>'
             . '<span class="pill ' . ($available ? 'ok' : 'idle') . '"><span class="dot"></span>' . ($available ? '可用' : '无输出') . '</span></div>'
-            . '<div class="card-bd"><div class="preview">'
-            . ($available ? '<div class="play">▶</div><div class="preview-url">' . self::e($playlist['master'] ?? '') . '</div>' : '<div>暂无可播放的输出</div>')
-            . '</div></div></section>'
+            . '<div class="card-bd">' . self::previewPlayerHtml($name, $data) . '</div></section>'
             . '<section class="card"><div class="card-hd"><h3 class="card-title">输出信息</h3></div><div class="card-bd">' . $info . '</div></section>'
-            . '</div>' . ($galleryHtml !== '' ? '<div style="margin-top:16px">' . $galleryHtml . '</div>' : '');
+            . '</div>'
+            . '<section class="card" style="margin-top:16px"><div class="card-hd"><div><h3 class="card-title">预览图</h3><div class="card-sub">最近 12 张</div></div></div>'
+            . '<div class="card-bd">' . self::previewGalleryHtml($previews, $name, 12) . '</div></section>';
     }
 
     /**
@@ -3558,7 +3629,8 @@ HTML;
     }
 
     /**
-     * T4-89/T4-90：频道详情「服务基本视图」——按固定顺序：切片情况 → 缓存大小 → 更新情况 → 更新历史记录。
+     * T4-89/T4-90：频道详情「服务基本视图」——按固定顺序：
+     * 预览（1.0.4 新增，基本功能）→ 切片情况 → 缓存大小 → 更新情况 → 更新历史记录。
      * 数据来自真实服务汇总；缺失显示「—」/空态，不编造。
      */
     private static function serviceBasicView(array $data): string
@@ -3569,7 +3641,18 @@ HTML;
         $cache = is_array($summary['cache'] ?? null) ? $summary['cache'] : null;
         $update = is_array($summary['update'] ?? null) ? $summary['update'] : null;
         $history = is_array($data['update_history'] ?? null) ? $data['update_history'] : [];
+        $playlist = is_array($data['playlist'] ?? null) ? $data['playlist'] : [];
+        $previews = is_array($data['previews'] ?? null) ? $data['previews'] : [];
+        $previewAvailable = !empty($playlist['available']);
         $now = time();
+
+        // 0) 预览（2026-12-31 用户要求：预览为基本功能，放简单模式详情首屏）
+        $previewBody = self::previewPlayerHtml($name, $data)
+            . '<div style="margin-top:12px">' . self::previewGalleryHtml($previews, $name, 6) . '</div>';
+        $previewCard = '<section class="card svc-card" id="svc-preview"><div class="card-hd"><div><h3 class="card-title">预览</h3>'
+            . '<div class="card-sub">实时 HLS 预览与最近 6 张预览图</div></div>'
+            . '<span class="pill ' . ($previewAvailable ? 'ok' : 'idle') . '"><span class="dot"></span>' . ($previewAvailable ? '可播放' : '无输出') . '</span></div>'
+            . '<div class="card-bd">' . $previewBody . '</div></section>';
 
         // 1) 切片情况
         if ($slices === null || empty($slices['available'])) {
@@ -3664,6 +3747,7 @@ HTML;
             . '<div id="svc-history-list">' . self::historyRows($history, $name) . '</div></div>';
 
         return '<div id="svc-basic" data-channel="' . self::e($name) . '" data-time="' . $now . '">'
+            . $previewCard
             . '<section class="card svc-card"><div class="card-hd"><div><h3 class="card-title">切片情况</h3><div class="card-sub">列表切片数、时长、最新切片与播放列表</div></div></div><div class="card-bd">' . $slicesBody . '</div></section>'
             . '<section class="card svc-card"><div class="card-hd"><div><h3 class="card-title">缓存大小</h3><div class="card-sub">当前输出占用与配额</div></div></div><div class="card-bd">' . $cacheBody . '</div></section>'
             . '<section class="card svc-card"><div class="card-hd"><div><h3 class="card-title">更新情况</h3><div class="card-sub">最近更新与预计间隔</div></div></div><div class="card-bd">' . $updateBody . '</div></section>'

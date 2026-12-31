@@ -332,6 +332,20 @@
 - **已知缺口/后续**：认证失败（401/403）未写审计（后续优化）；`last_used_at` 为 best-effort：`apikey.touch` 使用 0.2s 连接/1s 读取的可选超时，失败/超时捕获后不影响鉴权，仅最近使用时间可能不更新（QA 复测 PASS）；API 写操作、更多 scope、更多读取端点、速率限制/IP 白名单、CORS/Webhook、文档多语言（随 BL-09）、兼容令牌迁移下线、已吊销记录自动清理不在 1.0.3。
 - **验收**：见 §8 清单；QA 复测通过（1384 passed / 7 failed 已知环境项，全部 BL-10 断言 PASS）；认证失败审计未实现列为后续；待提交/tag、测试系统部署与浏览器走查验收。
 
+### 3.19 预览播放与预览图（2026-12-31 用户要求；已实现（代码+单测）；QA 复测通过（1405 passed / 11 failed 环境/时序项；预览断言 24 条 PASS）；发布包已构建校验；待提交/tag、部署与真实站点验证）
+
+- **目标**：预览是基本功能；简单模式频道详情可直接播放 HLS 预览并查看真实预览图，高级模式「预览」tab 同样可播放并保留摘要/相册；对应 01 §6.2.4、03 §5.4.4。
+- **简单模式**：频道详情在「状态与操作」之后新增「预览」卡片（首屏可见，第 2 张；原切片/缓存/更新/历史上移顺延）；实际视频播放器 + 预览图缩略图（时间/大小）；不自动播放。
+- **高级模式**：保留 HLS 摘要（master/playlist、MEDIA-SEQUENCE、ENDLIST、档位、状态）与输出信息，新增真实播放器与预览图相册；移除仅 `▶` 占位/仅路径展示。
+- **播放器**：浏览器原生 HLS 优先（如 Safari/iOS）；否则懒加载**随包本地 `hls.js` 1.5.17**（`public/assets/vendor/hls.light.min.js` 296,474 字节 + `public/assets/vendor/hls.LICENSE`，Apache-2.0，归属已写入 `NOTICE`；不引用外部 CDN）；同源播放管理面只读代理地址；无原生 HLS 且 hls.js 不可用/加载失败时提示不支持；不自动播放；不支持 DRM/加密流与浏览器不支持的解码。
+- **预览流只读代理**：`GET/HEAD /admin/api/v1/channels/{name}/preview/{file}`（旧 `/api/v1` 兼容）；从该频道 HLS 输出目录读取 playlist/master/variant/切片/init（扩展名白名单 m3u8/ts/m4s/mp4/aac）；主任务已解析 `output_target` 优先、其次配置首个 HLS 输出 `path`；入口 playlist.m3u8 优先、ABR/旧目录回落 master.m3u8；`{file}` 仅安全相对路径（单 basename 或 1–4 层安全子目录，每段 `[A-Za-z0-9._-]+`，禁止 `\`/`.`/`..`/空段/空名/控制字符；ABR 变体与切片需能在同一预览路径下播放）；真实路径必须在频道输出目录内并拒绝符号链接越界；不列目录、不跨频道读取；仅管理员会话 Cookie、受管理访问控制与两管理端口约束；只读、不写文件/不改任务/不改发布与访问策略。
+- **预览图**：`GET /admin/api/v1/channels/{name}/preview-image/{file}`（仅 jpg/jpeg/png/webp，管理员会话 + 管理 ACL；未登录 401、兼容令牌/API Key 403）；相册显示真实缩略图与时间/大小；**修复目录解析**：优先显式 `preview.path` → 内存盘输出 `<media>/preview/<channel_id>` → HLS 输出目录 `preview/` → 兼容旧 `<media>/<name>/preview` 只读回落；使用最终 `channel_id`，不读其它频道目录。实现核对：`previewsPayload()` 已按上述四级顺序解析并通过测试，原固定读 `<media>/<name>/preview` 的问题已修复。
+- **状态/空态**：无 playlist/切片未生成提示「暂无可播放的输出」及原因；频道停止/未运行显示实际状态提示（已有可读切片仍可播放，不伪造运行中）；`publish.policy=none`/未发布频道管理员仍可预览且不改变公开状态/访问策略；401/403 登录/无权限；加载失败显示原因+重试；浏览器不支持显示「当前浏览器不支持 HLS 播放」+ 更换浏览器/检查设备解码能力提示与「重试」按钮（无复制预览流地址入口）；无图显示「暂无预览图」；不伪造可播放、不显示假数据。
+- **兼容/安全**：保留 HLS 摘要、ABR master/playlist 选择、输出/内存盘路径解析；不改变频道发布/访问策略，不要求频道已发布，不改变对外发布 URL；预览只读且纳入管理 ACL，不绕过；页面不显示物理路径/密钥，但 `previewsPayload()` 管理 API 响应仍含绝对 `path` 字段（仅管理员会话/兼容令牌可见，页面不展示；后续可移除）；HTTP/HTTPS 同源播放；真实浏览器/真实站点验收待做。
+- **已知限制/未验证**：预览流不支持 `Range`/206（仅完整文件流式与 HEAD，Safari fMP4 范围请求未验证）；`streamPreviewFile` 未调用 `session_write_close()`，传输期间持 PHP 会话锁（单管理员影响有限）；ABR 目录若同时残留旧 `playlist.m3u8` 与新 `master.m3u8`，当前优先 `playlist.m3u8`（正常仅一个入口时无影响，真实 ABR 待验收）；真实浏览器（Chrome/Firefox hls.js、Safari 原生 HLS）、真实站点 18100/18443、HEAD/Range/并发/大文件场景待验收。
+- **验收**：简单模式详情首屏出现「预览」卡片并能播放 HLS（原生或 hls.js）；高级「预览」tab 同样可播放并保留摘要/相册；无输出/停止/加载失败/不支持浏览器显示对应状态且不自动播放；预览流与图片代理拒绝越界、跨频道、非白名单扩展名、未登录请求；预览图目录解析覆盖 preview.path、内存盘 `<media>/preview/<channel_id>`、HLS 输出 `preview/`（及旧目录回落）；HTTP 18100 与 HTTPS 18443 均可用；不改发布/访问策略与任务状态。
+
+
 ## 4. 关键流程
 
 ### 4.1 新建频道
@@ -423,6 +437,7 @@
 | 监控/告警 | `tvatask metrics/alerts` | `/metrics`、`/alerts`、`/alert/check`；**总览主机曲线** `GET /api/v1/host/metrics?range=…`（2026-12-28；实现中/未验证） |
 | 服务访问协议/访问控制 | — | `GET/PUT /api/v1/publish/settings`（含 `protocol`、`access.stream`/`access.admin`、`viewRoot`；不含 `tls`/`port`）、`POST /api/v1/publish/apply`；`tls-check` 已移除（2026-12-28 最新口径；实现中/未验证）；默认根视图更新不调用 apply |
 | 能力/诊断 | `tvatask capabilities/doctor` | 系统页 |
+| 预览流/预览图（2026-12-31，已实现（代码+单测）；QA 复测通过（1405 passed / 11 failed 环境/时序项；预览断言 24 条 PASS）；发布包已构建校验；待提交/tag、部署与真实站点验证） | — | `GET /admin/api/v1/channels/{name}/preview/{file}`、`GET /admin/api/v1/channels/{name}/preview-image/{file}`（管理员会话 + 管理 ACL；只读；路径/扩展名白名单；见 §3.19） |
 | API Key / API 文档（2026-12-30 BL-10） | — | `GET/POST /admin/api/v1/system/api-keys`、`POST .../{id}/rotate|revoke`、`DELETE .../{id}`（仅管理员会话+CSRF）；`GET /admin/api/v1/openapi.json`（公开只读）；`GET /admin/api/v1/channels?view=summary` |
 
 ## 6. 安全与权限
@@ -516,3 +531,4 @@
 - [ ] 频道创建/管理默认简单模式：新建默认 5 项（频道名、频道 ID 自动/手动、输入地址、编码配置、描述）并自动补齐默认，可展开「高级配置」带入已填 5 项；快速创建走同一校验/预检；描述仅展示、不触发重启；编辑时改输入/编码/描述不重置高级配置；切换到高级模式只改界面呈现、不丢配置。\n- [ ] 频道详情默认先显示切片情况、缓存大小、更新情况、更新历史记录；更新历史含更新与异常/重启/清理/源切换记录、保留 24h/500 条；缺失显示「—」/空态不编造；高级信息与诊断入口（5.4.1）在简单模式下仍可达。
 - [ ] 系统 API 与 API Key（2026-12-30，BL-10；已实现（代码+单测）；QA 复测通过（1384 passed / 7 failed 已知环境项）；待部署验证）：`/admin/api/v1` 为主（旧 `/api/v1` 兼容），`GET /admin/api/v1/channels?view=summary` 支持 `limit`（默认 50/最大 200）、`offset`、`q`、`state`（含 `PENDING`，与观察状态枚举一致）、`publish`，按 `name` 稳定排序，返回 `{ok,data:{channels,total,limit,offset}}`；summary 字段仅 `name`/`channel_id`/`description`/`enabled`/`desired_state`/`observed_state`/`publish{status,url,urls}`/`updated_at`(ISO 8601 UTC 或 null)，不暴露 argv/路径/日志/事件原文/凭据；API Key 仅 `scopes=["channels:read"]`、强制 summary、其他接口 403 `forbidden`、写接口不支持，legacy 令牌/管理员会话不带 view 保持原完整响应；Key 创建（名称 1–60 字符、scopes、可选 `expires_in_days` 1–3650/Unix `expires_at`）、列表（`api_keys`/`limit`/`active`/`legacy_token`）、轮换（旧立即失效、已吊销 409 `apikey.revoked`）、吊销（记录保留）、删除记录、过期（`status=expired`、401）；明文仅一次、仅存哈希、不入日志/审计；管理页 `/system/api` 与 Key 管理接口仅管理员会话 + CSRF（**有效 API Key 或兼容令牌访问 403 `forbidden`，未登录/无效凭据 401 `unauthorized`**，CSRF 失败 403 `csrf_invalid`；QA 修正）；管理 IP ACL 不被绕过；401 `unauthorized`、422 `channels.invalid_query`/`apikey.*`、404 `apikey.not_found`。
 - [ ] API 文档与 OpenAPI（2026-12-30，BL-10；已实现（代码+单测）；QA 复测通过（1384 passed / 7 failed 已知环境项）；待部署验证）：`/system/api` 内置中文文档（基路径与旧别名、Bearer、Key 创建/一次性、频道列表参数/字段/示例、错误码 401/403/422、分页、管理 ACL/两端口、版本弃用）；`GET /admin/api/v1/openapi.json`（旧 `/api/v1/openapi.json`）为公开只读 OpenAPI 3.0.3 JSON（`/channels`、`/health`、`/openapi.json` 与接口元数据），无需登录、不含密钥/真实域名/内部字段；文档与实现经契约测试一致；空态/错误就地显示、无密钥泄漏。
+- [ ] 频道预览播放与预览图（2026-12-31 用户要求；已实现（代码+单测）；QA 复测通过（1405 passed / 11 failed 环境/时序项；预览断言 24 条 PASS）；发布包已构建校验；待提交/tag、部署与真实站点验证）：简单模式详情在「状态与操作」之后新增「预览」卡片（第 2 张）并可实际播放 HLS（原生或随包本地 hls.js，不自动播放）；高级模式「预览」tab 同样可播放并保留 HLS 摘要/预览图相册；`/admin/api/v1/channels/{name}/preview/{file}` 与 `preview-image/{file}` 仅管理员会话 + 管理 ACL、扩展名/安全相对路径（含 ABR 子目录）/真实路径边界校验、拒绝符号链接越界、不跨频道/不列目录；预览图目录解析覆盖 `preview.path`、`<media>/preview/<channel_id>`、HLS 输出 `preview/` 及旧目录回落；无 playlist/无图/加载失败/浏览器不支持给明确空态与原因；不改变发布/访问策略与任务状态；真实浏览器与 HTTP/HTTPS 站点验收待做；补充覆盖 webp 预览图、停止/未运行状态提示、`publish.policy=none` 预览、401/403、`no-store`/`nosniff`/Content-Type/Content-Length 与 1–4 层安全子目录。

@@ -6625,6 +6625,254 @@ TV;
         check($pluginsInstall['status'] === 404, '1.0.2 plugin install route returns 404', 'status=' . $pluginsInstall['status']);
         $pluginsRemove = httpRequest('POST', $httpBase . '/admin/plugins/remove', [], '', $jar);
         check($pluginsRemove['status'] === 404, '1.0.2 plugin remove route returns 404', 'status=' . $pluginsRemove['status']);
+
+        // 2026-12-31（1.0.4）：预览成为基本功能；管理面只读预览流/预览图代理；预览图目录解析修复。
+        $pvHlsDir = $httpRoot . '/var/media/hls';
+        @mkdir($pvHlsDir . '/rendition_0', 0700, true);
+        @mkdir($pvHlsDir . '/preview', 0700, true);
+        file_put_contents($pvHlsDir . '/playlist.m3u8', "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:7\n#EXTINF:2.0,\nseg_000001.ts\n");
+        file_put_contents($pvHlsDir . '/seg_000001.ts', 'TS-DATA');
+        file_put_contents($pvHlsDir . '/master.m3u8', "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nrendition_0.m3u8\n");
+        file_put_contents($pvHlsDir . '/rendition_0.m3u8', "#EXTM3U\n#EXTINF:2.0,\nrendition_0/seg_000001.ts\n");
+        file_put_contents($pvHlsDir . '/rendition_0/seg_000001.ts', 'RENDITION-DATA');
+        file_put_contents($pvHlsDir . '/preview/shot.jpg', 'JPEG-DATA');
+        @touch($pvHlsDir . '/preview/shot.jpg', time() - 5);
+        file_put_contents($pvHlsDir . '/notes.txt', 'NOT-PREVIEW');
+        $pvOutsideFile = $httpRoot . '/var/media/outside-preview.ts';
+        file_put_contents($pvOutsideFile, 'OUTSIDE');
+        @symlink($pvOutsideFile, $pvHlsDir . '/evil.ts');
+        $pvEmptyDir = $httpRoot . '/var/media/empty-hls';
+        @mkdir($pvEmptyDir, 0700, true);
+        file_put_contents(
+            $httpRoot . '/config/tvlist/pvempty.tvlist',
+            "#type transcode\n#enabled false\n#inputs.0.url rtmp://127.0.0.1/live/pvempty\n"
+            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+            . "#outputs.0.path " . $pvEmptyDir . "\n"
+        );
+        $pvAbrDir = $httpRoot . '/var/media/abr-hls';
+        @mkdir($pvAbrDir, 0700, true);
+        file_put_contents($pvAbrDir . '/master.m3u8', "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nrendition_0.m3u8\n");
+        file_put_contents(
+            $httpRoot . '/config/tvlist/pvabr.tvlist',
+            "#type transcode\n#enabled false\n#inputs.0.url rtmp://127.0.0.1/live/pvabr\n"
+            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+            . "#outputs.0.path " . $pvAbrDir . "\n"
+        );
+        $pvPage = httpRequest('GET', $httpBase . '/admin/channels/demo', [], null, $jar);
+        check(
+            $pvPage['status'] === 200
+                && str_contains($pvPage['body'], 'id="svc-preview"')
+                && str_contains($pvPage['body'], 'data-preview-video')
+                && str_contains($pvPage['body'], 'data-src="/admin/api/v1/channels/demo/preview/playlist.m3u8"')
+                && str_contains($pvPage['body'], '/admin/api/v1/channels/demo/preview-image/shot.jpg')
+                && str_contains($pvPage['body'], 'hls.light.min.js')
+                && !str_contains($pvPage['body'], '<div class="play">▶</div>'),
+            '1.0.4 simple detail preview card with real player and image',
+            'status=' . $pvPage['status']
+        );
+        $pvTab = httpRequest('GET', $httpBase . '/admin/channels/demo?tab=preview', [], null, $jar);
+        check(
+            $pvTab['status'] === 200
+                && str_contains($pvTab['body'], 'data-preview-video')
+                && str_contains($pvTab['body'], 'HLS 预览')
+                && str_contains($pvTab['body'], '<img loading="lazy"')
+                && !str_contains($pvTab['body'], '▶'),
+            '1.0.4 advanced preview tab uses real player and thumbnails',
+            'status=' . $pvTab['status']
+        );
+        $pvAbrPage = httpRequest('GET', $httpBase . '/admin/channels/pvabr', [], null, $jar);
+        check(
+            $pvAbrPage['status'] === 200
+                && str_contains($pvAbrPage['body'], 'data-src="/admin/api/v1/channels/pvabr/preview/master.m3u8"'),
+            '1.0.4 ABR preview selects master.m3u8',
+            'status=' . $pvAbrPage['status']
+        );
+        $pvEmptyPage = httpRequest('GET', $httpBase . '/admin/channels/pvempty', [], null, $jar);
+        check(
+            $pvEmptyPage['status'] === 200
+                && str_contains($pvEmptyPage['body'], 'data-preview-empty')
+                && str_contains($pvEmptyPage['body'], '暂无可播放的输出'),
+            '1.0.4 preview empty state when no playlist',
+            'status=' . $pvEmptyPage['status']
+        );
+        $pvPlaylist = httpRequest('GET', $httpBase . '/admin/api/v1/channels/demo/preview/playlist.m3u8', [], null, $jar);
+        check(
+            $pvPlaylist['status'] === 200
+                && str_contains($pvPlaylist['body'], '#EXTM3U')
+                && str_contains($pvPlaylist['headers']['content-type'] ?? '', 'application/vnd.apple.mpegurl')
+                && str_contains($pvPlaylist['headers']['cache-control'] ?? '', 'no-store'),
+            '1.0.4 preview stream route serves playlist with correct type and no-store',
+            'status=' . $pvPlaylist['status'] . ' type=' . (string)($pvPlaylist['headers']['content-type'] ?? '')
+        );
+        $pvMaster = httpRequest('GET', $httpBase . '/admin/api/v1/channels/demo/preview/master.m3u8', [], null, $jar);
+        check($pvMaster['status'] === 200 && str_contains($pvMaster['body'], '#EXT-X-STREAM-INF'), '1.0.4 preview ABR master route');
+        $pvNested = httpRequest('GET', $httpBase . '/admin/api/v1/channels/demo/preview/rendition_0/seg_000001.ts', [], null, $jar);
+        check(
+            $pvNested['status'] === 200
+                && $pvNested['body'] === 'RENDITION-DATA'
+                && str_contains($pvNested['headers']['content-type'] ?? '', 'video/mp2t'),
+            '1.0.4 preview nested variant segment route',
+            'status=' . $pvNested['status']
+        );
+        $pvAnon = httpRequest('GET', $httpBase . '/admin/api/v1/channels/demo/preview/playlist.m3u8');
+        check($pvAnon['status'] === 401, '1.0.4 preview stream requires admin session (anonymous 401)', 'status=' . $pvAnon['status']);
+        $pvLegacy = httpRequest('GET', $httpBase . '/admin/api/v1/channels/demo/preview/playlist.m3u8', ['Authorization' => 'Bearer test-token']);
+        check($pvLegacy['status'] === 403, '1.0.4 preview stream denies legacy bearer token', 'status=' . $pvLegacy['status']);
+        $pvTraversal = httpRequest('GET', $httpBase . '/admin/api/v1/channels/demo/preview/%2e%2e%2fdemo.tvlist', [], null, $jar);
+        check(in_array($pvTraversal['status'], [403, 404], true), '1.0.4 preview stream rejects traversal', 'status=' . $pvTraversal['status']);
+        $pvSymlink = httpRequest('GET', $httpBase . '/admin/api/v1/channels/demo/preview/evil.ts', [], null, $jar);
+        check(in_array($pvSymlink['status'], [403, 404], true), '1.0.4 preview stream rejects symlink escape', 'status=' . $pvSymlink['status']);
+        $pvTxt = httpRequest('GET', $httpBase . '/admin/api/v1/channels/demo/preview/notes.txt', [], null, $jar);
+        check($pvTxt['status'] === 403, '1.0.4 preview stream rejects non-HLS extension', 'status=' . $pvTxt['status']);
+        $pvImg = httpRequest('GET', $httpBase . '/admin/api/v1/channels/demo/preview-image/shot.jpg', [], null, $jar);
+        check(
+            $pvImg['status'] === 200
+                && $pvImg['body'] === 'JPEG-DATA'
+                && str_contains($pvImg['headers']['content-type'] ?? '', 'image/jpeg')
+                && str_contains($pvImg['headers']['cache-control'] ?? '', 'no-store'),
+            '1.0.4 preview image route serves real thumbnail',
+            'status=' . $pvImg['status']
+        );
+        $pvImgBad = httpRequest('GET', $httpBase . '/admin/api/v1/channels/demo/preview-image/notes.txt', [], null, $jar);
+        check($pvImgBad['status'] === 403, '1.0.4 preview image rejects non-image extension', 'status=' . $pvImgBad['status']);
+        $pvImgTraversal = httpRequest('GET', $httpBase . '/admin/api/v1/channels/demo/preview-image/%2e%2e%2fdemo.tvlist', [], null, $jar);
+        check(in_array($pvImgTraversal['status'], [403, 404], true), '1.0.4 preview image rejects traversal', 'status=' . $pvImgTraversal['status']);
+        $pvApi = httpRequest('GET', $httpBase . '/admin/api/v1/channels/demo/previews', [], null, $jar);
+        $pvApiJson = json_decode($pvApi['body'], true);
+        $pvFirst = is_array($pvApiJson['data']['previews'][0] ?? null) ? $pvApiJson['data']['previews'][0] : [];
+        check(
+            $pvApi['status'] === 200
+                && ($pvFirst['name'] ?? '') === 'shot.jpg'
+                && ($pvFirst['url'] ?? '') === '/admin/api/v1/channels/demo/preview-image/shot.jpg',
+            '1.0.4 previews API resolves real dir and returns image URL',
+            substr($pvApi['body'], 0, 160)
+        );
+        $pvHlsJs = @file_get_contents($root . '/public/assets/vendor/hls.light.min.js');
+        $pvHlsLicense = @file_get_contents($root . '/public/assets/vendor/hls.LICENSE');
+        $pvAppSrc = (string)@file_get_contents($root . '/public/assets/app.js');
+        check(
+            is_string($pvHlsJs) && str_contains($pvHlsJs, '1.5.17')
+                && is_string($pvHlsLicense) && str_contains($pvHlsLicense, 'Apache License')
+                && str_contains($pvAppSrc, 'data-preview-video')
+                && str_contains($pvAppSrc, 'canPlayType')
+                && str_contains($pvAppSrc, 'Hls.isSupported')
+                && str_contains($pvAppSrc, 'visibilitychange')
+                && str_contains($pvAppSrc, '重试')
+                && str_contains($pvAppSrc, 'hls.destroy')
+                && str_contains($pvAppSrc, 'dataset.hlsSrc'),
+            '1.0.4 hls.js vendored with license and preview JS wired'
+        );
+        // 旧 /api/v1 别名（管理会话）同样可读预览流。
+        $pvAlias = httpRequest('GET', $httpBase . '/api/v1/channels/demo/preview/playlist.m3u8', [], null, $jar);
+        check(
+            $pvAlias['status'] === 200 && str_contains($pvAlias['body'], '#EXTM3U'),
+            '1.0.4 preview stream alias /api/v1 works with session'
+        );
+        // 未发布 / publish.policy=none 的频道也能由已登录管理员预览，不改变公开发布状态。
+        $pvNoPubDir = $httpRoot . '/var/media/nopub-hls';
+        @mkdir($pvNoPubDir, 0700, true);
+        file_put_contents($pvNoPubDir . '/playlist.m3u8', "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,\nseg_000001.ts\n");
+        file_put_contents($pvNoPubDir . '/seg_000001.ts', 'NOPUB');
+        file_put_contents(
+            $httpRoot . '/config/tvlist/pvnopub.tvlist',
+            "#type transcode\n#enabled false\n#inputs.0.url rtmp://127.0.0.1/live/pvnopub\n"
+            . "#publish.policy none\n"
+            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+            . "#outputs.0.path " . $pvNoPubDir . "\n"
+        );
+        $pvNoPubPage = httpRequest('GET', $httpBase . '/admin/channels/pvnopub', [], null, $jar);
+        $pvNoPubStream = httpRequest('GET', $httpBase . '/admin/api/v1/channels/pvnopub/preview/playlist.m3u8', [], null, $jar);
+        check(
+            $pvNoPubPage['status'] === 200
+                && str_contains($pvNoPubPage['body'], 'data-src="/admin/api/v1/channels/pvnopub/preview/playlist.m3u8"')
+                && $pvNoPubStream['status'] === 200
+                && str_contains($pvNoPubStream['body'], '#EXTM3U'),
+            '1.0.4 unpublished policy=none channel previewable by admin only'
+        );
+        // 未运行(停止)频道：显示真实状态提示，已有切片仍可播放（不伪造运行中）。
+        $pvStopDir = $httpRoot . '/var/media/stop-hls';
+        @mkdir($pvStopDir, 0700, true);
+        file_put_contents($pvStopDir . '/playlist.m3u8', "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,\nseg_000001.ts\n");
+        file_put_contents($pvStopDir . '/seg_000001.ts', 'STOP');
+        file_put_contents(
+            $httpRoot . '/config/tvlist/pvstop.tvlist',
+            "#type transcode\n#enabled false\n#inputs.0.url rtmp://127.0.0.1/live/pvstop\n"
+            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+            . "#outputs.0.path " . $pvStopDir . "\n"
+        );
+        $pvStopPage = httpRequest('GET', $httpBase . '/admin/channels/pvstop', [], null, $jar);
+        check(
+            $pvStopPage['status'] === 200
+                && str_contains($pvStopPage['body'], 'data-preview-state')
+                && str_contains($pvStopPage['body'], '频道当前状态')
+                && str_contains($pvStopPage['body'], 'data-preview-video'),
+            '1.0.4 stopped channel shows state note with readable slices'
+        );
+        // 预览图支持 webp（preview.format 允许 jpg/png/webp）。
+        @mkdir($pvHlsDir . '/preview', 0700, true);
+        file_put_contents($pvHlsDir . '/preview/shot.webp', 'WEBP-DATA');
+        @touch($pvHlsDir . '/preview/shot.webp', time() - 30);
+        $pvWebp = httpRequest('GET', $httpBase . '/admin/api/v1/channels/demo/preview-image/shot.webp', [], null, $jar);
+        check(
+            $pvWebp['status'] === 200
+                && $pvWebp['body'] === 'WEBP-DATA'
+                && str_contains($pvWebp['headers']['content-type'] ?? '', 'image/webp'),
+            '1.0.4 preview image route serves webp',
+            'status=' . $pvWebp['status'] . ' type=' . (string)($pvWebp['headers']['content-type'] ?? '')
+        );
+        // 预览图目录解析：显式 preview.path / 内存盘 <media>/preview/<channel_id> / 旧 <media>/<name>/preview 回落。
+        $pvExplicitDir = $httpRoot . '/var/media/custom-preview';
+        @mkdir($pvExplicitDir, 0700, true);
+        file_put_contents($pvExplicitDir . '/custom.jpg', 'CUSTOM');
+        file_put_contents(
+            $httpRoot . '/config/tvlist/pvpath.tvlist',
+            "#type transcode\n#enabled false\n#inputs.0.url rtmp://127.0.0.1/live/pvpath\n"
+            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+            . "#outputs.0.path " . $httpRoot . "/var/media/hls\n#preview.path " . $pvExplicitDir . "\n"
+        );
+        $pvPathApi = json_decode(httpRequest('GET', $httpBase . '/admin/api/v1/channels/pvpath/previews', [], null, $jar)['body'], true);
+        check(
+            ($pvPathApi['data']['previews'][0]['name'] ?? '') === 'custom.jpg'
+                && ($pvPathApi['data']['previews'][0]['url'] ?? '') === '/admin/api/v1/channels/pvpath/preview-image/custom.jpg',
+            '1.0.4 preview image dir honors explicit preview.path'
+        );
+        $pvLegacyDir = $httpRoot . '/var/media/pvlegacy/preview';
+        @mkdir($pvLegacyDir, 0700, true);
+        file_put_contents($pvLegacyDir . '/legacy.png', 'LEGACY');
+        $pvLegacyHls = $httpRoot . '/var/media/legacy-hls';
+        @mkdir($pvLegacyHls, 0700, true);
+        file_put_contents(
+            $httpRoot . '/config/tvlist/pvlegacy.tvlist',
+            "#type transcode\n#enabled false\n#inputs.0.url rtmp://127.0.0.1/live/pvlegacy\n"
+            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+            . "#outputs.0.path " . $pvLegacyHls . "\n"
+        );
+        $pvLegacyApi = json_decode(httpRequest('GET', $httpBase . '/admin/api/v1/channels/pvlegacy/previews', [], null, $jar)['body'], true);
+        check(
+            ($pvLegacyApi['data']['previews'][0]['name'] ?? '') === 'legacy.png',
+            '1.0.4 preview image dir falls back to legacy media/<name>/preview'
+        );
+        file_put_contents(
+            $httpRoot . '/config/tvlist/pvmem.tvlist',
+            "#type transcode\n#enabled false\n#inputs.0.url rtmp://127.0.0.1/live/pvmem\n"
+            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+            . "#outputs.0.storage.mode memory\n#outputs.0.storage.mount /dev/shm\n"
+            . "#storage.maxBytes 1048576\n"
+        );
+        $pvMemId = \Streaming\Kernel\ChannelIdResolver::suggest(
+            StateStore::open($httpRoot . '/var/state/transcoder.sqlite'),
+            $httpRoot . '/config/tvlist',
+            'pvmem'
+        );
+        $pvMemDir = $httpRoot . '/var/media/preview/' . $pvMemId;
+        @mkdir($pvMemDir, 0700, true);
+        file_put_contents($pvMemDir . '/mem.jpg', 'MEM');
+        $pvMemApi = json_decode(httpRequest('GET', $httpBase . '/admin/api/v1/channels/pvmem/previews', [], null, $jar)['body'], true);
+        check(
+            ($pvMemApi['data']['previews'][0]['name'] ?? '') === 'mem.jpg',
+            '1.0.4 preview image dir uses media/preview/<channel_id> for memory output',
+            'id=' . $pvMemId
+        );
         $diagZip = httpRequest('GET', $httpBase . '/admin/system/diagnostics', [], null, $jar);
         check(
             $diagZip['status'] === 200 && str_starts_with($diagZip['body'], "PK"),
@@ -7722,6 +7970,14 @@ TV;
             $hBl10KeyHeaderAuth['status'] === 200 && str_contains($hBl10KeyHeaderAuth['body'], '"total"'),
             'bl10 http X-API-Token header auth works'
         );
+        // 预览流/预览图仅管理员会话，API Key 与兼容令牌均 403。
+        $hBl10KeyPreview = httpRequest('GET', $httpBase . '/admin/api/v1/channels/demo/preview/playlist.m3u8', $hBl10KeyHeaders);
+        $hBl10LegacyPreview = httpRequest('GET', $httpBase . '/admin/api/v1/channels/demo/preview/playlist.m3u8', $apiHeaders);
+        check(
+            $hBl10KeyPreview['status'] === 403 && str_contains($hBl10KeyPreview['body'], 'forbidden')
+                && $hBl10LegacyPreview['status'] === 403,
+            'bl10 http api key/legacy token denied on preview stream'
+        );
         $hBl10KeyHealth = httpRequest('GET', $httpBase . '/admin/api/v1/health', $hBl10KeyHeaders);
         check(in_array($hBl10KeyHealth['status'], [200, 503], true), 'bl10 http health remains public');
 
@@ -8254,14 +8510,15 @@ TV;
     // FIX：升级必须同步替换 install/（否则升级后仍是旧安装脚本），且脚本自拷贝后执行。
     $upgradeSh = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/upgrade.sh');
     check(
-        str_contains($upgradeSh, 'CODE_DIRS="bin src public shared plugins install"'),
+        // 2026-12-31：HEAD 的 shared/install 已纳入 recorder 的 templates（b7671e4），断言同步为含 templates 的目录清单。
+        str_contains($upgradeSh, 'CODE_DIRS="bin src public shared templates plugins install"'),
         'upgrade manages install dir'
     );
     check(str_contains($upgradeSh, 'TVA_UPGRADE_SELF'), 'upgrade self-copies before replacing install');
 
     // 全新安装同样把 install/ 部署到前缀（与升级行为一致，前缀内可直接排障/卸载服务）。
     $installSh = (string)@file_get_contents(dirname(__DIR__, 2) . '/shared/install/install.sh');
-    check(str_contains($installSh, 'for d in bin src public config install'), 'install deploys install dir');
+    check(str_contains($installSh, 'for d in bin src public config templates install'), 'install deploys install dir');
     // 许可与归属文件必须随安装/升级部署到前缀（Apache 2.0 §4(a)/§4(d)）。
     check(
         str_contains($installSh, 'for f in LICENSE NOTICE'),
