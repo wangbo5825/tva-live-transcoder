@@ -118,7 +118,7 @@ DB=""
 BACKUP_ROOT="$DATA_DIR/var/backup"
 SERVICE="streaming2026-${SUBSYSTEM}.service"
 VERSION_FILE="$PREFIX/VERSION"
-CODE_DIRS="bin src public shared plugins install"
+CODE_DIRS="bin src public shared templates plugins install"
 
 PASS=0; WARN=0; FAIL=0; ROLLBACK_FAIL=0
 RES=()
@@ -208,11 +208,12 @@ STATE_DB_NAME=""
 CFG_DIR=""
 CFG_EXT=""
 CLI_REL=""
+HEALTH_PATH="/api/v1/health"
 case "$SUBSYSTEM" in
   live-transcoder)
-    STATE_DB_NAME="transcoder.sqlite"; CFG_DIR="config/tvlist"; CFG_EXT=".tvlist"; CLI_REL="bin/tvatask" ;;
+    STATE_DB_NAME="transcoder.sqlite"; CFG_DIR="config/tvlist"; CFG_EXT=".tvlist"; CLI_REL="bin/tvatask"; HEALTH_PATH="/api/v1/health" ;;
   live-recorder|recorder)
-    STATE_DB_NAME="recorder.sqlite"; CFG_DIR="config/rec"; CFG_EXT=".rclist"; CLI_REL="bin/recordertask" ;;
+    STATE_DB_NAME="recorder.sqlite"; CFG_DIR="config/rec"; CFG_EXT=".rclist"; CLI_REL="bin/tvarec"; HEALTH_PATH="/health" ;;
 esac
 
 if [ -n "$STATE_DB_ARG" ]; then
@@ -244,7 +245,7 @@ DB="$STATE_DIR/$STATE_DB_NAME"
 
 # 运维 CLI 由子系统决定；找不到就显式 SKIP（不假装通过）。
 if [ -z "$CLI_REL" ]; then
-  for cand in bin/tvatask bin/recordertask bin/recorderctl bin/recorder; do
+  for cand in bin/tvatask bin/tvarec bin/recordertask bin/recorderctl bin/recorder; do
     if [ -f "$PREFIX/$cand" ]; then CLI_REL="$cand"; break; fi
   done
 fi
@@ -577,18 +578,30 @@ run_migrate() {
   fi
   local cli="$PREFIX/$CLI_REL"
   [ -n "$PHP_BIN" ] || return 1
+  if [ "$SUBSYSTEM" = "live-recorder" ] || [ "$SUBSYSTEM" = "recorder" ]; then
+    if ! grep -q "init-db" "$cli" 2>/dev/null; then
+      add WARN migrate-skip "recorder CLI 暂无 init-db，跳过（状态库由 recorderd 启动/首启自动迁移）"
+      return 0
+    fi
+  fi
   php_run "$cli" init-db >/dev/null 2>&1
 }
 
 run_smoke() {
   if [ -n "$SMOKE_CMD" ]; then bash -c "$SMOKE_CMD"; return $?; fi
-  local ok=0 here
+  local ok=0 here v
   here="$(cd "$(dirname "$0")" && pwd)"
-  if [ -x "$here/verify.sh" ]; then
-    "$here/verify.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" ${PORT:+--port "$PORT"} ${PHP_BIN:+--php "$PHP_BIN"} >/dev/null 2>&1 || ok=1
-  fi
+  for v in "$here/verify.sh" "$PREFIX/install/verify.sh"; do
+    if [ -x "$v" ]; then
+      "$v" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" ${PORT:+--port "$PORT"} ${PHP_BIN:+--php "$PHP_BIN"} >/dev/null 2>&1 || ok=1
+      break
+    fi
+  done
   if [ -z "$CLI_REL" ] || [ ! -f "$PREFIX/$CLI_REL" ]; then
     add WARN smoke-skip "SKIP doctor：子系统 $SUBSYSTEM 没有可用的运维 CLI（可用 --smoke-cmd 指定）"
+  elif [ "$SUBSYSTEM" = "live-recorder" ] || [ "$SUBSYSTEM" = "recorder" ]; then
+    # tvarec 是控制面客户端；升级中途 daemon 已停，doctor 会因无 socket 失败，启动后的 /health 检查覆盖
+    add WARN smoke-skip "SKIP doctor：recorder CLI 依赖运行中的 daemon，启动后由健康检查覆盖"
   elif [ -n "$PHP_BIN" ]; then
     php_run "$PREFIX/$CLI_REL" doctor >/dev/null 2>&1 || ok=1
   fi
@@ -599,7 +612,7 @@ run_health() {
   [ -n "$PORT" ] && command -v curl >/dev/null 2>&1 || return 0
   local i code
   for i in $(seq 1 "$HEALTH_WAIT"); do
-    code="$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$PORT/api/v1/health" 2>/dev/null || echo 000)"
+    code="$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$PORT$HEALTH_PATH" 2>/dev/null || echo 000)"
     [ "$code" = "200" ] && return 0
     sleep 1
   done

@@ -14,6 +14,9 @@
 #   ./install-site.sh --subsystem live-transcoder --prefix ... --uninstall
 #   ./install-site.sh ... --manage-allow "10.0.0.0/8,192.168.1.0/24"   # 仅放行这些来源访问 /admin*
 #   ./install-site.sh ... --access-rules-file /path/manage-allow.txt   # 每行一个 IP/CIDR
+#   ./install-site.sh --subsystem live-recorder --prefix ... --port 18300 --https-port 18343
+#   ./install-site.sh --subsystem live-recorder --prefix ... --cert <pem> --key <pem>
+#   ./install-site.sh --subsystem live-recorder --prefix ... --host <域名> --san <额外SAN>
 #   （不提供访问参数时行为与旧版一致，不注入访问控制）
 #
 # 退出码：0 成功/满足；1 失败或不满足；2 参数错误
@@ -29,6 +32,14 @@ UNINSTALL=0
 PORT_SET=0
 MANAGE_ALLOW=""
 ACCESS_RULES_FILE=""
+HTTPS_PORT=""
+HTTPS_PORT_SET=0
+CERT=""
+KEY=""
+CERT_SET=0
+KEY_SET=0
+HOST=""
+SAN_EXTRA=""
 
 usage() { awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1 {exit}' "$0"; exit 2; }
 
@@ -37,6 +48,11 @@ while [ $# -gt 0 ]; do
     --subsystem) SUBSYSTEM="${2:-}"; shift 2 ;;
     --prefix) PREFIX="${2:-}"; shift 2 ;;
     --port) PORT="${2:-}"; PORT_SET=1; shift 2 ;;
+    --https-port) HTTPS_PORT="${2:-}"; HTTPS_PORT_SET=1; shift 2 ;;
+    --cert) CERT="${2:-}"; CERT_SET=1; shift 2 ;;
+    --key) KEY="${2:-}"; KEY_SET=1; shift 2 ;;
+    --host) HOST="${2:-}"; shift 2 ;;
+    --san) SAN_EXTRA="${2:-}"; shift 2 ;;
     --caddy-dir) CADDY_DIR="${2:-}"; shift 2 ;;
     --manage-allow) MANAGE_ALLOW="${2:-}"; shift 2 ;;
     --access-rules-file) ACCESS_RULES_FILE="${2:-}"; shift 2 ;;
@@ -64,6 +80,34 @@ case "$PORT" in
   ''|*[!0-9]*) echo "ERROR: --port 必须是数字" >&2; exit 2 ;;
 esac
 [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || { echo "ERROR: --port 越界" >&2; exit 2; }
+
+# live-recorder 双端口：HTTP 18300 + HTTPS 18343（同一站点）；其它子系统维持单 HTTP 行为。
+IS_RECORDER=0
+HEALTH_PATH="/api/v1/health"
+case "$SUBSYSTEM" in
+  live-recorder|recorder) IS_RECORDER=1; HEALTH_PATH="/health" ;;
+esac
+if [ "$IS_RECORDER" -eq 1 ]; then
+  [ -n "$HTTPS_PORT" ] || HTTPS_PORT=18343
+  case "$HTTPS_PORT" in
+    ''|*[!0-9]*) echo "ERROR: --https-port 必须是数字" >&2; exit 2 ;;
+  esac
+  [ "$HTTPS_PORT" -ge 1 ] && [ "$HTTPS_PORT" -le 65535 ] || { echo "ERROR: --https-port 越界" >&2; exit 2; }
+  [ "$HTTPS_PORT" -ne "$PORT" ] || { echo "ERROR: HTTP 与 HTTPS 端口不能相同" >&2; exit 2; }
+  if [ "$CERT_SET" -ne "$KEY_SET" ]; then
+    echo "ERROR: 必须同时提供 --cert 与 --key" >&2; exit 2
+  fi
+  if [ "$CERT_SET" -eq 1 ] && { [ -z "$CERT" ] || [ -z "$KEY" ]; }; then
+    echo "ERROR: --cert/--key 路径不能为空" >&2; exit 2
+  fi
+  [ -n "$CERT" ] || CERT="$PREFIX/var/state/tls/internal-cert.pem"
+  [ -n "$KEY" ] || KEY="$PREFIX/var/state/tls/internal-key.pem"
+  [ -n "$HOST" ] || HOST="$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo localhost)"
+else
+  if [ "$HTTPS_PORT_SET" -eq 1 ] || [ "$CERT_SET" -eq 1 ] || [ "$KEY_SET" -eq 1 ]; then
+    echo "ERROR: --https-port/--cert/--key 目前仅支持 live-recorder 子系统" >&2; exit 2
+  fi
+fi
 
 if [ -z "$CADDY_DIR" ]; then
   if [ -n "${FRAMPP_HOME:-}" ]; then
@@ -93,6 +137,11 @@ if [ -n "$MANAGE_ALLOW" ]; then
   done
   ADMIN_BLOCK="$(printf '\n\t\t# 管理面访问控制（install-site.sh --manage-allow 生成，勿手改）\n\t\t@adminPath path /admin*\n\t\t@adminDenied {\n\t\t\tpath /admin*\n\t\t\tnot remote_ip %s\n\t\t}\n\t\trespond @adminDenied 403\n' "$MANAGE_ALLOW")"
 fi
+# HTTPS 站点块需要独立的命名 matcher（Caddy 同进程内命名实例避免重名）。
+ADMIN_BLOCK_TLS=""
+if [ -n "$ADMIN_BLOCK" ]; then
+  ADMIN_BLOCK_TLS="$(printf '%s' "$ADMIN_BLOCK" | sed 's/@adminPath/@adminPathTls/g; s/@adminDenied/@adminDeniedTls/g')"
+fi
 
 if [ -n "$ADMIN_BLOCK" ]; then
   ACCESS_NOTE="已启用（--manage-allow/--access-rules-file；非白名单访问 /admin* 返回 403）"
@@ -106,6 +155,45 @@ if [ "$(id -u)" -ne 0 ] && [ "$CHECK" -eq 0 ] && [ "$UNINSTALL" -eq 0 ]; then
   echo "ERROR: 需要 root 执行" >&2
   exit 1
 fi
+
+# recorder 缺省证书生成：未显式 --cert/--key 时在 var/state/tls 生成自签 SAN 证书。
+ensure_cert() {
+  if [ -f "$CERT" ] && [ -f "$KEY" ]; then
+    echo "  [OK]   证书/私钥已存在：$CERT"
+    return 0
+  fi
+  if [ "$CERT_SET" -eq 1 ]; then
+    echo "ERROR: 指定的证书或私钥不存在: $CERT / $KEY" >&2
+    return 1
+  fi
+  if [ -e "$CERT" ] || [ -e "$KEY" ]; then
+    echo "ERROR: 默认证书/私钥不完整（$CERT / $KEY），请删除后重试或显式指定 --cert/--key" >&2
+    return 1
+  fi
+  command -v openssl >/dev/null 2>&1 || {
+    echo "ERROR: openssl 不存在，无法生成自签证书；请用 --cert/--key 指定" >&2
+    return 1
+  }
+  local certdir keydir san own
+  certdir="$(dirname "$CERT")"
+  keydir="$(dirname "$KEY")"
+  mkdir -p "$certdir" "$keydir" || return 1
+  chmod 700 "$certdir" "$keydir" 2>/dev/null || true
+  san="DNS:$HOST,DNS:localhost,IP:127.0.0.1"
+  [ -n "$SAN_EXTRA" ] && san="$san,$SAN_EXTRA"
+  ( umask 077; openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+      -keyout "$KEY" -out "$CERT" -subj "/CN=$HOST" \
+      -addext "subjectAltName=$san" >/dev/null 2>&1 ) \
+    || { echo "ERROR: 自签证书生成失败" >&2; return 1; }
+  chmod 644 "$CERT"
+  chmod 600 "$KEY"
+  if [ -d "$PREFIX/var/state" ]; then
+    own="$(stat -c '%u:%g' "$PREFIX/var/state" 2>/dev/null || true)"
+    [ -n "$own" ] && chown "$own" "$CERT" "$KEY" 2>/dev/null || true
+  fi
+  echo "  [CERT] 已生成自签证书：$CERT / $KEY（SAN: $san）"
+  return 0
+}
 
 render() {
   cat <<EOF
@@ -146,6 +234,45 @@ http://:$PORT {
 	}
 }
 EOF
+  if [ "$IS_RECORDER" -eq 1 ]; then
+    cat <<EOF
+
+https://:$HTTPS_PORT {
+	tls $CERT $KEY
+	header -Server -X-Powered-By
+	root * $PREFIX/public
+	encode zstd gzip
+
+	route {$ADMIN_BLOCK_TLS
+		# 1) public/ 下真实存在的 .php 文件
+		@phpFilesTls {
+			path *.php
+			file {
+				try_files {path}
+			}
+		}
+		php @phpFilesTls
+
+		# 2) 已存在的静态文件；目录交给前端控制器
+		@staticFilesTls {
+			file {
+				try_files {path}
+			}
+			not path */
+		}
+		file_server @staticFilesTls
+
+		# 3) 兜底：前端控制器
+		rewrite * /index.php
+		php
+	}
+
+	log {
+		output file $PREFIX/var/log/caddy-access-https.log
+	}
+}
+EOF
+  fi
 }
 
 if [ "$CHECK" -eq 1 ] && [ "$PORT_SET" -eq 0 ] && [ -f "$FILE" ]; then
@@ -153,6 +280,20 @@ if [ "$CHECK" -eq 1 ] && [ "$PORT_SET" -eq 0 ] && [ -f "$FILE" ]; then
   installed_port="$(sed -n 's/^http:\/\/:\([0-9][0-9]*\) {$/\1/p' "$FILE" | head -1)"
   if [ -n "$installed_port" ]; then
     PORT="$installed_port"
+  fi
+fi
+if [ "$IS_RECORDER" -eq 1 ] && [ "$CHECK" -eq 1 ] && [ -f "$FILE" ]; then
+  if [ "$HTTPS_PORT_SET" -eq 0 ]; then
+    installed_https="$(sed -n 's/^https:\/\/:\([0-9][0-9]*\) {$/\1/p' "$FILE" | head -1)"
+    [ -n "$installed_https" ] && HTTPS_PORT="$installed_https"
+  fi
+  if [ "$CERT_SET" -eq 0 ]; then
+    installed_cert="$(awk '/^[[:space:]]*tls[[:space:]]/ {print $2; exit}' "$FILE" 2>/dev/null)"
+    [ -n "$installed_cert" ] && CERT="$installed_cert"
+  fi
+  if [ "$KEY_SET" -eq 0 ]; then
+    installed_key="$(awk '/^[[:space:]]*tls[[:space:]]/ {print $3; exit}' "$FILE" 2>/dev/null)"
+    [ -n "$installed_key" ] && KEY="$installed_key"
   fi
 fi
 
@@ -164,7 +305,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
   else
     echo "站点片段不存在：$FILE（幂等，无需处理）"
   fi
-  echo "重载站点后生效：\$FRAMPP_HOME/bin/frampp stop frankenphp && \$FRAMPP_HOME/bin/frampp start frankenphp"
+  echo "重载站点后生效：\$FRAMPP_HOME/bin/frampp restart frankenphp（Caddy 热重载可能因既有 access_filter 实例名重复失败）"
   exit 0
 fi
 
@@ -197,7 +338,25 @@ if [ "$CHECK" -eq 1 ]; then
     echo "  [FAIL] $PREFIX/public 不存在"
     FAIL=1
   fi
+  if [ "$IS_RECORDER" -eq 1 ]; then
+    if grep -q "^https://:$HTTPS_PORT {" "$FILE" 2>/dev/null; then
+      echo "  [OK]   HTTPS 端口 $HTTPS_PORT 已配置"
+    else
+      echo "  [FAIL] HTTPS 端口 $HTTPS_PORT 未配置"
+      FAIL=1
+    fi
+    if [ -f "$CERT" ] && [ -f "$KEY" ]; then
+      echo "  [OK]   证书/私钥存在"
+    else
+      echo "  [FAIL] 证书/私钥不存在: $CERT / $KEY"
+      FAIL=1
+    fi
+  fi
   [ "$FAIL" -eq 0 ] && { echo "结论：站点安装满足"; exit 0; } || { echo "结论：不满足"; exit 1; }
+fi
+
+if [ "$IS_RECORDER" -eq 1 ]; then
+  ensure_cert || exit 1
 fi
 
 mkdir -p "$CADDY_DIR" || { echo "ERROR: 无法创建 $CADDY_DIR" >&2; exit 1; }
@@ -220,10 +379,13 @@ fi
 
 printf '%s' "$want" > "$FILE" || { echo "ERROR: 写入 $FILE 失败" >&2; exit 1; }
 chmod 0644 "$FILE"
-echo "  [WRITE] $FILE（端口 $PORT）"
+if [ "$IS_RECORDER" -eq 1 ]; then
+  echo "  [WRITE] $FILE（HTTP $PORT / HTTPS $HTTPS_PORT）"
+else
+  echo "  [WRITE] $FILE（端口 $PORT）"
+fi
 echo "  [OK]   站点片段已生成"
 echo
-echo "让站点生效（重载 FrankenPHP）："
-echo "  \$FRAMPP_HOME/bin/frampp stop frankenphp"
-echo "  \$FRAMPP_HOME/bin/frampp start frankenphp"
-echo "然后：curl -s -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:$PORT/admin/license"
+echo "让站点生效（完整重启 FrankenPHP；Caddy 热重载可能因既有 access_filter 实例名重复失败）："
+echo "  \$FRAMPP_HOME/bin/frampp restart frankenphp"
+echo "然后：curl -s -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:$PORT$HEALTH_PATH"

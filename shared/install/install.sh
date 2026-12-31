@@ -95,6 +95,10 @@ case "$SUBSYSTEM" in
   vod) default_port=18400 ;;
   *) default_port=18100 ;;
 esac
+case "$SUBSYSTEM" in
+  live-recorder|recorder) HEALTH_PATH="/health" ;;
+  *) HEALTH_PATH="/api/v1/health" ;;
+esac
 [ -n "$PREFIX" ] || PREFIX="/opt/streaming2026/$SUBSYSTEM"
 [ -n "$PORT" ] || PORT="$default_port"
 
@@ -158,7 +162,7 @@ fail() {
 
 if [ "$CHECK" -eq 1 ]; then
   step 1 "环境检查（--check）"
-  run bash "$HERE/check-env.sh" --check $(php_flag) || fail "环境检查" "bash install/check-env.sh --check"
+  run bash "$HERE/check-env.sh" --subsystem "$SUBSYSTEM" --check $(php_flag) || fail "环境检查" "bash install/check-env.sh --subsystem $SUBSYSTEM --check $(php_flag)"
   step 2 "目录结构（--check）"
   if [ -d "$PREFIX" ]; then
     if ! run bash "$HERE/init-dirs.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --check; then
@@ -182,13 +186,16 @@ if [ "$CHECK" -eq 1 ]; then
 fi
 
 step 1 "环境检查"
-run bash "$HERE/check-env.sh" --check $(php_flag) || fail "环境检查" "bash install/check-env.sh --check $(php_flag)"
+run bash "$HERE/check-env.sh" --subsystem "$SUBSYSTEM" --check $(php_flag) || fail "环境检查" "bash install/check-env.sh --subsystem $SUBSYSTEM --check $(php_flag)"
 
 step 2 "目录初始化与代码部署"
 run bash "$HERE/init-dirs.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" || fail "目录初始化" "sudo bash install/init-dirs.sh --subsystem $SUBSYSTEM --prefix $PREFIX"
 if [ "$DRY" -eq 0 ] && [ "$PKG_ROOT" != "$(cd "$PREFIX" 2>/dev/null && pwd)" ]; then
-  for d in bin src public config install; do
-    [ -d "$PKG_ROOT/$d" ] && cp -a "$PKG_ROOT/$d/." "$PREFIX/$d/"
+  for d in bin src public config templates install; do
+    if [ -d "$PKG_ROOT/$d" ]; then
+      mkdir -p "$PREFIX/$d" || fail "创建目录 $PREFIX/$d 失败" "mkdir -p $PREFIX/$d"
+      cp -a "$PKG_ROOT/$d/." "$PREFIX/$d/" || fail "复制 $d 失败" "cp -a \"$PKG_ROOT/$d/.\" \"$PREFIX/$d/\""
+    fi
   done
   [ -f "$PKG_ROOT/VERSION" ] && cp -f "$PKG_ROOT/VERSION" "$PREFIX/VERSION"
   # 许可与归属文件随安装部署（Apache 2.0 §4(a)/§4(d)）
@@ -197,10 +204,14 @@ if [ "$DRY" -eq 0 ] && [ "$PKG_ROOT" != "$(cd "$PREFIX" 2>/dev/null && pwd)" ]; 
   done
   echo "  代码已部署到 $PREFIX"
 fi
+# cp -a 可能把源 config/ 的 0755 带到目标，安装后重新收紧；var/ 始终 0700
+if [ "$DRY" -eq 0 ]; then
+  chmod 0700 "$PREFIX/config" "$PREFIX/var" 2>/dev/null || true
+fi
 
 # --run-as 非 root：代码与数据目录交给运行用户（配置目录 0700，别的用户读不了）
 if [ "$RUN_AS" != "root" ] && [ "$DRY" -eq 0 ]; then
-  for d in bin src public config var; do
+  for d in bin src public config templates var; do
     if [ -e "$PREFIX/$d" ]; then
       chown -R "$RUN_AS" "$PREFIX/$d" || fail "运行用户" "chown -R $RUN_AS $PREFIX/$d"
     fi
@@ -251,7 +262,8 @@ if [ "$NO_SITE" -eq 1 ]; then
   echo "  （--no-site：跳过站点配置）"
 else
   run bash "$HERE/install-site.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --port "$PORT" || fail "站点安装" "sudo bash install/install-site.sh --subsystem $SUBSYSTEM --prefix $PREFIX --port $PORT"
-  run bash -c "FRAMPP_HOME=\${FRAMPP_HOME:-/opt/frampp}; \$FRAMPP_HOME/bin/frampp stop frankenphp >/dev/null 2>&1; \$FRAMPP_HOME/bin/frampp start frankenphp >/dev/null 2>&1 || true"
+  echo "  重载 FrankenPHP（Caddy 热重载可能因既有 access_filter 实例名重复而失败，使用 frampp restart 完整重启）"
+  run bash -c "FRAMPP_HOME=\${FRAMPP_HOME:-/opt/frampp}; \$FRAMPP_HOME/bin/frampp restart frankenphp >/dev/null 2>&1 || true"
 fi
 
 step 6 "冒烟验证"
@@ -263,14 +275,14 @@ elif [ "$SUPERVISOR" = "none" ]; then
   # 默认无托管：安装过程不会启动守护进程，健康检查不参与判定（避免假 FAIL）；
   # 提示用 start.sh 启动后再验证。
   STRICT_HEALTH=0
-  echo "  （未安装系统服务：安装过程不启动守护进程。执行 $PREFIX/bin/start.sh 启动后，用 bin/status.sh 与 curl http://127.0.0.1:$PORT/api/v1/health 验证）"
+  echo "  （未安装系统服务：安装过程不启动守护进程。执行 $PREFIX/bin/start.sh 启动后，用 bin/status.sh 与 curl http://127.0.0.1:$PORT$HEALTH_PATH 验证）"
 fi
 if [ "$DRY" -eq 0 ] && [ "$STRICT_HEALTH" -eq 1 ] && command -v curl >/dev/null 2>&1; then
   # 服务刚启动时守护进程尚未写入租约，短暂等待健康接口 200（最多 60s），避免安装假失败
   waited=0
   code=""
   while [ "$waited" -lt 60 ]; do
-    code="$(curl -s -o /dev/null -w '%{http_code}' -m 2 "http://127.0.0.1:$PORT/api/v1/health" 2>/dev/null || true)"
+    code="$(curl -s -o /dev/null -w '%{http_code}' -m 2 "http://127.0.0.1:$PORT$HEALTH_PATH" 2>/dev/null || true)"
     [ -n "$code" ] || code="000"
     [ "$code" = "200" ] && break
     sleep 2; waited=$((waited + 2))
@@ -289,7 +301,12 @@ if [ "$DRY" -eq 1 ]; then
   exit 0
 fi
 echo "安装完成：PASS，FAIL=0"
-echo "管理台：http://127.0.0.1:$PORT/admin"
+if [ "$SUBSYSTEM" = "live-recorder" ] || [ "$SUBSYSTEM" = "recorder" ]; then
+  echo "站点：http://127.0.0.1:$PORT$HEALTH_PATH"
+  echo "API 令牌：$PREFIX/var/state/api-token.txt（守护进程首次启动生成，0600；当前 0.1.0 测试版无管理台登录）"
+else
+  echo "管理台：http://127.0.0.1:$PORT/admin"
+fi
 if [ "$SUPERVISOR" = "none" ]; then
   echo "启动：$PREFIX/bin/start.sh   （停止：$PREFIX/bin/stop.sh；状态：$PREFIX/bin/status.sh）"
   if [ "$RUN_AS" != "root" ]; then

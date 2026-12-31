@@ -10,7 +10,7 @@
 #   ./verify.sh --subsystem live-transcoder --prefix /opt/streaming2026/live-transcoder
 #   ./verify.sh --subsystem live-transcoder --prefix ... --port 18100 --json
 #   ./verify.sh --subsystem live-transcoder --prefix ... --port 18100 --strict-health
-#   --strict-health：/api/v1/health 不可达或非 200 判 FAIL（安装验收用；升级冒烟默认仍为 WARN）
+#   --strict-health：子系统健康接口（transcoder /api/v1/health；recorder /health）不可达或非 200 判 FAIL（安装验收用；升级冒烟默认仍为 WARN）
 #
 # 退出码：0 全部通过（WARN 不影响）；1 存在 FAIL；2 参数错误
 
@@ -45,7 +45,19 @@ done
 [ -n "$SUBSYSTEM" ] || { echo "缺少 --subsystem" >&2; exit 2; }
 [ -n "$PREFIX" ] || { echo "缺少 --prefix" >&2; exit 2; }
 
-# 子系统的运维 CLI 名称不同（转码 bin/tvatask）：未显式给 --cli 时按实际文件探测。
+# 子系统的运维 CLI 与健康路径不同：recorder 用 bin/tvarec、/health；转码用 bin/tvatask、/api/v1/health。
+if [ "$CLI_REL_SET" -eq 0 ]; then
+  case "$SUBSYSTEM" in
+    live-recorder|recorder) CLI_REL="bin/tvarec" ;;
+    *) CLI_REL="bin/tvatask" ;;
+  esac
+fi
+case "$SUBSYSTEM" in
+  live-recorder|recorder) HEALTH_PATH="/health" ;;
+  *) HEALTH_PATH="/api/v1/health" ;;
+esac
+
+# 未显式给 --cli 且默认 CLI 不存在时，按实际文件探测候选。
 if [ "$CLI_REL_SET" -eq 0 ] && [ ! -f "$PREFIX/$CLI_REL" ]; then
   for candidate in bin/tvatask bin/tvarec bin/recordertask bin/recorderctl bin/recorder bin/live-recorder; do
     if [ -f "$PREFIX/$candidate" ]; then
@@ -174,10 +186,10 @@ fi
 # 6) 健康接口（可选：服务已在跑时）
 if [ -n "$PORT" ] && command -v curl >/dev/null 2>&1; then
   # curl 连不上时仍会打印 000 且退出非 0；用 || true 避免再拼一个 000（历史上出现 000000）
-  code="$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$PORT/api/v1/health" 2>/dev/null || true)"
+  code="$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$PORT$HEALTH_PATH" 2>/dev/null || true)"
   [ -n "$code" ] || code="000"
   if [ "$code" = "200" ]; then
-    add PASS health "GET /api/v1/health 200"
+    add PASS health "GET $HEALTH_PATH 200"
   elif [ "$STRICT_HEALTH" -eq 1 ]; then
     add FAIL health "健康接口返回 $code（安装验收要求 200；先完成 install-site 并重载站点）"
   elif [ "$code" = "000" ]; then

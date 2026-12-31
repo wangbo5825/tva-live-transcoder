@@ -48,9 +48,10 @@
 ```
 
 - 升级备份固定落在 `var/backup/upgrade-<YYYYmmdd-HHMMSS>/`：状态库快照、`config.tar.gz`、`code.tar.gz`、`manifest.json`。
-- 升级只替换 `bin/`、`src/`、`public/`、`shared/`；`config/` 与 `var/` 原地不动，包内 `config/` 只补新增文件，绝不覆盖已有用户配置。
+- 升级只替换 `bin/`、`src/`、`public/`、`shared/`、`templates/`（存在时）；`config/` 与 `var/` 原地不动，包内 `config/` 只补新增文件，绝不覆盖已有用户配置。
 
 - 媒体输出目录默认在 `<prefix>/var/media`；频道输出里可改到独立数据盘上的目录。
+- **live-recorder 例外**：站点根为 `<prefix>/public`（不使用 `htdocs/`）；循环/归档存储根为 `<prefix>/var/recordings/loop`、`<prefix>/var/recordings/archive`，不创建 `var/media`。
 - 子系统之间不共享 `config/`、`var/`、SQLite。
 - 目录默认 `root:root`：`config/`、`var/` 为 `0700`，`bin/`、`src/` 为 `0755`，`htdocs/` 按站点需要 `0755`。
 - `init-dirs.sh` 负责创建目录并设置上述归属与权限，不以非 root 用户运行。
@@ -62,7 +63,7 @@
 | 8080 / 8081 | frampp 默认站点 / 控制台 |
 | 18100–18199 | live-transcoder（管理台、HLS、API） |
 | 18200–18299 | live-distributor |
-| 18300–18399 | recorder |
+| 18300–18399 | live-recorder（默认 HTTP 18300 / HTTPS 18343） |
 | 18400–18499 | vod |
 
 具体端口在各子系统 `config` 中声明，安装时检查占用。
@@ -77,8 +78,8 @@
 | `install-runtime.sh` | 安装或校验 frampp 运行时 | `--prefix`、`--arch` |
 | `init-dirs.sh` | 创建子系统目录与权限 | `--subsystem`、`--prefix`、`--data-dir` |
 | `install-service.sh` | 安装 systemd unit（或 Docker 等价物）；unit 用显式 PHP 路径启动，不依赖 systemd 的 PATH | `--subsystem`、`--php`、`--run-as root`（默认） |
-| `install-site.sh` | 生成 frampp 站点片段（root → `<prefix>/public`，端口按子系统端口段）；不启动/重启站点 | `--subsystem`、`--port`、`--caddy-dir` |
-| `verify.sh` | 冒烟：CLI 可执行、SQLite 可写、ffmpeg 可调用、端口可监听；`--strict-health` 要求 `/health` 必须 200 | `--subsystem`、`--strict-health` |
+| `install-site.sh` | 生成 frampp 站点片段（root → `<prefix>/public`，端口按子系统端口段）；**live-recorder 生成 HTTP 18300 + HTTPS 18343 双端口同站点片段**，证书路径/端口可配 | `--subsystem`、`--port`、`--https-port`、`--cert`、`--key`、`--host`、`--san`、`--caddy-dir` |
+| `verify.sh` | 冒烟：CLI 可执行、SQLite 可写、ffmpeg 可调用、端口可监听；`--strict-health` 要求子系统健康接口（transcoder `/api/v1/health`；recorder `/health`）必须 200 | `--subsystem`、`--strict-health` |
 | `uninstall.sh` | 停止服务、保留数据或按需删除 | `--subsystem`、`--purge` |
 | `upgrade.sh` | 升级/回滚：备份 → 换代码 → 迁移 → 冒烟 → 起服务，失败自动回滚；支持单频道回滚 | `--from`、`--rollback`、`--check`、`--restore-channel` |
 | `build-package.sh` | 构建发布包：`<subsystem>-<version>-linux-<arch>.tar.gz` + `.sha256`，内含 `bin/src/public/config/VERSION/install/` | `--subsystem`、`--src`、`--out`、`--arch`、`--no-tests` |
@@ -86,8 +87,8 @@
 发布包约定：
 
 - 包内顶层即子系统根（与安装目录结构一致），并附带 `install/` 安装脚本副本，目标机无需再取 `shared/`。
-- 不打包 `var/`、`config/publish.json`、`config/runtime.json`、`config/tvlist/.archive`。
-- 版本取自子系统 `VERSION`（SemVer），文件名含架构，另出 `.sha256` 供校验。
+- 不打包 `var/`、`config/publish.json`、`config/runtime.json`、`config/tvlist/.archive`、`.git`、数据库（`*.sqlite*`）、API 令牌/pepper/初始密码、证书私钥（`*.pem/*.key/*.p12/*.pfx`）。
+- 版本取自子系统 `VERSION`（SemVer），文件名含架构，另出 `.sha256` 供校验；`MANIFEST` 含 subsystem/version/port/https_port/health_path。
 - 安装演练：解包 → `install/check-env.sh` → `install/init-dirs.sh` → `install/install-service.sh` → `install/install-site.sh` → 重载站点 → `install/verify.sh --strict-health`。
 
 升级/回滚脚本的额外约束：
@@ -95,7 +96,7 @@
 - 备份必须先于任何改动；备份失败立即中止，不动代码与数据。
 - 升级失败自动回滚到备份（代码用 `code.tar.gz`，数据用状态库快照），回滚成功退出码 1，回滚失败退出码 3。
 - 状态库快照用 SQLite `VACUUM INTO`（含 WAL 内容），并对副本做 `quick_check`。
-- 升级只替换 `bin/src/public/shared`，**不替换 `install/` 脚本**；请用新包里的 `install/upgrade.sh` 执行升级（旧版脚本可能找不到 PHP），需要新安装脚本时从新包重跑安装步骤（幂等）。
+- 升级会替换 `bin/src/public/shared/templates/plugins` 及 `install/`（升级脚本先自拷贝到 /tmp，避免边读边写）；`config/` 与 `var/` 原地不动。请用新包里的 `install/upgrade.sh` 执行升级（旧版脚本可能找不到 PHP）。
 
 约束：
 

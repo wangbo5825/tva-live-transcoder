@@ -47,13 +47,26 @@ if [ "$(id -u)" -ne 0 ] && [ "$CHECK" -eq 0 ]; then
 fi
 
 # 目录 → 权限（契约第 3 节）
-DIRS_MODE=(
-  "htdocs:0755"
-  "config:0700"
-  "src:0755"
-  "bin:0755"
-  "var:0700"
-)
+if [ "$SUBSYSTEM" = "live-recorder" ] || [ "$SUBSYSTEM" = "recorder" ]; then
+  # recorder 站点根为 public（不用 htdocs）；双存储根为 var/recordings/loop 与 var/recordings/archive。
+  DIRS_MODE=(
+    "public:0755"
+    "config:0700"
+    "src:0755"
+    "bin:0755"
+    "var:0700"
+  )
+  VAR_SUBDIRS="state log run recordings recordings/loop recordings/archive"
+else
+  DIRS_MODE=(
+    "htdocs:0755"
+    "config:0700"
+    "src:0755"
+    "bin:0755"
+    "var:0700"
+  )
+  VAR_SUBDIRS="state log media run"
+fi
 
 FAIL=0
 CHANGED=0
@@ -102,27 +115,18 @@ for entry in "${DIRS_MODE[@]}"; do
   fi
 done
 
-# var 下的子目录：state / log / media / run（录制子系统另有 recordings）
+# var 下的子目录：子系统差异（recorder: state/log/run + recordings/loop、archive；其它: state/log/media/run）
 if [ "$CHECK" -eq 1 ]; then
-  for sub in state log media run; do
+  for sub in $VAR_SUBDIRS; do
     [ -d "$PREFIX/var/$sub" ] && echo "  [OK]   var/$sub" || { echo "  [FAIL] var/$sub 不存在"; FAIL=1; }
   done
-  if [ "$SUBSYSTEM" = "live-recorder" ] || [ "$SUBSYSTEM" = "recorder" ]; then
-    [ -d "$PREFIX/var/recordings" ] && echo "  [OK]   var/recordings" || { echo "  [FAIL] var/recordings 不存在"; FAIL=1; }
-  fi
 else
-  for sub in state log media run; do
+  for sub in $VAR_SUBDIRS; do
     d="$PREFIX/var/$sub"
     if [ ! -d "$d" ]; then
       mkdir -p "$d" && chmod 0700 "$d" && to_root "$d" && CHANGED=$((CHANGED+1)) && echo "  [NEW]  var/$sub"
     fi
   done
-  if [ "$SUBSYSTEM" = "live-recorder" ] || [ "$SUBSYSTEM" = "recorder" ]; then
-    d="$PREFIX/var/recordings"
-    if [ ! -d "$d" ]; then
-      mkdir -p "$d" && chmod 0700 "$d" && to_root "$d" && CHANGED=$((CHANGED+1)) && echo "  [NEW]  var/recordings"
-    fi
-  fi
 fi
 
 # API 令牌（T4-50b）：live-transcoder 首次安装生成随机令牌；已存在不覆盖，避免升级换 token。

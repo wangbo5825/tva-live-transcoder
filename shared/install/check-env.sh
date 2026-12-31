@@ -61,6 +61,26 @@ case "$SUBSYSTEM" in
     [ "$PORT_END_SET" -eq 1 ] || PORT_END=18499 ;;
 esac
 
+# 子系统布局与默认双端口（供环境检查/安装文档使用；未知子系统保持空值）
+STATE_DB=""
+CFG_DIR=""
+START_BIN=""
+CLI_BIN=""
+HTTP_PORT=""
+HTTPS_PORT=""
+case "$SUBSYSTEM" in
+  live-transcoder)
+    STATE_DB="transcoder.sqlite"; CFG_DIR="config/tvlist"; START_BIN="bin/transcoderd"; CLI_BIN="bin/tvatask"
+    HTTP_PORT=18100; HTTPS_PORT=18443 ;;
+  live-recorder|recorder)
+    STATE_DB="recorder.sqlite"; CFG_DIR="config/rec"; START_BIN="bin/recorderd"; CLI_BIN="bin/tvarec"
+    HTTP_PORT=18300; HTTPS_PORT=18343 ;;
+  live-distributor)
+    HTTP_PORT=18200 ;;
+  vod)
+    HTTP_PORT=18400 ;;
+esac
+
 PASS=0; WARN=0; FAIL=0
 declare -a RESULTS=()
 add() { # $1=level $2=key $3=message
@@ -177,9 +197,9 @@ if command -v ss >/dev/null 2>&1; then
   used="$(ss -H -lnt 2>/dev/null | awk '{print $4}' | sed 's/.*://' \
         | awk -v a="$PORT_BASE" -v b="$PORT_END" '$1+0>=a && $1+0<=b {print $1}' | sort -n | uniq | tr '\n' ' ')"
   if [ -z "$used" ]; then
-    add PASS ports "端口段 $PORT_BASE-$PORT_END 空闲"
+    add PASS ports "端口段 $PORT_BASE-$PORT_END 空闲（默认 HTTP/HTTPS: ${HTTP_PORT:-未定义}/${HTTPS_PORT:-未定义}）"
   else
-    add WARN ports "端口段内已监听: $used（若为本系统运行中则正常）"
+    add WARN ports "端口段内已监听: $used（默认 HTTP/HTTPS: ${HTTP_PORT:-未定义}/${HTTPS_PORT:-未定义}；若为本系统运行中则正常）"
   fi
 else
   add WARN ports "缺少 ss 命令，跳过端口检查"
@@ -200,11 +220,27 @@ fi
 # ---------- 7. 目录布局（契约第 3 节）----------
 if [ -n "${TVA_PREFIX:-}" ]; then
   ok=1
-  for d in htdocs config src bin var; do
-    [ -d "$TVA_PREFIX/$d" ] || ok=0
+  missing=""
+  if [ "$SUBSYSTEM" = "live-recorder" ] || [ "$SUBSYSTEM" = "recorder" ]; then
+    layout_dirs="public config src bin var"
+    layout_subs="var/state var/log var/run var/recordings var/recordings/loop var/recordings/archive"
+  else
+    layout_dirs="htdocs config src bin var"
+    layout_subs="var/state var/log var/media var/run"
+  fi
+  for d in $layout_dirs; do
+    [ -d "$TVA_PREFIX/$d" ] || { ok=0; missing="$missing $d"; }
   done
-  [ "$ok" -eq 1 ] && add PASS layout "安装目录结构完整（$TVA_PREFIX）" \
-                  || add WARN layout "安装目录不完整（$TVA_PREFIX），首次安装时可忽略"
+  for d in $layout_subs; do
+    [ -d "$TVA_PREFIX/$d" ] || { ok=0; missing="$missing $d"; }
+  done
+  for f in "$CFG_DIR" "$START_BIN" "$CLI_BIN"; do
+    [ -z "$f" ] && continue
+    [ -e "$TVA_PREFIX/$f" ] || { ok=0; missing="$missing $f"; }
+  done
+  layout_meta="状态库 ${STATE_DB:-未定义}、配置 ${CFG_DIR:-未定义}、启动 ${START_BIN:-未定义}、CLI ${CLI_BIN:-未定义}、HTTP/HTTPS ${HTTP_PORT:-未定义}/${HTTPS_PORT:-未定义}"
+  [ "$ok" -eq 1 ] && add PASS layout "安装目录结构完整（$TVA_PREFIX；$layout_meta）" \
+                  || add WARN layout "安装目录不完整（$TVA_PREFIX；缺少:$missing；$layout_meta），首次安装时可忽略"
 else
   add WARN layout "未设置 TVA_PREFIX，跳过目录结构检查"
 fi

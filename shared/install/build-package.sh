@@ -62,6 +62,14 @@ esac
 [ -f "$SRC/VERSION" ] || { echo "缺少 VERSION 文件: $SRC/VERSION" >&2; exit 1; }
 VERSION="$(tr -d ' \r\n' < "$SRC/VERSION")"
 [ -n "$VERSION" ] || { echo "VERSION 为空" >&2; exit 1; }
+# 子系统默认端口与健康路径（写入 MANIFEST，供安装/升级/验证/文档统一读取）
+case "$SUBSYSTEM" in
+  live-transcoder) PORT=18100; HTTPS_PORT=18443; HEALTH_PATH="/api/v1/health" ;;
+  live-distributor) PORT=18200; HTTPS_PORT=""; HEALTH_PATH="/api/v1/health" ;;
+  live-recorder|recorder) PORT=18300; HTTPS_PORT=18343; HEALTH_PATH="/health" ;;
+  vod) PORT=18400; HTTPS_PORT=""; HEALTH_PATH="/api/v1/health" ;;
+  *) echo "error: 未知子系统 $SUBSYSTEM（无法确定 MANIFEST 端口）" >&2; exit 2 ;;
+esac
 # 授权功能自 0.3.0 起：INSTALL 授权节与密钥注入仅在该版本及以上启用
 LICENSE_SECTION=""
 if [ "$EDITION" = "enterprise" ] && [ "$(printf '%s\n%s\n' "0.3.0" "$VERSION" | sort -V | head -1)" = "0.3.0" ]; then
@@ -87,7 +95,19 @@ for d in bin src public config; do
     echo "  + $d/"
   fi
 done
+# 管理台模板：存在则打包，不存在不报错（recorder templates/admin 预留）
+if [ -d "$SRC/templates/admin" ]; then
+  mkdir -p "$PKG/templates"
+  cp -a "$SRC/templates/admin" "$PKG/templates/admin" || { echo "复制 templates/admin 失败" >&2; exit 1; }
+  echo "  + templates/admin/"
+fi
+[ -d "$SRC/public/admin" ] && echo "  + public/admin/（随 public/）"
 cp -a "$SRC/VERSION" "$PKG/VERSION"
+# 可执行入口必须可执行（start/stop/status/tvarec/recorderd 等）
+if [ -d "$PKG/bin" ]; then
+  find "$PKG/bin" -type d -exec chmod 0755 {} + 2>/dev/null || true
+  find "$PKG/bin" -type f -exec chmod 0755 {} + 2>/dev/null || true
+fi
 # 许可文件随包分发（Apache 2.0 §4(a) 要求随分发提供许可证副本；NOTICE 按 §4(d) 一并提供）。
 # 仓库根与本子系统目录都可能有，优先仓库根。
 for f in LICENSE NOTICE; do
@@ -109,9 +129,17 @@ STAMP_EDITION="$EDITION"
 if [ "$EDITION" = "standard" ]; then STAMP_EDITION=community; fi
 sed "s/__EDITION__/$STAMP_EDITION/" "$(cd "$(dirname "$0")" && pwd)/edition.php.tmpl" > "$PKG/config/edition.php"
 
-# 运行态/本地数据不入包
-rm -rf "$PKG/config/publish.json" "$PKG/config/runtime.json" \
+# 运行态/本地数据不透传播（即使源目录里误放了也不入包）
+rm -rf "$PKG/var" "$PKG/.git" "$PKG/config/secrets.json" \
+       "$PKG/config/publish.json" "$PKG/config/runtime.json" \
        "$PKG/config/tvlist/.archive" "$PKG/config/tvlist"/.staging-* 2>/dev/null
+# 数据库/令牌/pepper/初始密码/证书私钥不入包（按文件名统一剔除并打印）
+find "$PKG" -type f \( \
+    -name '*.sqlite' -o -name '*.sqlite-wal' -o -name '*.sqlite-shm' \
+    -o -name 'api-token.txt' -o -name 'api_token.txt' \
+    -o -name '*pepper*' -o -name '*initial*pass*' -o -name '*initial-password*' \
+    -o -name '*.pem' -o -name '*.key' -o -name '*.p12' -o -name '*.pfx' \
+  \) -print -delete 2>/dev/null || true
 if [ "$WITH_TESTS" -eq 0 ]; then rm -rf "$PKG/tests"; fi
 
 # 安装脚本随包（安装时不需要再找 shared/）
@@ -159,6 +187,7 @@ PHPSECRET
 fi
 
 # 清单
+FILE_COUNT="$(find "$PKG" -type f | wc -l)"
 cat > "$PKG/MANIFEST" <<EOF
 subsystem: $SUBSYSTEM
 version: $VERSION
@@ -166,7 +195,10 @@ arch: $ARCH
 built_at: $(date -Is)
 builder: shared/install/build-package.sh
 edition: $EDITION
-files: $(find "$PKG" -type f | wc -l)
+port: $PORT
+https_port: $HTTPS_PORT
+health_path: $HEALTH_PATH
+files: $FILE_COUNT
 EOF
 
 # 安装手册（随包）
@@ -209,15 +241,14 @@ mkdir -p "\$INSTALL_DIR" && cp -a . "\$INSTALL_DIR"/        # 代码就位
 # ./install/install-site.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --port 18100 \\
 #   --manage-allow "10.0.0.0/8,192.168.1.0/24"
 # 或把来源写到文件（每行一个 IP/CIDR）后传 --access-rules-file <文件>
-# 重载站点，让 18100 生效（必须）
-/opt/frampp/bin/frampp stop frankenphp
-/opt/frampp/bin/frampp start frankenphp
+# 重载站点，让 18100 生效（必须；Caddy 热重载可能因既有 access_filter 实例名重复失败）
+/opt/frampp/bin/frampp restart frankenphp
 "\$INSTALL_DIR/bin/start.sh"                               # 启动守护进程（默认无 systemd）
 ./install/verify.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --port 18100 --strict-health
 \`\`\`
 - 默认不装系统服务；\`bin/start.sh\`/\`stop.sh\`/\`status.sh\` 用 pid 文件直接启停，非 root 也可用（要求 prefix 与 \`var/\` 对运行用户可写）。
 - PHP 不在 \`/opt/frampp/bin/php\` 时，给 \`check-env/install-service/verify\` 加 \`--php <路径>\` 或设 \`TVA_PHP\`；\`install.sh\` 会把解析到的 PHP 绝对路径写入 \`var/state/php-path\` 供 \`start.sh\` 使用。
-- \`verify.sh --strict-health\` 要求 \`/api/v1/health\` 返回 200；站点没起会 FAIL，不会“冒烟通过”。默认无服务模式下装完先 \`start.sh\` 再 verify。
+- \`verify.sh --strict-health\` 要求子系统健康接口（transcoder \`/api/v1/health\`；recorder \`/health\`）返回 200；站点没起会 FAIL，不会“冒烟通过”。默认无服务模式下装完先 \`start.sh\` 再 verify。
 - 非 root 执行 \`verify.sh\` 时目录/SQLite 检查降级为 WARN 并提示用 root；验收请用 root。
 - 可选的 systemd 服务（开机自启/自动拉起）：\`./install/install-service.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --supervisor systemd\`（root）；非 root 用 \`--supervisor systemd-user\`。移除：\`./install/uninstall-service.sh --subsystem $SUBSYSTEM\`（保留数据）。systemd 托管时用 \`systemctl\` 启停，不要混用 \`start.sh/stop.sh\`。
 
@@ -295,6 +326,106 @@ cat >> "$PKG/INSTALL.md" <<EOF
 - 完整待验证项见仓库 \`02-tasks.md\` 的「待验证清单」。
 EOF
 
+if [ "$SUBSYSTEM" = "live-recorder" ] || [ "$SUBSYSTEM" = "recorder" ]; then
+cat > "$PKG/INSTALL.md" <<EOF
+# $SUBSYSTEM $VERSION 安装手册
+
+## 1. 环境要求
+- Linux x86_64/aarch64；root 执行安装；建议独立数据盘。
+- **FRAMPP 运行时**（PHP 8.5+ / FrankenPHP），默认 \`/opt/frampp\`；已安装可加 \`--skip-runtime\`。
+- ffmpeg / ffprobe（PATH 中可用）；数据盘可用空间 ≥ 2GB。
+- **双端口**：HTTP $PORT（管理/API/公开播放）与 HTTPS $HTTPS_PORT（同一站点，默认自签证书）。
+- 安装包不含运行时、\`var/\`、数据库、令牌、证书私钥。
+
+## 2. 解包与安装
+\`\`\`bash
+tar -xzf $NAME.tar.gz
+cd $NAME
+INSTALL_DIR=/opt/streaming2026/$SUBSYSTEM
+
+# 推荐：一键安装（环境检查 → 目录/代码 → 站点 → 冒烟）；默认不装 systemd
+sudo ./install/install.sh --subsystem $SUBSYSTEM --port $PORT --skip-runtime
+# 运行时未装：改用 --runtime-package /path/frampp-*.run --runtime-sha256 <hex>
+# 只读检查：./install/install.sh --subsystem $SUBSYSTEM --check
+# 预演：    ./install/install.sh --subsystem $SUBSYSTEM --dry-run
+
+# 非 root 运行用户（可选；站点安装仍需 root）：
+# sudo ./install/install.sh --subsystem $SUBSYSTEM --port $PORT --run-as stream
+\`\`\`
+
+手动分步（排障/自定义时使用）：
+\`\`\`bash
+./install/check-env.sh --subsystem $SUBSYSTEM
+./install/init-dirs.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR"
+./install/install-runtime.sh --check --prefix /opt/frampp
+./install/install-site.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --port $PORT
+"\$INSTALL_DIR/bin/start.sh"
+./install/verify.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --port $PORT --strict-health
+\`\`\`
+
+### 2.1 站点与证书
+- \`install-site.sh\` 生成 \`/opt/frampp/etc/caddy.d/$SUBSYSTEM.caddy\`：\`http://:$PORT\` 与 \`https://:$HTTPS_PORT\` 同一站点。
+- 默认自签证书：\`\$INSTALL_DIR/var/state/tls/internal-cert.pem\` / \`internal-key.pem\`（\`0644/0600\`）。
+- 证书参数（可选）：\`--cert <pem> --key <pem>\` 使用已有证书；\`--host <域名> --san <额外SAN>\` 控制自签 SAN；\`--https-port <端口>\`。
+- 站点生效必须**完整重启** FrankenPHP：
+  \`\`\`bash
+  /opt/frampp/bin/frampp restart frankenphp
+  \`\`\`
+  注意：不要用 \`frankenphp reload\`；现有 transcoder 片段中的命名 \`access_filter\` 实例在热重载时会报实例名重复，完整 restart 才能加载新配置。
+- 安装脚本不修改系统防火墙；请按现场放行 **$PORT/tcp、$HTTPS_PORT/tcp**（firewalld/ufw/云安全组），并限制来源。
+
+\`\`\`bash
+# firewalld 示例
+sudo firewall-cmd --permanent --add-port=$PORT/tcp --add-port=$HTTPS_PORT/tcp
+sudo firewall-cmd --reload
+sudo firewall-cmd --list-ports
+# ufw 示例
+# sudo ufw allow $PORT/tcp; sudo ufw allow $HTTPS_PORT/tcp
+\`\`\`
+
+## 3. 目录与首次配置
+- 站点根为 \`\$INSTALL_DIR/public\`（\`htdocs/\` 不用于 recorder）。
+- \`config/\` 与 \`var/\` 权限 \`0700\`；\`var/recordings/loop\`、\`var/recordings/archive\` 为循环/归档存储根（\`init-dirs.sh\` 创建）。
+- 任务/计划配置：\`config/rec/*.rclist\`（参考 \`config/rec/example-*.rclist\`）；修改后由控制面/daemon 生效。
+- **API 令牌**：\`\$INSTALL_DIR/var/state/api-token.txt\`，由守护进程首次启动生成（\`0600\`）；也可通过环境变量 \`TVA_API_TOKEN\` 指定。请求头用 \`Authorization: Bearer <token>\` 或 \`X-Api-Token: <token>\`。
+- **管理台登录/初始用户名密码（当前 0.1.0 测试版）**：未实现（R3/R0-04），不要伪造或假设默认账号；当前只提供 API 令牌、\`/health\`、\`/metrics\` 与公开播放路径。后续版本若提供管理台登录，按该版本自带说明完成初始凭据交接（不写入日志/仓库/页面）。
+- 不要在本机/目标机打印令牌或写入日志；备份/交接按 0600 文件或密钥卡传递。
+
+## 4. 启动、冒烟与验收
+\`\`\`bash
+"\$INSTALL_DIR/bin/start.sh"            # 启动 daemon（默认无 systemd；bin/status.sh 看状态）
+"\$INSTALL_DIR/bin/stop.sh"             # 停止 daemon（先停录制进程并收尾）
+"\$INSTALL_DIR/bin/status.sh"
+curl -s -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:$PORT$HEALTH_PATH     # 期望 200
+curl -sk -o /dev/null -w '%{http_code}\\n' https://127.0.0.1:$HTTPS_PORT$HEALTH_PATH  # 自签 -k，期望 200
+TOKEN=\$(tr -d '\\r\\n' < "\$INSTALL_DIR/var/state/api-token.txt")
+curl -s -H "Authorization: Bearer \$TOKEN" http://127.0.0.1:$PORT/api/v1/tasks | head -c 400
+curl -s -H "X-Api-Token: \$TOKEN" http://127.0.0.1:$PORT/api/v1/tasks | head -c 400
+# 建议放入一条测试 ring 任务并启动 daemon 后检查：
+# curl -s -o /tmp/ts.m3u8 -w '%{http_code}\\n' http://127.0.0.1:$PORT/timeshift/<channel>/index.m3u8
+\`\`\`
+- \`verify.sh --strict-health\` 使用子系统健康路径（recorder 为 \`$HEALTH_PATH\`），不是 \`/api/v1/health\`。
+- 当前 0.1.0：\`/metrics\` 尚未接入 R0-08 访问控制，可能匿名可读；上线前按安全口径确认。
+- 视频/切片健康可用 \`ffprobe\` 检查；录制的真实源必须在目标机可达。
+
+## 5. 升级与回滚
+升级用**新包里的** \`install/upgrade.sh\`：
+\`\`\`bash
+./install/upgrade.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --from <新版本包目录或 tar.gz> --port $PORT
+./install/upgrade.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --rollback <备份名> --port $PORT
+\`\`\`
+- 升级保留 \`config/\`、\`var/\`、\`var/recordings/\`；只替换代码目录（\`bin/src/public/shared/templates/plugins/install\` 中存在的部分）。
+- 升级/回滚使用状态库 \`recorder.sqlite\`、配置目录 \`config/rec/\`、运维 CLI \`bin/tvarec\`；当前 CLI 暂无 \`init-db\` 时升级会记 WARN 跳过迁移，由 daemon 首次/启动自动迁移。
+- 安装/升级失败时自动回滚；手工回滚：停 daemon → 移除站点片段 → \`frampp restart frankenphp\` → 关闭防火墙端口。
+
+## 6. 卸载
+\`\`\`bash
+./install/uninstall.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR"          # 保留数据
+./install/uninstall.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --purge  # 连数据一起删
+\`\`\`
+EOF
+fi
+
 cd "$STAGE" || exit 1
 TARBALL="$OUT/$NAME.tar.gz"
 tar -czf "$TARBALL" "$NAME" || { echo "打包失败" >&2; exit 1; }
@@ -311,5 +442,5 @@ echo "  ./install/check-env.sh --subsystem $SUBSYSTEM"
 echo "  ./install/init-dirs.sh --subsystem $SUBSYSTEM --prefix /opt/streaming2026/$SUBSYSTEM"
 echo "  ./install/install-runtime.sh --check"
 echo "  ./install/install-service.sh --subsystem $SUBSYSTEM --prefix /opt/streaming2026/$SUBSYSTEM"
-echo "  ./install/verify.sh --subsystem $SUBSYSTEM --prefix /opt/streaming2026/$SUBSYSTEM --port 18100"
+echo "  ./install/verify.sh --subsystem $SUBSYSTEM --prefix /opt/streaming2026/$SUBSYSTEM --port $PORT"
 exit 0
