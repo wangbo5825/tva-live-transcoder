@@ -17,7 +17,8 @@
 #   ./install-site.sh --subsystem live-recorder --prefix ... --port 18300 --https-port 18343
 #   ./install-site.sh --subsystem live-recorder --prefix ... --cert <pem> --key <pem>
 #   ./install-site.sh --subsystem live-recorder --prefix ... --host <域名> --san <额外SAN>
-#   （不提供访问参数时行为与旧版一致，不注入访问控制）
+#   ./install-site.sh --subsystem live-recorder --prefix ... --public-host <对外域名> [--allowed-hosts a,b] [--trusted-proxies 127.0.0.1] [--php <php>]
+#   （recorder 会把 public_host/allowed_hosts/trusted_proxies 写入 <prefix>/config/deploy.json；不提供访问参数时不注入访问控制）
 #
 # 退出码：0 成功/满足；1 失败或不满足；2 参数错误
 
@@ -39,7 +40,13 @@ KEY=""
 CERT_SET=0
 KEY_SET=0
 HOST=""
+HOST_SET=0
 SAN_EXTRA=""
+PUBLIC_HOST=""
+ALLOWED_HOSTS=""
+TRUSTED_PROXIES=""
+TRUSTED_PROXIES_SET=0
+PHP_BIN="${TVA_PHP:-}"
 
 usage() { awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1 {exit}' "$0"; exit 2; }
 
@@ -51,8 +58,12 @@ while [ $# -gt 0 ]; do
     --https-port) HTTPS_PORT="${2:-}"; HTTPS_PORT_SET=1; shift 2 ;;
     --cert) CERT="${2:-}"; CERT_SET=1; shift 2 ;;
     --key) KEY="${2:-}"; KEY_SET=1; shift 2 ;;
-    --host) HOST="${2:-}"; shift 2 ;;
+    --host) HOST="${2:-}"; HOST_SET=1; shift 2 ;;
     --san) SAN_EXTRA="${2:-}"; shift 2 ;;
+    --public-host) PUBLIC_HOST="${2:-}"; shift 2 ;;
+    --allowed-hosts) ALLOWED_HOSTS="${2:-}"; shift 2 ;;
+    --trusted-proxies) TRUSTED_PROXIES="${2:-}"; shift 2 ;;
+    --php) PHP_BIN="${2:-}"; shift 2 ;;
     --caddy-dir) CADDY_DIR="${2:-}"; shift 2 ;;
     --manage-allow) MANAGE_ALLOW="${2:-}"; shift 2 ;;
     --access-rules-file) ACCESS_RULES_FILE="${2:-}"; shift 2 ;;
@@ -65,6 +76,23 @@ done
 
 [ -n "$SUBSYSTEM" ] || { echo "缺少 --subsystem" >&2; exit 2; }
 [ -n "$PREFIX" ] || { echo "缺少 --prefix" >&2; exit 2; }
+
+# 部署配置：命令行 > 环境变量（TVA_RECORDER_*）。
+[ -z "$PUBLIC_HOST" ] && PUBLIC_HOST="${TVA_RECORDER_PUBLIC_HOST:-}"
+[ -z "$ALLOWED_HOSTS" ] && ALLOWED_HOSTS="${TVA_RECORDER_ALLOWED_HOSTS:-}"
+[ -z "$TRUSTED_PROXIES" ] && TRUSTED_PROXIES="${TVA_RECORDER_TRUSTED_PROXIES:-}"
+[ -n "$TRUSTED_PROXIES" ] && TRUSTED_PROXIES_SET=1
+
+# PHP（写 recorder config/deploy.json、校验部署配置用）
+if [ -z "$PHP_BIN" ]; then
+  if [ -n "${FRAMPP_HOME:-}" ] && [ -x "$FRAMPP_HOME/bin/php" ]; then
+    PHP_BIN="$FRAMPP_HOME/bin/php"
+  elif [ -x /opt/frampp/bin/php ]; then
+    PHP_BIN="/opt/frampp/bin/php"
+  else
+    PHP_BIN="$(command -v php 2>/dev/null || true)"
+  fi
+fi
 
 # 端口段与 check-env 契约一致
 if [ -z "$PORT" ]; then
@@ -87,6 +115,7 @@ HEALTH_PATH="/api/v1/health"
 case "$SUBSYSTEM" in
   live-recorder|recorder) IS_RECORDER=1; HEALTH_PATH="/health" ;;
 esac
+DEPLOY_JSON="$PREFIX/config/deploy.json"
 if [ "$IS_RECORDER" -eq 1 ]; then
   [ -n "$HTTPS_PORT" ] || HTTPS_PORT=18343
   case "$HTTPS_PORT" in
@@ -102,10 +131,35 @@ if [ "$IS_RECORDER" -eq 1 ]; then
   fi
   [ -n "$CERT" ] || CERT="$PREFIX/var/state/tls/internal-cert.pem"
   [ -n "$KEY" ] || KEY="$PREFIX/var/state/tls/internal-key.pem"
-  [ -n "$HOST" ] || HOST="$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo localhost)"
+  if [ -z "$HOST" ]; then
+    if [ -n "$PUBLIC_HOST" ]; then HOST="$PUBLIC_HOST"; else HOST="$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo localhost)"; fi
+  fi
+  if [ -z "$PUBLIC_HOST" ] && [ "$HOST_SET" -eq 1 ]; then PUBLIC_HOST="$HOST"; fi
+  # 同机 Caddy/FrankenPHP 通过 127.0.0.1 反代到 PHP；已有 deploy.json 且未显式指定时保留原值。
+  if [ "$TRUSTED_PROXIES_SET" -eq 0 ] && [ ! -f "$DEPLOY_JSON" ]; then
+    TRUSTED_PROXIES="127.0.0.1"
+  fi
+  if [ -n "$PUBLIC_HOST" ] && ! printf '%s' "$PUBLIC_HOST" | grep -Eq '^[A-Za-z0-9._:-]+$'; then
+    echo "ERROR: 无效的 --public-host: $PUBLIC_HOST" >&2; exit 2
+  fi
+  if [ -n "$ALLOWED_HOSTS" ]; then
+    for h in $(printf '%s' "$ALLOWED_HOSTS" | tr ',' ' '); do
+      if ! printf '%s' "$h" | grep -Eq '^[A-Za-z0-9._:-]+$'; then
+        echo "ERROR: 无效的 --allowed-hosts 项: $h" >&2; exit 2
+      fi
+    done
+  fi
+  if [ -n "$TRUSTED_PROXIES" ]; then
+    for p in $(printf '%s' "$TRUSTED_PROXIES" | tr ',' ' '); do
+      if ! printf '%s' "$p" | grep -Eq '^[0-9a-fA-F:.]+(/[0-9]{1,3})?$'; then
+        echo "ERROR: 无效的 --trusted-proxies 项: $p" >&2; exit 2
+      fi
+    done
+  fi
 else
-  if [ "$HTTPS_PORT_SET" -eq 1 ] || [ "$CERT_SET" -eq 1 ] || [ "$KEY_SET" -eq 1 ]; then
-    echo "ERROR: --https-port/--cert/--key 目前仅支持 live-recorder 子系统" >&2; exit 2
+  if [ "$HTTPS_PORT_SET" -eq 1 ] || [ "$CERT_SET" -eq 1 ] || [ "$KEY_SET" -eq 1 ] \
+     || [ -n "$PUBLIC_HOST" ] || [ -n "$ALLOWED_HOSTS" ] || [ -n "$TRUSTED_PROXIES" ]; then
+    echo "ERROR: --https-port/--cert/--key/--public-host/--allowed-hosts/--trusted-proxies 目前仅支持 live-recorder 子系统" >&2; exit 2
   fi
 fi
 
@@ -193,6 +247,65 @@ ensure_cert() {
   fi
   echo "  [CERT] 已生成自签证书：$CERT / $KEY（SAN: $san）"
   return 0
+}
+
+# recorder 部署配置：写入/合并 config/deploy.json（app 的 config/recorder.php 读取；env 变量仍优先）。
+write_deploy_config() {
+  [ -n "$PHP_BIN" ] && [ -x "$PHP_BIN" ] || {
+    echo "ERROR: 写 $DEPLOY_JSON 需要 PHP（用 --php 指定，或安装 /opt/frampp/bin/php）" >&2
+    return 1
+  }
+  mkdir -p "$PREFIX/config" || return 1
+  TVA_DEPLOY_FILE="$DEPLOY_JSON" \
+  TVA_DEPLOY_PUBLIC_HOST="$PUBLIC_HOST" \
+  TVA_DEPLOY_ALLOWED_HOSTS="$ALLOWED_HOSTS" \
+  TVA_DEPLOY_TRUSTED_PROXIES="$TRUSTED_PROXIES" \
+  "$PHP_BIN" -r '
+    $file = (string)getenv("TVA_DEPLOY_FILE");
+    $old = [];
+    if (is_file($file)) {
+      $decoded = json_decode((string)@file_get_contents($file), true);
+      if (is_array($decoded)) { $old = $decoded; }
+    }
+    $split = static fn (string $s): array => array_values(array_filter(
+      array_map("trim", explode(",", $s)),
+      static fn ($v): bool => $v !== ""
+    ));
+    $pub = trim((string)getenv("TVA_DEPLOY_PUBLIC_HOST"));
+    if ($pub === "") { $pub = trim((string)($old["public_host"] ?? "")); }
+    $allowed = $split((string)getenv("TVA_DEPLOY_ALLOWED_HOSTS"));
+    if ($allowed === []) { $allowed = array_values(array_map("strval", (array)($old["allowed_hosts"] ?? []))); }
+    $proxies = $split((string)getenv("TVA_DEPLOY_TRUSTED_PROXIES"));
+    if ($proxies === []) { $proxies = array_values(array_map("strval", (array)($old["trusted_proxies"] ?? []))); }
+    if ($proxies === []) { $proxies = ["127.0.0.1"]; }
+    $out = [
+      "public_host" => $pub,
+      "allowed_hosts" => array_values($allowed),
+      "trusted_proxies" => array_values($proxies),
+    ];
+    $json = json_encode($out, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+    if ($json === false || @file_put_contents($file, $json . "\n") === false) {
+      fwrite(STDERR, "写入 $file 失败\n");
+      exit(1);
+    }
+    @chmod($file, 0600);
+  ' || return 1
+  if [ -d "$PREFIX/config" ]; then
+    own="$(stat -c '%u:%g' "$PREFIX/config" 2>/dev/null || true)"
+    [ -n "$own" ] && chown "$own" "$DEPLOY_JSON" 2>/dev/null || true
+  fi
+}
+
+# 读取 deploy.json 到 key=value（供 --check 校验）。
+read_deploy_config() {
+  [ -f "$DEPLOY_JSON" ] && [ -n "$PHP_BIN" ] && [ -x "$PHP_BIN" ] || return 1
+  TVA_DEPLOY_FILE="$DEPLOY_JSON" "$PHP_BIN" -r '
+    $d = json_decode((string)@file_get_contents((string)getenv("TVA_DEPLOY_FILE")), true);
+    if (!is_array($d)) { exit(2); }
+    echo "public_host=" . trim((string)($d["public_host"] ?? "")) . "\n";
+    echo "allowed_hosts=" . implode(",", array_values(array_map("strval", (array)($d["allowed_hosts"] ?? [])))) . "\n";
+    echo "trusted_proxies=" . implode(",", array_values(array_map("strval", (array)($d["trusted_proxies"] ?? [])))) . "\n";
+  ' 2>/dev/null
 }
 
 render() {
@@ -351,12 +464,47 @@ if [ "$CHECK" -eq 1 ]; then
       echo "  [FAIL] 证书/私钥不存在: $CERT / $KEY"
       FAIL=1
     fi
+    if [ -f "$DEPLOY_JSON" ]; then
+      dep_vals="$(read_deploy_config || true)"
+      if [ -z "$dep_vals" ]; then
+        echo "  [FAIL] 部署配置无法解析: $DEPLOY_JSON"
+        FAIL=1
+      else
+        dep_pub="$(printf '%s\n' "$dep_vals" | sed -n 's/^public_host=//p')"
+        dep_allowed="$(printf '%s\n' "$dep_vals" | sed -n 's/^allowed_hosts=//p')"
+        dep_proxy="$(printf '%s\n' "$dep_vals" | sed -n 's/^trusted_proxies=//p')"
+        echo "  [OK]   deploy.json 存在（public_host=${dep_pub:-空}，trusted_proxies=${dep_proxy:-空}）"
+        if [ -z "$dep_proxy" ]; then
+          echo "  [FAIL] deploy.json trusted_proxies 为空（Caddy/FrankenPHP 反代下管理面会 308 循环）"
+          FAIL=1
+        fi
+        if [ -z "$dep_pub" ] && [ -z "$dep_allowed" ]; then
+          echo "  [WARN] deploy.json public_host/allowed_hosts 为空（HTTP→HTTPS 将回退 localhost）"
+        fi
+        if [ -n "$PUBLIC_HOST" ] && [ "$dep_pub" != "$PUBLIC_HOST" ]; then
+          echo "  [FAIL] deploy.json public_host=$dep_pub 与期望 $PUBLIC_HOST 不一致"
+          FAIL=1
+        fi
+        if [ -n "$TRUSTED_PROXIES" ]; then
+          want_p="$(printf '%s' "$TRUSTED_PROXIES" | tr -d ' ')"
+          have_p="$(printf '%s' "$dep_proxy" | tr -d ' ')"
+          if [ "$want_p" != "$have_p" ]; then
+            echo "  [FAIL] deploy.json trusted_proxies=$dep_proxy 与期望 $TRUSTED_PROXIES 不一致"
+            FAIL=1
+          fi
+        fi
+      fi
+    else
+      echo "  [FAIL] 部署配置不存在: $DEPLOY_JSON（请重新执行 install-site.sh 或安装）"
+      FAIL=1
+    fi
   fi
   [ "$FAIL" -eq 0 ] && { echo "结论：站点安装满足"; exit 0; } || { echo "结论：不满足"; exit 1; }
 fi
 
 if [ "$IS_RECORDER" -eq 1 ]; then
   ensure_cert || exit 1
+  write_deploy_config || exit 1
 fi
 
 mkdir -p "$CADDY_DIR" || { echo "ERROR: 无法创建 $CADDY_DIR" >&2; exit 1; }

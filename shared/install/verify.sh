@@ -10,7 +10,9 @@
 #   ./verify.sh --subsystem live-transcoder --prefix /opt/streaming2026/live-transcoder
 #   ./verify.sh --subsystem live-transcoder --prefix ... --port 18100 --json
 #   ./verify.sh --subsystem live-transcoder --prefix ... --port 18100 --strict-health
+#   ./verify.sh --subsystem live-recorder --prefix ... --port 18300 --https-port 18343 --strict-health
 #   --strict-health：子系统健康接口（transcoder /api/v1/health；recorder /health）不可达或非 200 判 FAIL（安装验收用；升级冒烟默认仍为 WARN）
+#   --no-site：跳过站点/管理面/证书检查（无站点安装时使用）
 #
 # 退出码：0 全部通过（WARN 不影响）；1 存在 FAIL；2 参数错误
 
@@ -19,11 +21,13 @@ set -uo pipefail
 SUBSYSTEM=""
 PREFIX=""
 PORT=""
+HTTPS_PORT=""
 CLI_REL="bin/tvatask"
 PHP_BIN="${TVA_PHP:-}"
 JSON=0
 STRICT_HEALTH=0
 CLI_REL_SET=0
+NO_SITE=0
 
 usage() { awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1 {exit}' "$0"; exit 2; }
 
@@ -33,8 +37,10 @@ while [ $# -gt 0 ]; do
     --prefix) PREFIX="${2:-}"; shift 2 ;;
     --cli) CLI_REL="${2:-}"; CLI_REL_SET=1; shift 2 ;;
     --port) PORT="${2:-}"; shift 2 ;;
+    --https-port) HTTPS_PORT="${2:-}"; shift 2 ;;
     --php) PHP_BIN="${2:-}"; shift 2 ;;
     --strict-health) STRICT_HEALTH=1; shift ;;
+    --no-site) NO_SITE=1; shift ;;
     --json) JSON=1; shift ;;
     --check) shift ;;
     -h|--help) usage ;;
@@ -52,8 +58,9 @@ if [ "$CLI_REL_SET" -eq 0 ]; then
     *) CLI_REL="bin/tvatask" ;;
   esac
 fi
+IS_RECORDER=0
 case "$SUBSYSTEM" in
-  live-recorder|recorder) HEALTH_PATH="/health" ;;
+  live-recorder|recorder) IS_RECORDER=1; HEALTH_PATH="/health"; [ -n "$HTTPS_PORT" ] || HTTPS_PORT=18343 ;;
   *) HEALTH_PATH="/api/v1/health" ;;
 esac
 
@@ -199,6 +206,157 @@ if [ -n "$PORT" ] && command -v curl >/dev/null 2>&1; then
   fi
 else
   add WARN health "跳过（需要 --port 与 curl）"
+fi
+
+# 7) recorder 验收补充（B4/B5）：管理台可达性/访问配置/初始凭据/证书 SAN/同机端口
+if [ "$IS_RECORDER" -eq 1 ]; then
+  PUBLIC_HOST=""
+  ALLOWED_HOSTS=""
+  TRUSTED_PROXIES=""
+  METRICS_MODE=""
+  if [ -n "$PHP_BIN" ] && [ -x "$PHP_BIN" ] && [ -f "$PREFIX/src/bootstrap.php" ]; then
+    info="$(TVA_VERIFY_PREFIX="$PREFIX" "$PHP_BIN" -r '
+      require getenv("TVA_VERIFY_PREFIX") . "/src/bootstrap.php";
+      $c = \Tva\Recorder\Support\Config::load(getenv("TVA_VERIFY_PREFIX"));
+      echo "PUBLIC_HOST=" . str_replace(["\r", "\n"], "", (string)($c["server"]["public_host"] ?? "")) . "\n";
+      echo "ALLOWED_HOSTS=" . implode(",", array_map("strval", (array)($c["server"]["allowed_hosts"] ?? []))) . "\n";
+      echo "TRUSTED_PROXIES=" . implode(",", array_map("strval", (array)($c["access"]["trusted_proxies"] ?? []))) . "\n";
+      echo "METRICS_MODE=" . (string)($c["access"]["metrics"] ?? "") . "\n";
+    ' 2>/dev/null || true)"
+    PUBLIC_HOST="$(printf '%s\n' "$info" | sed -n 's/^PUBLIC_HOST=//p' | head -1)"
+    ALLOWED_HOSTS="$(printf '%s\n' "$info" | sed -n 's/^ALLOWED_HOSTS=//p' | head -1)"
+    TRUSTED_PROXIES="$(printf '%s\n' "$info" | sed -n 's/^TRUSTED_PROXIES=//p' | head -1)"
+    METRICS_MODE="$(printf '%s\n' "$info" | sed -n 's/^METRICS_MODE=//p' | head -1)"
+  else
+    add WARN recorder-config "无法读取 recorder 配置（PHP 或 src/bootstrap.php 缺失）"
+  fi
+
+  if [ -n "$PORT" ] && command -v curl >/dev/null 2>&1; then
+    hbody="$(curl -s -m 3 "http://127.0.0.1:$PORT$HEALTH_PATH" 2>/dev/null || true)"
+    if printf '%s' "$hbody" | grep -q '"service":"live-recorder"' \
+       && printf '%s' "$hbody" | grep -q '"status":"ok"' \
+       && printf '%s' "$hbody" | grep -q '"ok":true' \
+       && ! printf '%s' "$hbody" | grep -Eqi '"(lease|owner|fencing|pid|running_pid|run_path|output_dir)"'; then
+      add PASS health-dto "新 /health DTO（service/version/status，无内部字段）"
+    else
+      add FAIL health-dto "健康响应不符合新 DTO 或含内部字段"
+    fi
+    if [ -n "$METRICS_MODE" ]; then
+      mcode="$(curl -s -o /dev/null -w '%{http_code}' --max-redirs 0 -m 3 "http://127.0.0.1:$PORT/metrics" 2>/dev/null || true)"
+      [ -n "$mcode" ] || mcode="000"
+      case "$METRICS_MODE" in
+        token) if [ "$mcode" = "401" ]; then add PASS metrics-policy "/metrics 匿名 401（策略 token）"; else add FAIL metrics-policy "/metrics 匿名返回 $mcode（策略 token 应 401）"; fi ;;
+        public) if [ "$mcode" = "200" ]; then add PASS metrics-policy "/metrics 匿名 200（策略 public）"; else add FAIL metrics-policy "/metrics 匿名返回 $mcode（策略 public 应 200）"; fi ;;
+        local) if [ "$mcode" = "200" ]; then add PASS metrics-policy "/metrics 本机 200（策略 local）"; else add FAIL metrics-policy "/metrics 本机返回 $mcode（策略 local 应 200）"; fi ;;
+        *) add WARN metrics-policy "未知 access.metrics 策略：$METRICS_MODE" ;;
+      esac
+    fi
+  fi
+
+  if [ -n "$TRUSTED_PROXIES" ]; then
+    add PASS trusted-proxies "access.trusted_proxies=$TRUSTED_PROXIES"
+  else
+    add WARN trusted-proxies "access.trusted_proxies 未配置（Caddy/FrankenPHP 反代下管理面可能 308 循环）"
+  fi
+  if [ -n "$PUBLIC_HOST" ] || [ -n "$ALLOWED_HOSTS" ]; then
+    add PASS public-host "public_host=${PUBLIC_HOST:-（空）} allowed_hosts=${ALLOWED_HOSTS:-（空）}"
+  else
+    add WARN public-host "public_host/allowed_hosts 未配置（HTTP→HTTPS 308 将回退 localhost）"
+  fi
+
+  if [ "$NO_SITE" -eq 1 ]; then
+    add WARN site-checks "已跳过（--no-site：未安装站点）"
+  elif [ -n "$HTTPS_PORT" ] && command -v curl >/dev/null 2>&1; then
+    scode="$(curl -sk -o /dev/null -w '%{http_code}' --max-redirs 0 -m 5 "https://127.0.0.1:$HTTPS_PORT/admin/signin" 2>/dev/null || true)"
+    [ -n "$scode" ] || scode="000"
+    if [ "$scode" = "200" ]; then
+      add PASS admin-signin "HTTPS /admin/signin 200（无 308 循环）"
+    else
+      add FAIL admin-signin "HTTPS /admin/signin 返回 $scode（期望 200；检查 trusted_proxies/public_host 与站点）"
+    fi
+
+    acode="$(curl -sk -o /dev/null -w '%{http_code}' --max-redirs 0 -m 5 "https://127.0.0.1:$HTTPS_PORT/api/v1/tasks" 2>/dev/null || true)"
+    [ -n "$acode" ] || acode="000"
+    if [ "$acode" = "401" ]; then
+      add PASS api-anon "HTTPS /api/v1/tasks 匿名 401"
+    else
+      add FAIL api-anon "HTTPS /api/v1/tasks 匿名返回 $acode（期望 401）"
+    fi
+
+    check_host="$PUBLIC_HOST"
+    if [ -z "$check_host" ] && [ -n "$ALLOWED_HOSTS" ]; then
+      check_host="$(printf '%s' "$ALLOWED_HOSTS" | cut -d, -f1)"
+    fi
+    if [ -n "$check_host" ]; then
+      hdr="/tmp/tva-verify-h.$$"
+      hcode="$(curl -s -o /dev/null -D "$hdr" -w '%{http_code}' --max-redirs 0 -m 5 -H "Host: $check_host" "http://127.0.0.1:$PORT/admin" 2>/dev/null || true)"
+      [ -n "$hcode" ] || hcode="000"
+      loc="$(awk 'BEGIN{IGNORECASE=1} /^location:/{sub(/^[^:]*:[[:space:]]*/,""); print; exit}' "$hdr" 2>/dev/null | tr -d '\r')"
+      rm -f "$hdr"
+      if [ "$hcode" = "308" ] && printf '%s' "$loc" | grep -q "^https://$check_host"; then
+        add PASS admin-http-308 "HTTP /admin 308 -> $loc"
+      else
+        add FAIL admin-http-308 "HTTP /admin 返回 $hcode，Location=$loc（期望 308 且指向 https://$check_host）"
+      fi
+    else
+      add WARN admin-http-308 "未配置 public_host/allowed_hosts，跳过 308 目标校验"
+    fi
+
+    admin_init="$PREFIX/var/state/admin-init.txt"
+    if [ -f "$admin_init" ]; then
+      amode="$(stat -c '%a' "$admin_init" 2>/dev/null || echo '?')"
+      aowner="$(stat -c '%u:%g' "$admin_init" 2>/dev/null || echo '?')"
+      downer="$(stat -c '%u:%g' "$PREFIX/var/state" 2>/dev/null || echo '?')"
+      if { [ "$amode" = "600" ] || [ "$amode" = "0600" ]; } && [ "$aowner" = "$downer" ]; then
+        add PASS admin-init "初始管理员凭据 0600 且属主与状态目录一致"
+      else
+        add FAIL admin-init "初始管理员凭据权限/属主不符（mode=$amode owner=$aowner state_owner=$downer）"
+      fi
+    else
+      add WARN admin-init "尚未生成（daemon 首次启动后生成；确认 daemon 已启动）"
+    fi
+
+    caddy_dir="${FRAMPP_HOME:-/opt/frampp}/etc/caddy.d"
+    frag=""
+    for cand in "$caddy_dir/live-recorder.caddy" "$caddy_dir/$SUBSYSTEM.caddy" "$caddy_dir/recorder.caddy"; do
+      if [ -f "$cand" ]; then frag="$cand"; break; fi
+    done
+    cert=""
+    if [ -n "$frag" ]; then cert="$(awk '/^[[:space:]]*tls[[:space:]]/{print $2; exit}' "$frag" 2>/dev/null)"; fi
+    [ -n "$cert" ] || cert="$PREFIX/var/state/tls/internal-cert.pem"
+    if [ -f "$cert" ] && command -v openssl >/dev/null 2>&1; then
+      ctext="$(openssl x509 -in "$cert" -noout -text 2>/dev/null || true)"
+      san_host="$PUBLIC_HOST"
+      if [ -z "$san_host" ] && [ -n "$ALLOWED_HOSTS" ]; then san_host="$(printf '%s' "$ALLOWED_HOSTS" | cut -d, -f1)"; fi
+      if [ -n "$san_host" ]; then
+        case "$san_host" in
+          \[*\]:*) san_host="${san_host%]:*}"; san_host="${san_host#\[}" ;;
+          *:*) if [ "$(printf '%s' "$san_host" | awk -F: '{print NF}')" -eq 2 ] && printf '%s' "${san_host##*:}" | grep -Eq '^[0-9]+$'; then san_host="${san_host%:*}"; fi ;;
+        esac
+        if printf '%s' "$ctext" | grep -q "DNS:${san_host}" || printf '%s' "$ctext" | grep -q "IP Address:${san_host}"; then
+          add PASS cert-san "HTTPS 证书 SAN 包含 $san_host"
+        else
+          add FAIL cert-san "HTTPS 证书 SAN 不含 $san_host（cert=$cert）"
+        fi
+      else
+        add WARN cert-san "未配置 public_host/allowed_hosts，无法校验 SAN 主机名"
+      fi
+    else
+      add WARN cert-san "证书文件或 openssl 不可用：$cert"
+    fi
+
+    for p in 8080 8081; do
+      pcode="$(curl -s -o /dev/null -w '%{http_code}' -m 2 "http://127.0.0.1:$p/" 2>/dev/null || true)"
+      [ -n "$pcode" ] || pcode="000"
+      if [ "$pcode" != "000" ]; then
+        add PASS "port-$p" "$p 可达（$pcode；未受本次站点安装影响）"
+      else
+        add WARN "port-$p" "$p 未监听或不可达（非 frampp 环境可忽略）"
+      fi
+    done
+  else
+    add WARN site-checks "跳过（缺少 HTTPS 端口或 curl）"
+  fi
 fi
 
 if [ "$JSON" -eq 1 ]; then

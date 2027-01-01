@@ -131,12 +131,12 @@ sed "s/__EDITION__/$STAMP_EDITION/" "$(cd "$(dirname "$0")" && pwd)/edition.php.
 
 # 运行态/本地数据不透传播（即使源目录里误放了也不入包）
 rm -rf "$PKG/var" "$PKG/.git" "$PKG/config/secrets.json" \
-       "$PKG/config/publish.json" "$PKG/config/runtime.json" \
+       "$PKG/config/publish.json" "$PKG/config/runtime.json" "$PKG/config/deploy.json" \
        "$PKG/config/tvlist/.archive" "$PKG/config/tvlist"/.staging-* 2>/dev/null
 # 数据库/令牌/pepper/初始密码/证书私钥不入包（按文件名统一剔除并打印）
 find "$PKG" -type f \( \
     -name '*.sqlite' -o -name '*.sqlite-wal' -o -name '*.sqlite-shm' \
-    -o -name 'api-token.txt' -o -name 'api_token.txt' \
+    -o -name 'api-token.txt' -o -name 'api_token.txt' -o -name 'admin-init.txt' \
     -o -name '*pepper*' -o -name '*initial*pass*' -o -name '*initial-password*' \
     -o -name '*.pem' -o -name '*.key' -o -name '*.p12' -o -name '*.pfx' \
   \) -print -delete 2>/dev/null || true
@@ -145,7 +145,7 @@ if [ "$WITH_TESTS" -eq 0 ]; then rm -rf "$PKG/tests"; fi
 # 安装脚本随包（安装时不需要再找 shared/）
 HERE="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$PKG/install"
-for f in check-env.sh install-runtime.sh init-dirs.sh install-service.sh install-site.sh install.sh uninstall-service.sh verify.sh uninstall.sh upgrade.sh; do
+for f in check-env.sh install-runtime.sh init-dirs.sh install-service.sh install-site.sh install.sh uninstall-service.sh verify.sh uninstall.sh upgrade.sh recorder-apply-proxies.php; do
   [ -f "$HERE/$f" ] && cp -a "$HERE/$f" "$PKG/install/$f" && chmod +x "$PKG/install/$f"
 done
 cp -a "$HERE/../README.md" "$PKG/install/README.md" 2>/dev/null || true
@@ -344,8 +344,11 @@ cd $NAME
 INSTALL_DIR=/opt/streaming2026/$SUBSYSTEM
 
 # 推荐：一键安装（环境检查 → 目录/代码 → 站点 → 冒烟）；默认不装 systemd
-sudo ./install/install.sh --subsystem $SUBSYSTEM --port $PORT --skip-runtime
+sudo ./install/install.sh --subsystem $SUBSYSTEM --port $PORT --public-host <对外域名> --skip-runtime
 # 运行时未装：改用 --runtime-package /path/frampp-*.run --runtime-sha256 <hex>
+# 部署配置（必配）：--public-host <域名>（或并配 --allowed-hosts a,b）与 --trusted-proxies 127.0.0.1
+# （默认 --trusted-proxies 127.0.0.1；同机 Caddy/FrankenPHP 反代到 PHP 必须配置，否则管理面 308 循环）
+# 也可用环境变量：TVA_RECORDER_PUBLIC_HOST / TVA_RECORDER_ALLOWED_HOSTS / TVA_RECORDER_TRUSTED_PROXIES
 # 只读检查：./install/install.sh --subsystem $SUBSYSTEM --check
 # 预演：    ./install/install.sh --subsystem $SUBSYSTEM --dry-run
 
@@ -358,9 +361,9 @@ sudo ./install/install.sh --subsystem $SUBSYSTEM --port $PORT --skip-runtime
 ./install/check-env.sh --subsystem $SUBSYSTEM
 ./install/init-dirs.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR"
 ./install/install-runtime.sh --check --prefix /opt/frampp
-./install/install-site.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --port $PORT
+./install/install-site.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --port $PORT --public-host <对外域名>
 "\$INSTALL_DIR/bin/start.sh"
-./install/verify.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --port $PORT --strict-health
+./install/verify.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --port $PORT --https-port $HTTPS_PORT --strict-health
 \`\`\`
 
 ### 2.1 站点与证书
@@ -383,30 +386,58 @@ sudo firewall-cmd --list-ports
 # sudo ufw allow $PORT/tcp; sudo ufw allow $HTTPS_PORT/tcp
 \`\`\`
 
+### 2.2 访问控制与反向代理必配（B4）
+- **\`access.trusted_proxies\`（必配）**：同机 Caddy/FrankenPHP 终止 TLS 通过 \`127.0.0.1\` 反代到 PHP；不配置时应用把 HTTPS 当 HTTP，管理面 GET 会 308 循环。安装脚本默认写入 \`127.0.0.1\`；可在 \`config/deploy.json\` 或 \`rec_settings\` 中改（唯一运行时可写来源是 \`rec_settings\`；\`config/deploy.json\` 仅首次默认值）。
+- **\`server.public_host\` / \`allowed_hosts\`（必配）**：HTTP→HTTPS 308 的 Location 使用 \`public_host\`；不配置会安全回退 \`https://localhost:$HTTPS_PORT/...\`。安装命令传 \`--public-host <对外域名>\`（或 \`--allowed-hosts\`），也可用环境变量 \`TVA_RECORDER_PUBLIC_HOST\`/\`TVA_RECORDER_ALLOWED_HOSTS\`。
+- 安装脚本把上述值写到 \`\$INSTALL_DIR/config/deploy.json\`（0600，**不入发行包**）：
+  \`\`\`json
+  {"public_host":"rec.example.com","allowed_hosts":[],"trusted_proxies":["127.0.0.1"]}
+  \`\`\`
+  应用启动/请求时读取该文件默认值，环境变量（\`TVA_RECORDER_*\`）优先，\`rec_settings\` 中的显式值优先级最高。
+- \`config/deploy.json\` 已存在时升级/重装保留；如手工安装可执行
+  \`TVA_RECORDER_PREFIX="\$INSTALL_DIR" TVA_RECORDER_TRUSTED_PROXIES=127.0.0.1 /opt/frampp/bin/php "\$INSTALL_DIR/install/recorder-apply-proxies.php"\`
+  把 trusted proxies 应用到现有状态库。
+- 证书替换：把证书/私钥放到 \`\$INSTALL_DIR/var/state/tls/internal-cert.pem\` / \`internal-key.pem\`（或 \`install-site.sh --cert <pem> --key <pem>\` 指向已有文件）；替换后完整重启 FrankenPHP。自签证书 \`--host <域名>\` 会写入 SAN，正式证书请确认 SAN 包含 \`public_host\`。
+- \`verify.sh\` 会检查 \`trusted_proxies\`/\`public_host\`、HTTPS \`/admin/signin\` 200（无 308 循环）、HTTP \`/admin\` 308 Location、匿名 API 401、\`/metrics\` 策略、初始凭据权限/属主、证书 SAN 与 8080/8081；未配置项按 PASS/WARN/FAIL 输出。
+
 ## 3. 目录与首次配置
 - 站点根为 \`\$INSTALL_DIR/public\`（\`htdocs/\` 不用于 recorder）。
 - \`config/\` 与 \`var/\` 权限 \`0700\`；\`var/recordings/loop\`、\`var/recordings/archive\` 为循环/归档存储根（\`init-dirs.sh\` 创建）。
 - 任务/计划配置：\`config/rec/*.rclist\`（参考 \`config/rec/example-*.rclist\`）；修改后由控制面/daemon 生效。
 - **API 令牌**：\`\$INSTALL_DIR/var/state/api-token.txt\`，由守护进程首次启动生成（\`0600\`）；也可通过环境变量 \`TVA_API_TOKEN\` 指定。请求头用 \`Authorization: Bearer <token>\` 或 \`X-Api-Token: <token>\`。
-- **管理台登录/初始用户名密码（当前 0.1.0 测试版）**：未实现（R3/R0-04），不要伪造或假设默认账号；当前只提供 API 令牌、\`/health\`、\`/metrics\` 与公开播放路径。后续版本若提供管理台登录，按该版本自带说明完成初始凭据交接（不写入日志/仓库/页面）。
-- 不要在本机/目标机打印令牌或写入日志；备份/交接按 0600 文件或密钥卡传递。
+- **管理台与初始管理员凭据**：\`/admin\` 管理台已实现（B4）。守护进程首次启动生成 \`\$INSTALL_DIR/var/state/admin-init.txt\`（\`0600\`，属主为运行用户，内容为 \`username=admin\` 与一次性随机 \`password\`）；**不写日志/页面/发行包，没有默认密码**。管理员访问 \`https://<public_host>:$HTTPS_PORT/admin/signin\` 登录，首次登录强制改密；改密后 \`admin-init.txt\` 自动删除且旧会话失效。
+- 交接：只提示 \`admin-init.txt\` 路径，不打印口令；首次登录后立即改密。\`verify.sh\` 检查该文件权限与属主。
+- 不要在本机/目标机打印口令/令牌或写入日志；备份/交接按 0600 文件或密钥卡传递。
 
 ## 4. 启动、冒烟与验收
 \`\`\`bash
 "\$INSTALL_DIR/bin/start.sh"            # 启动 daemon（默认无 systemd；bin/status.sh 看状态）
 "\$INSTALL_DIR/bin/stop.sh"             # 停止 daemon（先停录制进程并收尾）
 "\$INSTALL_DIR/bin/status.sh"
+# health / 管理台 / 鉴权（自签证书用 -k；按部署配置的 HTTPS 端口）
 curl -s -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:$PORT$HEALTH_PATH     # 期望 200
-curl -sk -o /dev/null -w '%{http_code}\\n' https://127.0.0.1:$HTTPS_PORT$HEALTH_PATH  # 自签 -k，期望 200
+curl -sk -o /dev/null -w '%{http_code}\\n' https://127.0.0.1:$HTTPS_PORT$HEALTH_PATH  # 期望 200
+curl -sk -o /dev/null -w '%{http_code}\\n' https://127.0.0.1:$HTTPS_PORT/admin/signin  # 期望 200（不得 308 循环）
+curl -s -o /dev/null -w '%{http_code} %{redirect_url}\\n' http://127.0.0.1:$PORT/admin  # 期望 308 到 public_host
+curl -sk -o /dev/null -w '%{http_code}\\n' https://127.0.0.1:$HTTPS_PORT/api/v1/tasks  # 匿名期望 401
+cat "\$INSTALL_DIR/var/state/admin-init.txt"   # 仅本机一次性交接；不要打印/记录到日志；首次登录后改密即删除
 TOKEN=\$(tr -d '\\r\\n' < "\$INSTALL_DIR/var/state/api-token.txt")
-curl -s -H "Authorization: Bearer \$TOKEN" http://127.0.0.1:$PORT/api/v1/tasks | head -c 400
-curl -s -H "X-Api-Token: \$TOKEN" http://127.0.0.1:$PORT/api/v1/tasks | head -c 400
-# 建议放入一条测试 ring 任务并启动 daemon 后检查：
+curl -sk -H "Authorization: Bearer \$TOKEN" https://127.0.0.1:$HTTPS_PORT/api/v1/tasks | head -c 400
+# 建议放入一条测试 loop/归档计划并启动 daemon 后检查：
 # curl -s -o /tmp/ts.m3u8 -w '%{http_code}\\n' http://127.0.0.1:$PORT/timeshift/<channel>/index.m3u8
 \`\`\`
-- \`verify.sh --strict-health\` 使用子系统健康路径（recorder 为 \`$HEALTH_PATH\`），不是 \`/api/v1/health\`。
-- 当前 0.1.0：\`/metrics\` 尚未接入 R0-08 访问控制，可能匿名可读；上线前按安全口径确认。
+- \`verify.sh --strict-health\` 使用子系统健康路径（recorder 为 \`$HEALTH_PATH\`），不是 \`/api/v1/health\`；同时检查 trusted_proxies/public_host、管理台可达、凭据文件权限、证书 SAN 等（详见第 2.2 节）。
+- \`/metrics\` 默认策略 \`token\`（匿名 401）；\`/health\` 返回新 DTO（不含 lease/pid/owner/fencing 等内部字段）。
 - 视频/切片健康可用 \`ffprobe\` 检查；录制的真实源必须在目标机可达。
+
+### 4.1 验收清单（建议逐项留证据）
+1. \`/health\` HTTP $PORT / HTTPS $HTTPS_PORT 均 200，新 DTO 不含内部字段；\`verify.sh --strict-health --https-port $HTTPS_PORT\` PASS。
+2. \`/admin\` HTTP→HTTPS 308 Location 指向 \`https://<public_host>:$HTTPS_PORT/admin\`；HTTPS \`/admin/signin\` 200；无 308 循环。
+3. 初始管理员登录→首次强制改密→总览/循环/时移回看/计划/归档/存储/事件/系统/API/访问策略页面可打开；Cookie 带 Secure/HttpOnly；CSRF 缺失 POST 403；登出。
+4. 循环录制任务 RUNNING 并有可 \`ffprobe\` 的新切片；时移 200；\`/replay\` 200 含 ENDLIST。
+5. 归档计划（instant/scheduled）窗口结束自动归档，\`/archive/.../index.m3u8\` 200 且 ENDLIST；删除计划归档保留。
+6. API Key：创建/使用/轮换/吊销权限符合 scope；匿名 API 401；\`/metrics\` 按策略。
+7. 备份恢复演练：状态库/配置/存储设置可恢复；升级保留 \`config/\`、\`var/\`（含 deploy.json 与管理员/API Key），回滚可用。
 
 ## 5. 升级与回滚
 升级用**新包里的** \`install/upgrade.sh\`：
@@ -414,9 +445,14 @@ curl -s -H "X-Api-Token: \$TOKEN" http://127.0.0.1:$PORT/api/v1/tasks | head -c 
 ./install/upgrade.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --from <新版本包目录或 tar.gz> --port $PORT
 ./install/upgrade.sh --subsystem $SUBSYSTEM --prefix "\$INSTALL_DIR" --rollback <备份名> --port $PORT
 \`\`\`
-- 升级保留 \`config/\`、\`var/\`、\`var/recordings/\`；只替换代码目录（\`bin/src/public/shared/templates/plugins/install\` 中存在的部分）。
+- 升级保留 \`config/\`、\`var/\`、\`var/recordings/\`（含 \`config/deploy.json\`、状态库、\`admin-init.txt\`/管理员、API Key）；只替换代码目录（\`bin/src/public/shared/templates/plugins/install\` 中存在的部分）。升级前请备份 code/config/state/log。
 - 升级/回滚使用状态库 \`recorder.sqlite\`、配置目录 \`config/rec/\`、运维 CLI \`bin/tvarec\`；当前 CLI 暂无 \`init-db\` 时升级会记 WARN 跳过迁移，由 daemon 首次/启动自动迁移。
-- 安装/升级失败时自动回滚；手工回滚：停 daemon → 移除站点片段 → \`frampp restart frankenphp\` → 关闭防火墙端口。
+- 安装/升级失败时自动回滚；手工回滚步骤：
+  1. 停 daemon：\`"\$INSTALL_DIR/bin/stop.sh" --prefix "\$INSTALL_DIR"\`
+  2. 从升级前备份恢复代码/配置/状态库（保留备份）；确保 \`config/deploy.json\`、\`var/state/admin-init.txt\`（如仍在）权限属主正确
+  3. 若站点片段有变化：\`frampp restart frankenphp\`（勿用 reload）
+  4. 启动 daemon 并用 \`verify.sh\` 验证
+- 注意：\`config/recorder.php\` 是应用配置（含 deploy.json 读取钩子），升级时需要随代码更新；\`config/rec/\`、\`config/deploy.json\` 属于部署数据必须保留。手工升级请从新包复制 \`config/recorder.php\`（及 \`config/edition.php\`），不要删除 \`config/rec/\` 和 \`deploy.json\`。
 
 ## 6. 卸载
 \`\`\`bash

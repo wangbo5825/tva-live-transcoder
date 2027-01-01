@@ -4,7 +4,8 @@
 # 契约见 ../README.md 第 5 节（升级/回滚为补充项）：
 #   upgrade.sh：备份 → 停服务 → 换代码 → 迁移 → 冒烟 → 起服务 → （失败自动回滚）
 #   备份内容：SQLite 状态库（VACUUM INTO 快照）、config/ 全量、旧代码、manifest.json
-#   只替换代码目录，config/ 与 var/ 原地不动；dist 里 config/ 只补新增文件，绝不覆盖
+#   只替换代码目录，config/ 与 var/ 原地不动；dist 里 config/ 只补新增文件，但应用默认配置
+#   （config/recorder.php、config/edition.php）随包刷新（升级前 config/ 全量备份，回滚可恢复）
 #   幂等：重复执行只多一份备份，不叠加其它副作用；备份按 --keep 保留最近 N 份
 #   只检查：--check 只读，不触碰服务与文件
 #   单频道回滚：--restore-channel <name> [--backup <id>] 从备份恢复单个频道配置
@@ -522,6 +523,14 @@ swap_code() { # $1=dist dir
       if [ ! -e "$PREFIX/$f" ]; then
         mkdir -p "$PREFIX/$(dirname "$f")"
         cp -a "$dist/$f" "$PREFIX/$f"
+      fi
+    done
+    # 应用默认配置随包刷新（部署数据 config/rec、config/deploy.json、runtime.json 等不受影响；
+    # 升级前 config/ 已全量备份到 config.tar.gz，回滚可恢复旧版）。
+    for f in config/recorder.php config/edition.php; do
+      if [ -f "$dist/$f" ]; then
+        mkdir -p "$PREFIX/$(dirname "$f")"
+        cp -a "$dist/$f" "$PREFIX/$f" || { rm -rf "$stage" "$old"; return 1; }
       fi
     done
   fi

@@ -7,6 +7,7 @@
 #        [--port 18100] [--php /opt/frampp/bin/php] [--run-as <用户>]
 #        [--supervisor none|systemd|systemd-user|auto]   （默认 none：不装系统服务，用 bin/start.sh 启停）
 #        [--runtime-package /path/frampp-*.run --runtime-sha256 <hex> | --skip-runtime]
+#        [--public-host <域名>] [--allowed-hosts a,b] [--trusted-proxies 127.0.0.1]
 #        [--no-site] [--check | --dry-run]
 #
 # 默认流程：环境检查 → 目录/代码 → 运行时 → 站点 → 冒烟；安装后执行 <prefix>/bin/start.sh 启动。
@@ -30,6 +31,9 @@ CHECK=0
 DRY=0
 SUPERVISOR="none"
 RUN_AS="root"
+PUBLIC_HOST="${TVA_RECORDER_PUBLIC_HOST:-}"
+ALLOWED_HOSTS="${TVA_RECORDER_ALLOWED_HOSTS:-}"
+TRUSTED_PROXIES="${TVA_RECORDER_TRUSTED_PROXIES:-}"
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PKG_ROOT="$(cd "$HERE/.." && pwd)"
@@ -48,6 +52,9 @@ while [ $# -gt 0 ]; do
     --no-site) NO_SITE=1; shift ;;
     --supervisor) SUPERVISOR="${2:-}"; shift 2 ;;
     --run-as) RUN_AS="${2:-}"; shift 2 ;;
+    --public-host) PUBLIC_HOST="${2:-}"; shift 2 ;;
+    --allowed-hosts) ALLOWED_HOSTS="${2:-}"; shift 2 ;;
+    --trusted-proxies) TRUSTED_PROXIES="${2:-}"; shift 2 ;;
     --check) CHECK=1; shift ;;
     --dry-run) DRY=1; shift ;;
     -h|--help) usage ;;
@@ -95,10 +102,15 @@ case "$SUBSYSTEM" in
   vod) default_port=18400 ;;
   *) default_port=18100 ;;
 esac
+IS_RECORDER=0
 case "$SUBSYSTEM" in
-  live-recorder|recorder) HEALTH_PATH="/health" ;;
+  live-recorder|recorder) IS_RECORDER=1; HEALTH_PATH="/health" ;;
   *) HEALTH_PATH="/api/v1/health" ;;
 esac
+if [ "$IS_RECORDER" -eq 1 ] && [ -z "$TRUSTED_PROXIES" ]; then
+  # 同机 Caddy/FrankenPHP 反代到 PHP 的来源（与 install-site.sh 默认一致）；可在命令行/环境显式覆盖。
+  TRUSTED_PROXIES="127.0.0.1"
+fi
 [ -n "$PREFIX" ] || PREFIX="/opt/streaming2026/$SUBSYSTEM"
 [ -n "$PORT" ] || PORT="$default_port"
 
@@ -261,9 +273,34 @@ step 5 "站点与端口"
 if [ "$NO_SITE" -eq 1 ]; then
   echo "  （--no-site：跳过站点配置）"
 else
-  run bash "$HERE/install-site.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --port "$PORT" || fail "站点安装" "sudo bash install/install-site.sh --subsystem $SUBSYSTEM --prefix $PREFIX --port $PORT"
+  site_args=(--subsystem "$SUBSYSTEM" --prefix "$PREFIX" --port "$PORT")
+  if [ "$IS_RECORDER" -eq 1 ]; then
+    [ -n "$PUBLIC_HOST" ] && site_args+=(--public-host "$PUBLIC_HOST")
+    [ -n "$ALLOWED_HOSTS" ] && site_args+=(--allowed-hosts "$ALLOWED_HOSTS")
+    [ -n "$TRUSTED_PROXIES" ] && site_args+=(--trusted-proxies "$TRUSTED_PROXIES")
+    [ -n "$PHP_BIN" ] && site_args+=(--php "$PHP_BIN")
+    if [ -z "$PUBLIC_HOST" ] && [ -z "$ALLOWED_HOSTS" ]; then
+      echo "  [WARN] 未指定 --public-host/--allowed-hosts：公网 HTTP→HTTPS 308 可能回退到 localhost；请用 --public-host <域名> 或 TVA_RECORDER_PUBLIC_HOST 指定"
+    fi
+  fi
+  run bash "$HERE/install-site.sh" "${site_args[@]}" || fail "站点安装" "sudo bash install/install-site.sh --subsystem $SUBSYSTEM --prefix $PREFIX --port $PORT"
   echo "  重载 FrankenPHP（Caddy 热重载可能因既有 access_filter 实例名重复而失败，使用 frampp restart 完整重启）"
   run bash -c "FRAMPP_HOME=\${FRAMPP_HOME:-/opt/frampp}; \$FRAMPP_HOME/bin/frampp restart frankenphp >/dev/null 2>&1 || true"
+  if [ "$IS_RECORDER" -eq 1 ]; then
+    if [ "$DRY" -eq 1 ]; then
+      echo "  + 应用 access.trusted_proxies=$TRUSTED_PROXIES（$HERE/recorder-apply-proxies.php）"
+    elif [ -n "$PHP_BIN" ] && [ -x "$PHP_BIN" ] && [ -f "$HERE/recorder-apply-proxies.php" ]; then
+      applied=0
+      if [ "$(id -u)" -eq 0 ] && [ "$RUN_AS" != "root" ] && command -v runuser >/dev/null 2>&1; then
+        runuser -u "$RUN_AS" -- env TVA_RECORDER_PREFIX="$PREFIX" TVA_RECORDER_TRUSTED_PROXIES="$TRUSTED_PROXIES" "$PHP_BIN" "$HERE/recorder-apply-proxies.php" && applied=1 || true
+      else
+        TVA_RECORDER_PREFIX="$PREFIX" TVA_RECORDER_TRUSTED_PROXIES="$TRUSTED_PROXIES" "$PHP_BIN" "$HERE/recorder-apply-proxies.php" && applied=1 || true
+      fi
+      [ "$applied" -eq 1 ] || echo "  [WARN] access.trusted_proxies 未自动应用；daemon 启动后执行：TVA_RECORDER_PREFIX=$PREFIX TVA_RECORDER_TRUSTED_PROXIES=$TRUSTED_PROXIES $PHP_BIN $HERE/recorder-apply-proxies.php"
+    else
+      echo "  [WARN] 未找到 PHP 或 recorder-apply-proxies.php，未应用 access.trusted_proxies（deploy.json 默认值在首次启动生效）"
+    fi
+  fi
 fi
 
 step 6 "冒烟验证"
@@ -290,9 +327,9 @@ if [ "$DRY" -eq 0 ] && [ "$STRICT_HEALTH" -eq 1 ] && command -v curl >/dev/null 
   echo "  （健康检查等待 ${waited}s，HTTP ${code}）"
 fi
 if [ "$STRICT_HEALTH" -eq 1 ]; then
-  run bash "$HERE/verify.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --port "$PORT" --strict-health $(php_flag) || fail "冒烟验证" "sudo bash install/verify.sh --subsystem $SUBSYSTEM --prefix $PREFIX --port $PORT --strict-health $(php_flag)"
+  run bash "$HERE/verify.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --port "$PORT" --strict-health $(php_flag) $( [ "$NO_SITE" -eq 1 ] && echo --no-site ) || fail "冒烟验证" "sudo bash install/verify.sh --subsystem $SUBSYSTEM --prefix $PREFIX --port $PORT --strict-health $(php_flag)"
 else
-  run bash "$HERE/verify.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --port "$PORT" $(php_flag) || fail "冒烟验证" "sudo bash install/verify.sh --subsystem $SUBSYSTEM --prefix $PREFIX --port $PORT $(php_flag)"
+  run bash "$HERE/verify.sh" --subsystem "$SUBSYSTEM" --prefix "$PREFIX" --port "$PORT" $(php_flag) $( [ "$NO_SITE" -eq 1 ] && echo --no-site ) || fail "冒烟验证" "sudo bash install/verify.sh --subsystem $SUBSYSTEM --prefix $PREFIX --port $PORT $(php_flag)"
 fi
 
 echo
@@ -303,7 +340,10 @@ fi
 echo "安装完成：PASS，FAIL=0"
 if [ "$SUBSYSTEM" = "live-recorder" ] || [ "$SUBSYSTEM" = "recorder" ]; then
   echo "站点：http://127.0.0.1:$PORT$HEALTH_PATH"
-  echo "API 令牌：$PREFIX/var/state/api-token.txt（守护进程首次启动生成，0600；当前 0.1.0 测试版无管理台登录）"
+  echo "管理台：https://${PUBLIC_HOST:-127.0.0.1}:18343/admin （登录页 /admin/signin）"
+  echo "初始管理员凭据：$PREFIX/var/state/admin-init.txt（daemon 首次启动生成，0600，仅首次交接；首次登录强制改密，文件随即删除；不要打印/写日志）"
+  echo "API 令牌：$PREFIX/var/state/api-token.txt（守护进程首次启动生成，0600）"
+  echo "访问控制配置：$PREFIX/config/deploy.json（public_host/trusted_proxies；HTTP→HTTPS 308 与管理面反代依赖）"
 else
   echo "管理台：http://127.0.0.1:$PORT/admin"
 fi
