@@ -681,6 +681,19 @@ final class HttpKernel
             $this->handlePreviewImage($this->safeName(rawurldecode($m[1])), rawurldecode($m[2]), $principal);
             return;
         }
+        // 2026-12-31（1.0.5）：按 preview.retention 手动清理该频道过期预览图（仅管理员会话 + CSRF；写操作走控制面）。
+        if (preg_match('#^/api/v1/channels/([^/]+)/previews/cleanup$#', $path, $m) === 1) {
+            if ($method !== 'POST') {
+                throw new HttpError(405, '请使用 POST');
+            }
+            if ($principal !== 'session') {
+                $this->json(['ok' => false, 'code' => 'forbidden', 'message' => '预览图清理仅对已登录管理员开放'], 403);
+                return;
+            }
+            $channel = $this->safeName(rawurldecode($m[1]));
+            $this->respondControl($this->forward('preview.cleanup', ['channel' => $channel]));
+            return;
+        }
 
         if ($method === 'GET' && $path === '/api/v1/metrics') {
             $this->json(['ok' => true, 'data' => $this->metricsPayload()]);
@@ -1451,6 +1464,8 @@ final class HttpKernel
             $row['last_activity_at'] = $now;
         }
         $lifecycleInfo = is_array($info['lifecycle'] ?? null) ? $info['lifecycle'] : [];
+        // 2026-12-31（1.0.5）：预览图空态判定所需配置（未开启 / 无 HLS 输出 / 暂无图片）。
+        $previewConfigData = $this->channelConfigData($name, $info);
 
         return [
             'channel' => $row,
@@ -1485,6 +1500,10 @@ final class HttpKernel
             'outputs' => $this->outputsPayload($name, $info),
             'logs' => $this->logsPayload($name),
             'previews' => $this->previewsPayload($name),
+            // 2026-12-31（1.0.5）：预览卡显示保留期（默认 6h；off/0 表示关闭自动清理）与预览图空态状态。
+            'preview_retention_seconds' => \Streaming\Kernel\PreviewPaths::retentionSeconds($previewConfigData),
+            'preview_enabled' => (bool)($previewConfigData['preview']['enabled'] ?? false),
+            'preview_has_hls' => \Streaming\Kernel\PreviewPaths::hasHlsOutput($previewConfigData),
             'playlist' => $this->playlistPayload($name),
             'quality_eval' => $this->qualitySummary($this->latestQualityTask($name)),
             'quality_metric_samples' => array_values(array_filter(
@@ -4297,49 +4316,13 @@ final class HttpKernel
     {
         $info ??= $this->configInfo($name);
         $configData = $this->channelConfigData($name, $info);
-        $tasks = $this->store->listTasks($name);
-        $main = null;
-        foreach ($tasks as $task) {
-            if ((string)($task['role'] ?? '') === 'main') {
-                $main = $task;
-                break;
-            }
-        }
-        if ($main === null && $tasks !== []) {
-            $main = $tasks[0];
-        }
-        $dir = '';
-        if ($main !== null) {
-            $resolved = \Streaming\Kernel\StreamSummary::outputDir($configData, $main);
-            if (strtolower((string)($resolved['kind'] ?? '')) === 'hls') {
-                $dir = rtrim((string)($resolved['dir'] ?? ''), '/\\');
-            }
-        }
-        if ($dir === '') {
-            foreach ((array)($configData['outputs'] ?? []) as $output) {
-                if (is_array($output) && strtolower((string)($output['type'] ?? '')) === 'hls') {
-                    $path = trim((string)($output['path'] ?? ''));
-                    if ($path !== '') {
-                        $dir = rtrim($path, '/\\');
-                        break;
-                    }
-                }
-            }
-        }
-        $entry = '';
-        if ($dir !== '') {
-            if (is_file($dir . '/playlist.m3u8')) {
-                $entry = 'playlist.m3u8';
-            } elseif (is_file($dir . '/master.m3u8')) {
-                $entry = 'master.m3u8';
-            }
-        }
-        return ['dir' => $dir, 'entry' => $entry];
+        // 2026-12-31（1.0.5）：目录解析统一在 PreviewPaths（与清理/停止/删除共用口径）。
+        return \Streaming\Kernel\PreviewPaths::hlsStream($configData, $this->store->listTasks($name));
     }
 
     /**
-     * 预览图目录解析：优先显式 preview.path；否则内存盘输出 <media>/preview/<channel_id>；
-     * 否则 HLS 输出目录下 preview/；兼容旧 <media>/<name>/preview 只读回落。
+     * 预览图目录解析（1.0.5 起统一走 PreviewPaths）：
+     * 显式 preview.path → 内存盘 <media>/preview/<channel_id> → HLS 输出 preview/ → 旧 <media>/<name>/preview。
      *
      * @param array<string,mixed>|null $info
      */
@@ -4347,37 +4330,15 @@ final class HttpKernel
     {
         $info ??= $this->configInfo($name);
         $configData = $this->channelConfigData($name, $info);
-        $explicit = trim((string)($configData['preview']['path'] ?? ''));
-        if ($explicit !== '' && preg_match('#^(/|[A-Za-z]:[\\\\/])#', $explicit) === 1
-            && preg_match('#(^|[\\\\/])\.\.([\\\\/]|$)#', $explicit) !== 1) {
-            return rtrim($explicit, '/\\');
-        }
-        $mediaRoot = rtrim((string)($this->config['paths']['media'] ?? ''), '/\\');
-        $channelId = $this->channelIdForName($name);
-        $hasMemory = strtolower((string)($configData['storage']['type'] ?? 'disk')) === 'tmpfs';
-        foreach ((array)($configData['outputs'] ?? []) as $output) {
-            if (is_array($output) && strtolower((string)($output['storage']['mode'] ?? '')) === 'memory') {
-                $hasMemory = true;
-                break;
-            }
-        }
-        $candidates = [];
-        if ($hasMemory && $mediaRoot !== '' && $channelId !== '') {
-            $candidates[] = $mediaRoot . '/preview/' . $channelId;
-        }
-        $stream = $this->previewStreamFor($name, $info);
-        if ($stream['dir'] !== '') {
-            $candidates[] = rtrim($stream['dir'], '/\\') . '/preview';
-        }
-        if ($mediaRoot !== '' && $name !== '') {
-            $candidates[] = $mediaRoot . '/' . $name . '/preview';
-        }
-        foreach (array_values(array_unique($candidates)) as $candidate) {
-            if (is_dir($candidate)) {
-                return $candidate;
-            }
-        }
-        return '';
+        return \Streaming\Kernel\PreviewPaths::resolveImageDir(
+            $name,
+            $this->channelIdForName($name),
+            $configData,
+            $this->store->listTasks($name),
+            (string)($this->config['paths']['media'] ?? ''),
+            $this->config,
+            \Streaming\Kernel\PreviewPaths::publishSettingsFor($this->config)
+        );
     }
 
     /**
@@ -4643,6 +4604,7 @@ final class HttpKernel
             'apikey.name_invalid', 'apikey.scope_invalid', 'apikey.expiry_invalid', 'apikey.limit' => 422,
             'apikey.revoked' => 409,
             'apikey.not_found' => 404,
+            'preview.dir_shared' => 409,
             'profile.not_found', 'output.not_found', 'publish.not_found', 'task.not_found' => 404,
             'control.unavailable', 'publish.tool_missing', 'publish.site_missing' => 503,
             'settings.write_failed' => 500,

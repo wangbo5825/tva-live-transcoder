@@ -89,7 +89,18 @@ if (function_exists('pcntl_async_signals') && function_exists('pcntl_signal')) {
 $scheduler = new Scheduler();
 $health = new HealthEngine($store);
 $logCleaner = new LogCleaner();
-$cleanup = new CleanupManager($store);
+// 1.0.5：预览自动清理传入配置级共享目录探测（与手动/生命周期清理共用 PreviewPaths 判定）。
+$cleanup = new CleanupManager(
+    $store,
+    null,
+    null,
+    \Streaming\Kernel\PreviewPaths::sharedDirProbe(
+        (string)($config['paths']['tvlist'] ?? ''),
+        (string)($config['paths']['media'] ?? ''),
+        $store,
+        $config
+    )
+);
 $quality = new QualityEngine($store, new QualityProbe($config['ffprobe']), new ConfigLoader(), $config['paths']['tvlist']);
 $keepDays = (int)($config['runtime']['log_keep_days'] ?? 7);
 $maxLogBytes = (int)($config['runtime']['log_max_bytes_per_channel'] ?? 524288000);

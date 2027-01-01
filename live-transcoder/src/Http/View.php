@@ -716,6 +716,17 @@ final class View
                 'maxBytes' => (string)($map['storage.maxBytes'] ?? ''),
                 'maxAge' => (string)($map['storage.maxAge'] ?? '0'),
             ],
+            // 2026-12-31（1.0.5）：预览图生成配置回填到向导。
+            'preview' => [
+                'enabled' => in_array(strtolower((string)($map['preview.enabled'] ?? 'false')), ['true', 'yes', 'on', '1'], true) ? 'true' : 'false',
+                'interval' => (string)($map['preview.interval'] ?? '60s'),
+                'size' => (string)($map['preview.size'] ?? '320x180'),
+                'format' => in_array(strtolower((string)($map['preview.format'] ?? 'jpg')), ['jpg', 'png', 'webp'], true)
+                    ? strtolower((string)($map['preview.format'] ?? 'jpg'))
+                    : 'jpg',
+                'retention' => (string)($map['preview.retention'] ?? '6h'),
+                'path' => (string)($map['preview.path'] ?? ''),
+            ],
         ];
     }
 
@@ -744,6 +755,13 @@ final class View
         }
         $media = rtrim((string)($ctx['media'] ?? ''), '/\\');
         $storage = is_array($v['storage'] ?? null) ? $v['storage'] : ['type' => 'disk', 'root' => '', 'maxBytes' => '', 'maxAge' => '0'];
+        // 2026-12-31（1.0.5）：预览图生成配置（默认关闭；不改已有频道默认）。
+        $previewDefaults = ['enabled' => 'false', 'interval' => '60s', 'size' => '320x180', 'format' => 'jpg', 'retention' => '6h', 'path' => ''];
+        $preview = array_merge($previewDefaults, is_array($v['preview'] ?? null) ? $v['preview'] : []);
+        $previewEnabled = (string)$preview['enabled'] === 'true';
+        $previewFormat = in_array(strtolower((string)$preview['format']), ['jpg', 'png', 'webp'], true)
+            ? strtolower((string)$preview['format'])
+            : 'jpg';
         $tmpfs = is_array($ctx['tmpfs'] ?? null) ? $ctx['tmpfs'] : ['mounts' => [], 'default' => null, 'serviceRoot' => '', 'hint' => '', 'memorySweepSeconds' => 15, 'memoryHotInterval' => 1];
         $tmpfsInit = [
             'mounts' => array_values((array)($tmpfs['mounts'] ?? [])),
@@ -774,7 +792,7 @@ final class View
         $init = json_encode(
             [
                 'inputs' => $v['inputs'], 'outputs' => $v['outputs'], 'profiles' => $profiles, 'media' => $media,
-                'storage' => $storage, 'tmpfs' => $tmpfsInit, 'defaultOutputStorage' => $defaultOutputStorage,
+                'storage' => $storage, 'preview' => $preview, 'tmpfs' => $tmpfsInit, 'defaultOutputStorage' => $defaultOutputStorage,
                 'publish' => [
                     'settings' => $pubSettingsInit,
                     'defaultPath' => (string)($pubSettingsInit['defaultPath'] ?? '/'),
@@ -865,6 +883,37 @@ final class View
               <div class="field"><label for="wiz-storage-max-age">保留期</label>
                 <input id="wiz-storage-max-age" type="text" placeholder="0 或 off 不限；如 30s / 10m / 1h / 1d">
                 <div class="hint">超过保留期的旧文件在清理时优先删除</div></div>
+            </div>
+          </div>
+        </div>
+        <div class="card" style="margin-top:14px" id="wiz-preview-card">
+          <div class="card-hd"><div><h3 class="card-title">预览图</h3><div class="card-sub">从 HLS 输出按间隔抽帧；保留期到期自动清理（与 HLS 共用清理周期）</div></div></div>
+          <div class="card-bd">
+            <div class="form-grid">
+              <div class="field"><label for="wiz-preview-enabled">启用预览图</label>
+                <select id="wiz-preview-enabled">
+                  <option value="false"' . ($previewEnabled ? '' : ' selected') . '>关闭（默认）</option>
+                  <option value="true"' . ($previewEnabled ? ' selected' : '') . '>启用</option>
+                </select>
+                <div class="hint">默认关闭；启用后从 HLS 输出抽帧生成预览图，需要至少一个 HLS 输出</div></div>
+              <div class="field"><label for="wiz-preview-interval">生成间隔</label>
+                <input id="wiz-preview-interval" type="text" value="' . self::e((string)$preview['interval']) . '" placeholder="60s">
+                <div class="hint">如 30s / 1m / 5m / 1h；默认 60s</div></div>
+              <div class="field"><label for="wiz-preview-size">尺寸</label>
+                <input id="wiz-preview-size" type="text" value="' . self::e((string)$preview['size']) . '" placeholder="320x180">
+                <div class="hint">宽x高，如 320x180</div></div>
+              <div class="field"><label for="wiz-preview-format">格式</label>
+                <select id="wiz-preview-format">
+                  <option value="jpg"' . ($previewFormat === 'jpg' ? ' selected' : '') . '>jpg</option>
+                  <option value="png"' . ($previewFormat === 'png' ? ' selected' : '') . '>png</option>
+                  <option value="webp"' . ($previewFormat === 'webp' ? ' selected' : '') . '>webp</option>
+                </select></div>
+              <div class="field"><label for="wiz-preview-retention">保留期</label>
+                <input id="wiz-preview-retention" type="text" value="' . self::e((string)$preview['retention']) . '" placeholder="6h">
+                <div class="hint">默认 6h；off 或 0 表示不自动清理；显式预览目录位于内存盘时需 ≤30m 或 off（否则保存返回 422）</div></div>
+              <div class="field full"><label for="wiz-preview-path">预览目录（可选）</label>
+                <input id="wiz-preview-path" type="text" value="' . self::e((string)$preview['path']) . '" placeholder="留空自动：内存盘输出 &lt;media&gt;/preview/&lt;频道ID&gt;，磁盘输出 &lt;HLS 输出目录&gt;/preview">
+                <div class="hint">绝对路径且不含 ..；留空按输出类型自动落到内存盘/磁盘默认目录；预览图按保留期清理，停止/删除频道会清理该频道预览图片</div></div>
             </div>
           </div>
         </div>
@@ -3193,11 +3242,16 @@ HTML;
     }
 
     /**
-     * 预览图相册：真实缩略图（管理面只读图片代理）+ 时间/大小；无图给空态。
+     * 预览图相册：真实缩略图（管理面只读图片代理）+ 时间/大小；无图按状态区分空态：
+     * - 未开启预览图生成：提示「未开启预览图生成」并提供「高级配置 → 预览图」入口；
+     * - 已开启但无 HLS 输出：提示「该频道没有 HLS 输出，无法生成预览图」；
+     * - 已开启且有 HLS 输出但暂无图片：提示「暂无预览图，生成后会显示」。
+     * 外层 data-preview-gallery-wrap 携带状态，清理后 JS 按同一口径重绘空态（不伪造图片）。
      *
      * @param list<array<string,mixed>> $previews
+     * @param array<string,mixed> $data
      */
-    private static function previewGalleryHtml(array $previews, string $name, int $limit = 12): string
+    private static function previewGalleryHtml(array $previews, string $name, int $limit = 12, array $data = []): string
     {
         $items = '';
         foreach (array_slice($previews, 0, $limit) as $preview) {
@@ -3212,17 +3266,56 @@ HTML;
             if ($url === '') {
                 $url = '/admin/api/v1/channels/' . rawurlencode($name) . '/preview-image/' . rawurlencode($file);
             }
-            $items .= '<figure class="preview-thumb">'
+            $items .= '<figure class="preview-thumb" data-preview-file="' . self::e($file) . '">'
                 . '<a href="' . self::e($url) . '" target="_blank" rel="noopener" title="查看大图">'
                 . '<img loading="lazy" src="' . self::e($url) . '" alt="' . self::e($file) . '"></a>'
                 . '<figcaption>' . self::e(date('m-d H:i:s', (int)($preview['at'] ?? 0)))
                 . ' · ' . self::e(self::formatBytes((int)($preview['size'] ?? 0))) . '</figcaption>'
                 . '</figure>';
         }
+        $enabled = (bool)($data['preview_enabled'] ?? false);
+        $hasHls = (bool)($data['preview_has_hls'] ?? false);
+        $editUrl = '/admin/channels/' . rawurlencode($name) . '/edit#wiz-preview-card';
+        $wrapAttrs = ' data-preview-enabled="' . ($enabled ? '1' : '0') . '"'
+            . ' data-preview-has-hls="' . ($hasHls ? '1' : '0') . '"'
+            . ' data-preview-edit-url="' . self::e($editUrl) . '"';
         if ($items === '') {
-            return '<div class="empty">暂无预览图</div>';
+            if (!$enabled) {
+                $empty = '<div class="empty preview-empty" data-preview-empty><div>未开启预览图生成</div>'
+                    . '<div class="hint"><a href="' . self::e($editUrl) . '">高级配置 → 预览图</a></div></div>';
+            } elseif (!$hasHls) {
+                $empty = '<div class="empty preview-empty" data-preview-empty>该频道没有 HLS 输出，无法生成预览图</div>';
+            } else {
+                $empty = '<div class="empty preview-empty" data-preview-empty>暂无预览图，生成后会显示</div>';
+            }
+            return '<div class="preview-gallery-wrap" data-preview-gallery-wrap' . $wrapAttrs . '>' . $empty . '</div>';
         }
-        return '<div class="preview-gallery" data-preview-gallery>' . $items . '</div>';
+        return '<div class="preview-gallery-wrap" data-preview-gallery-wrap' . $wrapAttrs . '>'
+            . (!$enabled ? '<div class="hint">预览图生成未开启（历史图片仍可查看）</div>' : '')
+            . '<div class="preview-gallery" data-preview-gallery>' . $items . '</div></div>';
+    }
+
+    /**
+     * 1.0.5：预览图保留期展示文案（秒 → 可读；0/off 显示关闭自动清理）。
+     *
+     * @param array<string,mixed> $data
+     */
+    private static function previewRetentionText(array $data): string
+    {
+        $seconds = isset($data['preview_retention_seconds']) ? (int)$data['preview_retention_seconds'] : 21600;
+        if ($seconds <= 0) {
+            return '保留期 off（关闭自动清理）';
+        }
+        if ($seconds % 86400 === 0) {
+            return '保留期 ' . ($seconds / 86400) . 'd';
+        }
+        if ($seconds % 3600 === 0) {
+            return '保留期 ' . ($seconds / 3600) . 'h';
+        }
+        if ($seconds % 60 === 0) {
+            return '保留期 ' . ($seconds / 60) . 'm';
+        }
+        return '保留期 ' . $seconds . 's';
     }
 
     /**
@@ -3250,8 +3343,9 @@ HTML;
             . '<div class="card-bd">' . self::previewPlayerHtml($name, $data) . '</div></section>'
             . '<section class="card"><div class="card-hd"><h3 class="card-title">输出信息</h3></div><div class="card-bd">' . $info . '</div></section>'
             . '</div>'
-            . '<section class="card" style="margin-top:16px"><div class="card-hd"><div><h3 class="card-title">预览图</h3><div class="card-sub">最近 12 张</div></div></div>'
-            . '<div class="card-bd">' . self::previewGalleryHtml($previews, $name, 12) . '</div></section>';
+            . '<section class="card" style="margin-top:16px"><div class="card-hd"><div><h3 class="card-title">预览图</h3><div class="card-sub">最近 12 张 · ' . self::e(self::previewRetentionText($data)) . '</div></div>'
+            . '<button class="btn btn-sm" type="button" data-action="preview-cleanup" data-channel="' . self::e($name) . '">清理过期预览图</button></div>'
+            . '<div class="card-bd">' . self::previewGalleryHtml($previews, $name, 12, $data) . '</div></section>';
     }
 
     /**
@@ -3648,10 +3742,12 @@ HTML;
 
         // 0) 预览（2026-12-31 用户要求：预览为基本功能，放简单模式详情首屏）
         $previewBody = self::previewPlayerHtml($name, $data)
-            . '<div style="margin-top:12px">' . self::previewGalleryHtml($previews, $name, 6) . '</div>';
+            . '<div style="margin-top:12px">' . self::previewGalleryHtml($previews, $name, 6, $data) . '</div>';
         $previewCard = '<section class="card svc-card" id="svc-preview"><div class="card-hd"><div><h3 class="card-title">预览</h3>'
-            . '<div class="card-sub">实时 HLS 预览与最近 6 张预览图</div></div>'
-            . '<span class="pill ' . ($previewAvailable ? 'ok' : 'idle') . '"><span class="dot"></span>' . ($previewAvailable ? '可播放' : '无输出') . '</span></div>'
+            . '<div class="card-sub">实时 HLS 预览与最近 6 张预览图 · ' . self::e(self::previewRetentionText($data)) . '</div></div>'
+            . '<div class="config-actions" style="margin-top:0">'
+            . '<button class="btn btn-sm" type="button" data-action="preview-cleanup" data-channel="' . self::e($name) . '">清理过期预览图</button>'
+            . '<span class="pill ' . ($previewAvailable ? 'ok' : 'idle') . '"><span class="dot"></span>' . ($previewAvailable ? '可播放' : '无输出') . '</span></div></div>'
             . '<div class="card-bd">' . $previewBody . '</div></section>';
 
         // 1) 切片情况

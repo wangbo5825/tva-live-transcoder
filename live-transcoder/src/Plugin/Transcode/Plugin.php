@@ -321,19 +321,20 @@ final class Plugin implements PluginInterface
             }
         }
 
-        // T4-82：预览/雪碧图目录——内存输出默认落磁盘 <paths.media>/preview/<频道ID>；显式指向 tmpfs 时保留期 ≤30 分钟。
+        // T4-82：预览/雪碧图目录——内存输出默认落磁盘 <paths.media>/preview/<频道ID>；
+        // 显式指向 tmpfs 时保留期 ≤30 分钟；1.0.5：off/0（关闭自动清理）允许，不再判为越限。
         $previewDir = '';
         $previewCfgPath = trim((string)$config->get('preview.path', ''));
         if ($previewCfgPath !== '') {
-            if (preg_match('#^(/|[A-Za-z]:[\\\\/])#', $previewCfgPath) !== 1 || preg_match('#(^|[\\\\/])\.\.([\\\\/]|$)#', $previewCfgPath) === 1) {
-                $errors[] = 'preview.path 必须是绝对路径且不含 ..';
+            if (!\Streaming\Kernel\PreviewPaths::validExplicitPath($previewCfgPath)) {
+                $errors[] = 'preview.path 必须是绝对路径、不能是文件系统根目录且不含 ..';
             } else {
-                $previewDir = rtrim($previewCfgPath, '/\\');
+                $previewDir = rtrim(\Streaming\Kernel\PreviewPaths::normalizeExplicitPath($previewCfgPath), '/\\');
                 if (\Streaming\Infrastructure\StorageGuard::isTmpfs($previewDir) === true) {
                     $retention = $this->previewRetentionSeconds($config);
-                    if ($retention <= 0 || $retention > 1800) {
-                        $errors[] = 'preview.retention.too_long_for_tmpfs: 预览/雪碧图目录位于内存盘，保留期需不超过 30 分钟（当前 '
-                            . ($retention <= 0 ? 'off' : $retention . 's') . '）';
+                    if ($retention > 1800) {
+                        $errors[] = 'preview.retention.too_long_for_tmpfs: 预览/雪碧图目录位于内存盘，保留期需不超过 30 分钟或 off（关闭自动清理）；当前 '
+                            . $retention . 's';
                     }
                 }
             }

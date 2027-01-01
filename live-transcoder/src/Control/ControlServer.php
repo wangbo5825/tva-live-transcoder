@@ -145,7 +145,7 @@ final class ControlServer
 
         try {
             $data = $this->dispatch($action, $payload);
-            $audit('ok', 'ok');
+            $audit('ok', 'ok', $action === 'preview.cleanup' ? $this->previewAuditDetail($data) : '');
             return ['ok' => true, 'request_id' => $requestId, 'code' => 'ok', 'data' => $data];
         } catch (ConfigException $e) {
             $errors = [];
@@ -158,12 +158,40 @@ final class ControlServer
             $audit('error', 'preflight.failed', $e->getMessage());
             return ['ok' => false, 'request_id' => $requestId, 'code' => 'preflight.failed', 'message' => $e->getMessage(), 'data' => $e->results];
         } catch (ControlError $e) {
-            $audit('error', $e->errorCode, $e->getMessage());
+            $detail = $action === 'preview.cleanup'
+                ? $this->previewAuditDetail(null, $e->errorCode, $e->getMessage())
+                : $e->getMessage();
+            $audit('error', $e->errorCode, $detail);
             return ['ok' => false, 'request_id' => $requestId, 'code' => $e->errorCode, 'message' => $e->getMessage(), 'status' => $e->status];
         } catch (\Throwable $e) {
             $audit('error', 'internal', $e->getMessage());
             return ['ok' => false, 'request_id' => $requestId, 'code' => 'internal', 'message' => $e->getMessage()];
         }
+    }
+
+    /**
+     * 1.0.5：preview.cleanup 控制审计 detail（成功/跳过/拒绝都能核对结果与原因；不含敏感信息）。
+     *
+     * @param array<string,mixed>|null $data
+     */
+    private function previewAuditDetail(?array $data, string $errorCode = '', string $errorMessage = ''): string
+    {
+        if ($errorCode !== '') {
+            return sprintf('result=error code=%s message=%s', $errorCode, $errorMessage);
+        }
+        $data = is_array($data) ? $data : [];
+        $parts = [
+            'result=ok',
+            'channel=' . (string)($data['channel'] ?? ''),
+            'deleted=' . (int)($data['deleted'] ?? 0),
+            'bytes=' . (int)($data['bytes'] ?? 0),
+            'retention=' . (int)($data['retention'] ?? 0),
+            'reason=' . (string)($data['reason'] ?? ''),
+        ];
+        if (isset($data['message']) && (string)$data['message'] !== '') {
+            $parts[] = 'message=' . (string)$data['message'];
+        }
+        return implode(' ', $parts);
     }
 
     /**
@@ -219,6 +247,7 @@ final class ControlServer
             'publish.path_check' => $this->publishPathCheck($payload),
             'publish.channel' => $this->publishChannelNow($payload),
             'user.passwd' => $this->userPasswd($payload),
+            'preview.cleanup' => $this->cleanupPreviews($payload),
             'quality.check' => $this->qualityCheck($channelName),
             'tools.status' => $this->toolsStatus(),
             'tools.capture' => $this->toolsCapture($payload),
@@ -303,7 +332,241 @@ final class ControlServer
                 \Streaming\Infrastructure\TmpfsManager::clearChannelDir($this->config, $memOut['mount'], $stopId, (string)($memOut['root'] ?? ''));
             }
         }
-        return ['stopped' => $result['stopped'], 'channel' => $this->store->getChannel($channelName)];
+        // 2026-12-31（1.0.5）：停止频道时清理该频道预览图片（保留目录；共享目录跳过；失败不阻断停止）。
+        $previewCleanup = $this->cleanupPreviewsLifecycle(
+            $channelName,
+            'stop',
+            false,
+            $config !== null ? $config->data : null,
+            $config !== null ? $this->channelIdOf($channelName) : null
+        );
+        return ['stopped' => $result['stopped'], 'channel' => $this->store->getChannel($channelName), 'preview_cleanup' => $previewCleanup];
+    }
+
+    /**
+     * 1.0.5：手动清理该频道过期预览图（按 preview.retention；off/0 不清理并返回原因）。
+     * 共享目录（显式 preview.path 或输出目录被其它频道共用）拒绝清理，避免误删其它频道图片。
+     *
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function cleanupPreviews(array $payload): array
+    {
+        $channel = $this->safeChannelName((string)($payload['channel'] ?? ''));
+        if ($channel === '') {
+            throw new ControlError('channel.invalid', '频道名必填', 422);
+        }
+        $this->requireChannel($channel);
+        $data = $this->channelConfig($channel)?->data ?? [];
+        $id = $this->channelIdOf($channel);
+        $mediaRoot = (string)($this->config['paths']['media'] ?? '');
+        $dir = \Streaming\Kernel\PreviewPaths::resolveImageDir(
+            $channel,
+            $id,
+            $data,
+            $this->store->listTasks($channel),
+            $mediaRoot,
+            $this->config,
+            $this->previewPublishSettings()
+        );
+        $retention = \Streaming\Kernel\PreviewPaths::retentionSeconds($data);
+        if ($dir === '') {
+            return [
+                'channel' => $channel, 'deleted' => 0, 'bytes' => 0, 'retention' => $retention,
+                'reason' => 'no_dir', 'deleted_files' => [],
+                'message' => '当前频道没有预览图目录',
+            ];
+        }
+        $shared = $this->sharedPreviewChannel($channel, $dir);
+        if ($shared !== '') {
+            throw new ControlError(
+                'preview.dir_shared',
+                '该频道预览图目录与频道 ' . $shared . ' 共用，已拒绝清理以免误删其它频道图片',
+                409
+            );
+        }
+        if ($retention <= 0) {
+            return [
+                'channel' => $channel, 'deleted' => 0, 'bytes' => 0, 'retention' => 0,
+                'reason' => 'retention_off', 'deleted_files' => [],
+                'message' => '预览图保留期为 off/0（关闭自动清理），未删除任何图片',
+            ];
+        }
+        $clean = (new \Streaming\Infrastructure\CleanupManager($this->store))
+            ->cleanPreviewDirectory($dir, $retention);
+        if ($clean['deleted'] > 0) {
+            $this->store->addEvent(
+                $this->previewEventTaskId($channel),
+                $channel,
+                'storage.preview_sweep',
+                null,
+                null,
+                'preview_sweep',
+                sprintf('deleted=%d bytes=%d retention=%ds reason=manual', $clean['deleted'], $clean['bytes'], $retention)
+            );
+        }
+        return [
+            'channel' => $channel, 'deleted' => $clean['deleted'], 'bytes' => $clean['bytes'],
+            'retention' => $retention, 'reason' => 'cleaned', 'deleted_files' => $clean['files'],
+        ];
+    }
+
+    /**
+     * 1.0.5：停止/停用/删除频道时的预览图片清理（唯一归属目录；共享目录跳过；保留非图片与子目录）。
+     *
+     * @param array<string,mixed>|null $configData 删除流程中配置已归档时由调用方预先传入
+     * @return array{deleted:int,bytes:int,skipped:bool,reason:string,shared_with?:string,message?:string}
+     */
+    private function cleanupPreviewsLifecycle(
+        string $channel,
+        string $reason,
+        bool $removeDir = false,
+        ?array $configData = null,
+        ?string $channelId = null,
+    ): array {
+        try {
+            $data = $configData;
+            if ($data === null) {
+                $data = $this->channelConfig($channel)?->data ?? [];
+            }
+            if ($data === []) {
+                return ['deleted' => 0, 'bytes' => 0, 'skipped' => true, 'reason' => 'no_config'];
+            }
+            $id = $channelId ?? $this->channelIdOf($channel);
+            $mediaRoot = (string)($this->config['paths']['media'] ?? '');
+            $dir = \Streaming\Kernel\PreviewPaths::resolveImageDir(
+                $channel,
+                $id,
+                $data,
+                $this->store->listTasks($channel),
+                $mediaRoot,
+                $this->config,
+                $this->previewPublishSettings()
+            );
+            if ($dir === '') {
+                return ['deleted' => 0, 'bytes' => 0, 'skipped' => true, 'reason' => 'no_dir'];
+            }
+            $hasImages = \Streaming\Kernel\PreviewPaths::hasPreviewImages($dir);
+            if (!$hasImages && !$removeDir) {
+                return ['deleted' => 0, 'bytes' => 0, 'skipped' => true, 'reason' => 'no_images'];
+            }
+            $shared = $this->sharedPreviewChannel($channel, $dir);
+            if ($shared !== '') {
+                // 1.0.5：生命周期清理跳过共享目录时记录事件（对账路径不写，避免每轮重复）。
+                $this->store->addEvent(
+                    $this->previewEventTaskId($channel),
+                    $channel,
+                    'storage.preview_sweep',
+                    null,
+                    null,
+                    'preview_sweep',
+                    sprintf('skipped=1 reason=shared shared_with=%s scope=%s', $shared, $reason)
+                );
+                return [
+                    'deleted' => 0, 'bytes' => 0, 'skipped' => true, 'reason' => 'shared',
+                    'shared_with' => $shared,
+                    'message' => '预览图目录与频道 ' . $shared . ' 共用，已跳过清理以免误删',
+                ];
+            }
+            $clean = (new \Streaming\Infrastructure\CleanupManager($this->store))
+                ->cleanPreviewDirectory($dir, 0, null, true, !$removeDir);
+            if ($clean['deleted'] > 0) {
+                $this->store->addEvent(
+                    $this->previewEventTaskId($channel),
+                    $channel,
+                    'storage.preview_sweep',
+                    null,
+                    null,
+                    'preview_sweep',
+                    sprintf('deleted=%d bytes=%d retention=all reason=%s', $clean['deleted'], $clean['bytes'], $reason)
+                );
+            }
+            $removedDir = false;
+            if ($removeDir) {
+                $explicit = trim((string)($data['preview']['path'] ?? ''));
+                $isExplicit = $explicit !== '' && \Streaming\Kernel\PreviewPaths::validExplicitPath($explicit)
+                    && \Streaming\Kernel\PreviewPaths::normalizeDir($explicit) === \Streaming\Kernel\PreviewPaths::normalizeDir($dir);
+                // 只删除系统派生的预览目录（显式 preview.path 由管理员管理，保留目录）；rmdir 仅删空目录。
+                if (!$isExplicit && @rmdir($dir)) {
+                    $removedDir = true;
+                }
+            }
+            return [
+                'deleted' => $clean['deleted'], 'bytes' => $clean['bytes'], 'skipped' => false,
+                'reason' => $clean['deleted'] > 0 || $removedDir ? $reason : 'no_images',
+                'removed_dir' => $removedDir,
+            ];
+        } catch (\Throwable $e) {
+            // 清理失败不阻断停止/删除主流程。
+            return [
+                'deleted' => 0, 'bytes' => 0, 'skipped' => true, 'reason' => 'error',
+                'message' => $e->getMessage(),
+            ];
+        }
+    }
+
+    /**
+     * 检查目标预览目录是否被其它频道共用（配置级；共享时调用方跳过/拒绝清理）。
+     */
+    private function sharedPreviewChannel(string $channel, string $dir): string
+    {
+        $dir = rtrim($dir, '/\\');
+        if ($dir === '') {
+            return '';
+        }
+        $others = [];
+        foreach (\Streaming\Kernel\ChannelName::tvlistFiles($this->tvlistDir()) as $file) {
+            $other = basename($file, '.tvlist');
+            if ($other !== '' && $other !== $channel) {
+                $others[] = $other;
+            }
+        }
+        if ($others === []) {
+            return '';
+        }
+        return \Streaming\Kernel\PreviewPaths::sharedWith(
+            $channel,
+            $dir,
+            $others,
+            function (string $other): array {
+                $cfg = $this->channelConfig($other);
+                return is_array($cfg?->data) ? $cfg->data : [];
+            },
+            fn (string $other): string => $this->channelIdOf($other),
+            (string)($this->config['paths']['media'] ?? ''),
+            $this->config,
+            $this->previewPublishSettings(),
+            fn (string $other): array => $this->store->listTasks($other)
+        );
+    }
+
+    /**
+     * 1.0.5：读取发布设置（config/publish.json；不存在/失败返回 []，按默认 auto 解析 follow 目录）。
+     *
+     * @return array<string,mixed>
+     */
+    private function previewPublishSettings(): array
+    {
+        return \Streaming\Kernel\PreviewPaths::publishSettingsFor($this->config);
+    }
+
+    /**
+     * 用于写清理事件的代表任务：优先 preview 任务，其次主任务；没有返回 null。
+     */
+    private function previewEventTaskId(string $channel): ?string
+    {
+        $tasks = $this->store->listTasks($channel);
+        foreach ($tasks as $task) {
+            if (strtolower((string)($task['output_kind'] ?? '')) === 'preview') {
+                return (string)($task['id'] ?? '') ?: null;
+            }
+        }
+        foreach ($tasks as $task) {
+            if ((string)($task['role'] ?? '') === 'main') {
+                return (string)($task['id'] ?? '') ?: null;
+            }
+        }
+        return null;
     }
 
     private function channelIdOf(string $channelName): string
@@ -1223,6 +1486,14 @@ final class ControlServer
                     \Streaming\Infrastructure\TmpfsManager::removeChannelDir($this->config, $memOut['mount'], $deletedId, (string)($memOut['root'] ?? ''));
                 }
             }
+            // 2026-12-31（1.0.5）：删除频道时清理该频道预览图片/空目录（共享目录跳过；失败不阻断主流程）。
+            $previewCleanup = $this->cleanupPreviewsLifecycle(
+                $channel,
+                'delete',
+                true,
+                $deletedConfig !== null ? $deletedConfig->data : null,
+                $deletedId
+            );
             $summary = $this->reconcile->reconcileOnce((int)($this->config['runtime']['max_spawn_per_cycle'] ?? 3));
             // 2026-12-25：删除频道自动移除该频道的发布入口并重新应用映射，使旧地址失效；
             // 没有自动入口的存量频道也要重新应用，清理由全局映射派生的 handle_path。
@@ -1241,6 +1512,7 @@ final class ControlServer
             'archived_to' => $target,
             'reconcile' => $summary,
             'publish' => $publishCleanup,
+            'preview_cleanup' => $previewCleanup,
             'channel_state' => $this->store->getChannel($channel),
         ];
     }

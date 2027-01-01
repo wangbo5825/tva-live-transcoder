@@ -4,6 +4,38 @@ All notable changes to TVATA Live Transcoder are documented here.
 Version status, verification results and known limitations live in this file and in
 release notes — not in the README.
 
+## [1.0.5] — 2027-01-01
+
+> 状态：**实现完成（代码+单测）；QA 复测通过（1461 passed / 11 failed 已知环境/时序项；1.0.5 断言 56/56 PASS）；最终包已构建校验与暂存；待提交/tag/部署验收**。本版本补齐预览图配置入口与清理能力；不改变 HLS 主链路与 1.0.4 已发布行为。
+
+**最终包**：`/home/tvata/workspace/streaming/dist/1.0.5/live-transcoder-1.0.5-linux-x86_64.tar.gz`，**595,012 字节**，**153 条目 / 131 文件 / 22 目录**，sha256 `f3c39444da34f447fbcf9ef8e1a1624c70f64bf7ccf2ed88ed8f370519e92288`；`VERSION=1.0.5`；`MANIFEST`：`version: 1.0.5`、`edition: standard`、`port: 18100`、`https_port: 18443`、`health_path: /api/v1/health`、`files: 129`（实际 131 文件，差 2 为计数后写入的 `MANIFEST`/`INSTALL.md`）；`src/Kernel/PreviewPaths.php` 24,073 字节，sha256 `4bfba32122102a9c7996541bf5b60a5893abf02361de08ce0ab62da0fdbb5466`；权限 112 文件 0644、19 脚本 0755、22 目录 0755（无 0600/0711）；无 `tests/`/`var/`/`plugins/`/`.git/`/密钥/日志/sqlite/pem/`publish.json`/AGENTS；已上传目标机 `/home/stream/tva2026/releases/1.0.5/` 且 `sha256sum -c` 通过；1.0.4 对照目录保留未动；包内含 HEAD shared 的 `install/recorder-apply-proxies.php`（0755；主工作区该文件 0600 仅在临时副本改 0644 后打包，内容未变）。
+
+### Added / 新增
+
+- **高级配置「预览图」分组**：新建高级配置与频道编辑向导的「输出」步骤新增分组：启用（默认关）、间隔（默认 60s）、尺寸（默认 320x180）、格式（jpg/png/webp，默认 jpg）、保留期（默认 6h，off/0 可关）、目录（可选绝对路径；不得为文件系统根（`/`、盘符根、UNC 根）、不含 `..`；留空按现有目录规则；作为管理员信任的本地路径，不强制限制在 media 根内）。显式内存盘目录保留期 ≤30 分钟或 off/0 均合法，仅 >30 分钟越限 422 `preview.retention.too_long_for_tmpfs`；启用需至少一个 HLS 输出（无 HLS 时后端预检警告 `preview.no_hls`，保存/校验展示警告详情，不阻断保存，不生成预览）；页面说明与状态空态（已有历史图片时仍显示图库，未开启且无图才显示开启引导）；简单/快速配置不显示该组；不改变已有频道默认值。
+- **手动清理过期预览图**：`POST /admin/api/v1/channels/{name}/previews/cleanup`（旧 `/api/v1` 兼容；仅管理员会话 + CSRF；未登录 401、有效 API Key/legacy token 403、管理 ACL 生效）。按 `preview.retention` 删除过期预览图，成功返回 `deleted`/`bytes` 等结果；`preview.retention=off/0` 返回 `deleted=0`、`reason=retention_off` 并提示，不删除；解析后目录被多个频道共用返回 409 `preview.dir_shared`，不删除。控制审计成功记录 channel/deleted/bytes/retention/reason 等结果，失败/共享拒绝记录错误结果与原因（不含敏感信息）；`storage.preview_sweep` 事件仅在实际删除时写。简单/高级预览区提供「清理过期预览图」按钮（确认、结果提示、刷新图库；保留期关闭时点击提示未清理）。
+- **生命周期清理**：显式停止/停用（`desired_state=off`）清理该频道预览图（雪碧图每扩展名保留最新一份）并保留目录；删除频道清理全部预览图片，仅系统派生的预览目录在清理后为空时移除（显式 preview.path 目录保留）；共享目录或失败时跳过并记录，不阻断停止/删除主流程；不改变 HLS 产物、预览播放器位置与其它清理；普通滚动重启/配置重载不触发。
+- **清理规则**：保留独立 `preview.retention`，不与 HLS 的 `list_size`/`deleteThreshold` 窗口合并；与 HLS 共用清理周期与过期判断；自动清理只删预览目录顶层 jpg/jpeg/png/webp/bmp/gif，按 mtime 超过 retention；非图片/子目录/符号链接不动；雪碧图每扩展名保留最新一份；共享目录跳过自动清理。共享判定覆盖显式 `preview.path`、内存盘默认 `<media>/preview/<channel_id>`、HLS 输出目录 `preview/`、旧 `<media>/<name>/preview` 及 `pathMode=follow` 默认目录（含未运行/无任务行频道）。
+
+### Fixed / 修复
+
+- 修复预览图配置只存在于配置 Schema、管理界面无入口，用户无法在页面启用或指定频道生成预览图的问题。
+- 修复预览图仅有自动过期清理、无手动清理与停止/停用/删除频道清理的问题。
+- 修复 `preview.path` 根目录绕过：路径先做词法规范化（重复分隔符、`.` 段），再拒绝文件系统根（`/`、盘符根、UNC 根）与含 `..`；`PreviewPaths::resolveImageDir` 与 `CleanupManager::cleanPreviewDirectory` 对 realpath 根做兜底（跳过/不删除），正常自定义目录不受影响。
+
+### QA / 验证
+
+- **QA 最终复测（PASS）**：临时副本 `tests/run.php` **1461 passed / 11 failed**；11 项均为既有环境/时序项：t303 4、plugin remove/failed installs 2、w74 history 2、w77 `/dev/shm` 2 + 写入异常 1；**1.0.5 断言 56/56 PASS**。`node --check app.js`、`git diff --check`、改动 PHP `TOKEN_PARSE` 通过。
+- **已闭合**：原 2 个 QA FAIL（显式 tmpfs 拒绝合法 `preview.retention=off/0` → 已允许，仅 >30m 拒绝；共享目录漏 `pathMode=follow` 默认目录 → 已覆盖 follow disk/memory、无任务/停用频道）与 root 绕过 WARN。
+- **根绕过修复**：`PreviewPaths` 增加 `normalizeExplicitPath`/`isFilesystemRoot`/`validExplicitPath` 词法规范化根拒绝；`CleanupManager::cleanPreviewDirectory` realpath 根防御；`PreviewPaths::resolveImageDir` 跳过根；`Plugin` 使用规范化路径；测试 `tests/run.php:4537-4618` 覆盖根变体、`planRaw`、realpath 根防御与正常路径。
+
+### Known limitations / 未验证
+
+- Windows 盘符/UNC 路径仅做词法规则验证，未在 Windows 文件系统实测（Windows 不作为本轮验收环境）。
+- 真实 daemon 的 follow 预览生成/清理、真实 tmpfs 写入（本机 `/dev/shm` 不可写）、真实浏览器交互与完整部署验收未验证；未做性能基准测试。
+- `preview.path` 非根绝对目录属管理员信任模型：系统不强制限制在 media 根内，误配风险由管理员承担（仍拒绝文件系统根与 `..`，清理只处理顶层图片并做符号链接/共享保护）。
+- 共享目录探测需扫描 tvlist/任务/发布设置，未做性能压测。
+
 ## [1.0.4] — 2026-12-31
 
 > 状态：**已发布（commit `cf462d8c7adf8b4ee5172169cd33ddf632d9111f`，tag `v1.0.4`（tag 对象 `4b6e51536adaab63247ef3be488b140d126f20fd`），已推送 main 与 tag）并已部署测试系统（VERSION=1.0.4，部署验收 PASS，退出码 0；daemon PID `3734979`）**。本版本修复频道预览：预览成为基本功能，简单模式详情可直接播放，高级模式预览不再只有占位与路径，预览图显示真实缩略图。

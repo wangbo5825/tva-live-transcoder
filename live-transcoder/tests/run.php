@@ -4091,6 +4091,849 @@ TV;
         'bl10 app.js wires api key management and tabs'
     );
 
+    // ===== 2026-12-31（1.0.5）：预览图生成配置、手动清理、停止/删除清理 =====
+    $pv105Root = $tmp . '/pv105';
+    foreach (['/config', '/tvlist', '/logs', '/media', '/state'] as $pv105Dir) {
+        @mkdir($pv105Root . $pv105Dir, 0700, true);
+    }
+    $pv105Store = StateStore::open($pv105Root . '/state/transcoder.sqlite');
+    $pv105Cfg = $controlConfig;
+    $pv105Cfg['paths'] = [
+        'root' => $root,
+        'config' => $pv105Root . '/config',
+        'encoding_params' => $root . '/config/encoding-params',
+        'tvlist' => $pv105Root . '/tvlist',
+        'logs' => $pv105Root . '/logs',
+        'media' => $pv105Root . '/media',
+        'state' => $pv105Root . '/state/transcoder.sqlite',
+        'socket' => '',
+    ];
+    // 固定 tmpfs 探测到不存在的 procMounts，避免宿主可写 /run/user 等 tmpfs 影响 follow 默认目录断言。
+    $pv105Cfg['storage'] = [
+        'tmpfs' => ['procMounts' => $pv105Root . '/no-proc-mounts', 'serviceRoot' => 'tva-pv105', 'preferMount' => ''],
+        'memorySweepSeconds' => 15,
+        'memoryHotInterval' => 1,
+    ];
+    $pv105Ctx = new \Streaming\Contract\RuntimeContext(
+        root: $root,
+        paths: $pv105Cfg['paths'],
+        ffmpeg: PHP_BINARY,
+        ffprobe: PHP_BINARY,
+        capabilities: null,
+        storage: $pv105Cfg['storage'],
+    );
+    $pv105Sup = new \Streaming\Kernel\Supervisor($pv105Store, new \Streaming\Infrastructure\ProcessBackend($pv105Root . '/logs', $pv105Root . '/media'));
+    $pv105Engine = new \Streaming\Kernel\ReconcileEngine(
+        store: $pv105Store,
+        loader: new ConfigLoader(),
+        planner: $planner,
+        preflight: new PreflightRunner(),
+        supervisor: $pv105Sup,
+        context: $pv105Ctx,
+        tvlistDir: $pv105Root . '/tvlist',
+        skipPreflight: true,
+    );
+    $pv105Ctrl = new \Streaming\Control\ControlServer('tcp://127.0.0.1:19989', $pv105Store, $pv105Engine, $pv105Sup, $pv105Ctx, $pv105Cfg, null, null);
+
+    check(
+        \Streaming\Kernel\PreviewPaths::retentionSeconds([]) === 21600
+            && \Streaming\Kernel\PreviewPaths::retentionSeconds(['preview' => ['retention' => 'off']]) === 0
+            && \Streaming\Kernel\PreviewPaths::retentionSeconds(['preview' => ['retention' => '0']]) === 0
+            && \Streaming\Kernel\PreviewPaths::retentionSeconds(['preview' => ['retention' => '30s']]) === 30
+            && \Streaming\Kernel\PreviewPaths::retentionSeconds(['preview' => ['retention' => '2h']]) === 7200
+            && \Streaming\Kernel\PreviewPaths::retentionSeconds(['preview' => ['retention' => 'bogus']]) === 21600,
+        '1.0.5 preview retention parsing'
+    );
+
+    // 单目录清理：只删过期图片、保留未过期/非图片/子目录/符号链接、雪碧图每扩展名保留最新一份。
+    $pv105CleanDir = $pv105Root . '/clean-dir';
+    @mkdir($pv105CleanDir . '/sub', 0700, true);
+    $pv105Outside = $pv105Root . '/outside.jpg';
+    file_put_contents($pv105Outside, 'OUTSIDE-IMG');
+    @touch($pv105Outside, time() - 7200);
+    file_put_contents($pv105CleanDir . '/old.jpg', 'old');
+    @touch($pv105CleanDir . '/old.jpg', time() - 7200);
+    file_put_contents($pv105CleanDir . '/fresh.jpg', 'fresh');
+    file_put_contents($pv105CleanDir . '/notes.txt', 'keep');
+    @touch($pv105CleanDir . '/notes.txt', time() - 7200);
+    file_put_contents($pv105CleanDir . '/sub/old.jpg', 'sub');
+    @touch($pv105CleanDir . '/sub/old.jpg', time() - 7200);
+    @symlink($pv105Outside, $pv105CleanDir . '/link.jpg');
+    file_put_contents($pv105CleanDir . '/sprite.jpg', 'newest-sprite');
+    @touch($pv105CleanDir . '/sprite.jpg', time() - 7200);
+    file_put_contents($pv105CleanDir . '/sprite_old.jpg', 'old-sprite');
+    @touch($pv105CleanDir . '/sprite_old.jpg', time() - 7200);
+    $pv105Cleanup = new \Streaming\Infrastructure\CleanupManager($pv105Store);
+    $pv105First = $pv105Cleanup->cleanPreviewDirectory($pv105CleanDir, 3600);
+    $pv105FirstFiles = $pv105First['files'];
+    sort($pv105FirstFiles);
+    check(
+        $pv105First['deleted'] === 2
+            && $pv105FirstFiles === ['old.jpg', 'sprite_old.jpg']
+            && !is_file($pv105CleanDir . '/old.jpg')
+            && is_file($pv105CleanDir . '/fresh.jpg')
+            && is_file($pv105CleanDir . '/notes.txt')
+            && is_file($pv105CleanDir . '/sub/old.jpg')
+            && is_link($pv105CleanDir . '/link.jpg')
+            && is_file($pv105Outside)
+            && is_file($pv105CleanDir . '/sprite.jpg'),
+        '1.0.5 cleanPreviewDirectory deletes expired images only',
+        json_encode($pv105First)
+    );
+    $pv105Ignore = $pv105Cleanup->cleanPreviewDirectory($pv105CleanDir, 3600, null, true, true);
+    check(
+        $pv105Ignore['deleted'] === 1 && !is_file($pv105CleanDir . '/fresh.jpg') && is_file($pv105CleanDir . '/sprite.jpg')
+            && is_file($pv105CleanDir . '/notes.txt') && is_file($pv105CleanDir . '/sub/old.jpg'),
+        '1.0.5 cleanPreviewDirectory ignore retention keeps newest sprite'
+    );
+    $pv105Purge = $pv105Cleanup->cleanPreviewDirectory($pv105CleanDir, 3600, null, true, false);
+    check(
+        $pv105Purge['deleted'] === 1 && !is_file($pv105CleanDir . '/sprite.jpg') && is_file($pv105CleanDir . '/notes.txt'),
+        '1.0.5 cleanPreviewDirectory purge removes all images incl sprite'
+    );
+    check($pv105Cleanup->cleanPreviewDirectory($pv105CleanDir, 0)['deleted'] === 0, '1.0.5 cleanPreviewDirectory retention 0 no-op');
+
+    // 目录解析优先级与共享判断（PreviewPaths）。
+    $pv105ExpDir = $pv105Root . '/exp-prev';
+    $pv105HlsDir = $pv105Root . '/exp-hls';
+    $pv105MemDir = $pv105Root . '/media/preview/pvexpid';
+    $pv105LegacyDir = $pv105Root . '/media/pvexp/preview';
+    foreach ([$pv105ExpDir, $pv105HlsDir . '/preview', $pv105MemDir, $pv105LegacyDir] as $pv105PathDir) {
+        @mkdir($pv105PathDir, 0700, true);
+    }
+    $pv105DataExplicit = ['preview' => ['path' => $pv105ExpDir], 'outputs' => [['type' => 'hls', 'path' => $pv105HlsDir]]];
+    $pv105DataMemory = ['outputs' => [['type' => 'hls', 'path' => '', 'storage' => ['mode' => 'memory']]]];
+    $pv105DataHls = ['outputs' => [['type' => 'hls', 'path' => $pv105HlsDir]]];
+    $pv105DataLegacy = ['outputs' => [['type' => 'hls', 'path' => $pv105Root . '/media/no-such-hls']]];
+    check(
+        \Streaming\Kernel\PreviewPaths::resolveImageDir('pvexp', 'pvexpid', $pv105DataExplicit, [], $pv105Root . '/media') === $pv105ExpDir
+            && \Streaming\Kernel\PreviewPaths::resolveImageDir('pvexp', 'pvexpid', $pv105DataMemory, [], $pv105Root . '/media') === $pv105MemDir
+            && \Streaming\Kernel\PreviewPaths::resolveImageDir('pvexp', 'pvexpid', $pv105DataHls, [], $pv105Root . '/media') === $pv105HlsDir . '/preview'
+            && \Streaming\Kernel\PreviewPaths::resolveImageDir('pvexp', 'pvexpid', $pv105DataLegacy, [], $pv105Root . '/media') === $pv105LegacyDir,
+        '1.0.5 preview image dir resolution order'
+    );
+
+    // 辅助：在 pv105 根下建频道配置（含 hls 输出目录与可选额外配置行）。
+    $pv105Make = static function (string $name, string $extra = '', bool $withPreviewDir = true) use ($pv105Root, $pv105Store): string {
+        $hlsDir = $pv105Root . '/media/' . $name;
+        if ($withPreviewDir) {
+            @mkdir($hlsDir . '/preview', 0700, true);
+        } else {
+            @mkdir($hlsDir, 0700, true);
+        }
+        $raw = "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n"
+            . "#outputs.0.path {$hlsDir}\n" . $extra;
+        file_put_contents($pv105Root . '/tvlist/' . $name . '.tvlist', $raw);
+        $pv105Store->upsertChannel($name, 'transcode', md5($raw), false);
+        return $hlsDir;
+    };
+
+    // 手动清理：过期删除、未过期保留、事件无法明文（无密钥）且 reason=manual。
+    $pv105ManHls = $pv105Make('pvman', "#preview.retention 1h\n");
+    file_put_contents($pv105ManHls . '/preview/old.jpg', 'old');
+    @touch($pv105ManHls . '/preview/old.jpg', time() - 7200);
+    file_put_contents($pv105ManHls . '/preview/fresh.jpg', 'fresh');
+    file_put_contents($pv105ManHls . '/preview/notes.txt', 'keep');
+    $pv105CleanResp = $pv105Ctrl->handle([
+        'request_id' => 'req-pv105-clean', 'actor' => 'web:admin', 'action' => 'preview.cleanup',
+        'payload' => ['channel' => 'pvman'],
+    ]);
+    $pv105CleanData = is_array($pv105CleanResp['data'] ?? null) ? $pv105CleanResp['data'] : [];
+    check(
+        ($pv105CleanResp['ok'] ?? false) === true
+            && ($pv105CleanData['deleted'] ?? -1) === 1
+            && ($pv105CleanData['bytes'] ?? 0) > 0
+            && ($pv105CleanData['retention'] ?? 0) === 3600
+            && ($pv105CleanData['reason'] ?? '') === 'cleaned'
+            && ($pv105CleanData['deleted_files'] ?? []) === ['old.jpg']
+            && !is_file($pv105ManHls . '/preview/old.jpg')
+            && is_file($pv105ManHls . '/preview/fresh.jpg')
+            && is_file($pv105ManHls . '/preview/notes.txt'),
+        '1.0.5 preview.cleanup deletes expired images only',
+        json_encode($pv105CleanData)
+    );
+    $pv105CleanEvents = array_values(array_filter(
+        $pv105Store->listEvents('pvman', 50),
+        static fn (array $e): bool => (string)($e['kind'] ?? '') === 'storage.preview_sweep'
+    ));
+    check(
+        count($pv105CleanEvents) === 1
+            && str_contains((string)($pv105CleanEvents[0]['detail'] ?? ''), 'reason=manual')
+            && str_contains((string)($pv105CleanEvents[0]['detail'] ?? ''), 'deleted=1'),
+        '1.0.5 preview.cleanup writes sweep event with reason'
+    );
+    $pv105CleanAgain = $pv105Ctrl->handle([
+        'request_id' => 'req-pv105-clean2', 'actor' => 'web:admin', 'action' => 'preview.cleanup',
+        'payload' => ['channel' => 'pvman'],
+    ]);
+    check(($pv105CleanAgain['ok'] ?? false) === true && (int)($pv105CleanAgain['data']['deleted'] ?? -1) === 0, '1.0.5 preview.cleanup idempotent');
+
+    // 保留期 off/0：不删并返回明确原因。
+    $pv105OffHls = $pv105Make('pvoff', "#preview.retention off\n");
+    file_put_contents($pv105OffHls . '/preview/old.jpg', 'old');
+    @touch($pv105OffHls . '/preview/old.jpg', time() - 7200);
+    $pv105OffResp = $pv105Ctrl->handle([
+        'request_id' => 'req-pv105-off', 'actor' => 'web:admin', 'action' => 'preview.cleanup',
+        'payload' => ['channel' => 'pvoff'],
+    ]);
+    check(
+        ($pv105OffResp['ok'] ?? false) === true
+            && (int)($pv105OffResp['data']['deleted'] ?? -1) === 0
+            && ($pv105OffResp['data']['reason'] ?? '') === 'retention_off'
+            && is_file($pv105OffHls . '/preview/old.jpg'),
+        '1.0.5 preview.cleanup retention off does not delete'
+    );
+
+    // 共享显式 preview.path：拒绝清理（409 preview.dir_shared），不误删另一频道图片。
+    $pv105SharedDir = $pv105Root . '/shared-prev';
+    @mkdir($pv105SharedDir, 0700, true);
+    file_put_contents($pv105SharedDir . '/old.jpg', 'old');
+    @touch($pv105SharedDir . '/old.jpg', time() - 7200);
+    $pv105Make('pvs1', "#preview.path {$pv105SharedDir}\n");
+    $pv105Make('pvs2', "#preview.path {$pv105SharedDir}\n");
+    $pv105SharedResp = $pv105Ctrl->handle([
+        'request_id' => 'req-pv105-shared', 'actor' => 'web:admin', 'action' => 'preview.cleanup',
+        'payload' => ['channel' => 'pvs1'],
+    ]);
+    check(
+        ($pv105SharedResp['code'] ?? '') === 'preview.dir_shared'
+            && ($pv105SharedResp['status'] ?? 0) === 409
+            && str_contains((string)($pv105SharedResp['message'] ?? ''), 'pvs2')
+            && is_file($pv105SharedDir . '/old.jpg'),
+        '1.0.5 preview.cleanup shared dir rejected'
+    );
+    $pv105SharedWith = \Streaming\Kernel\PreviewPaths::sharedWith(
+        'pvs1',
+        $pv105SharedDir,
+        ['pvs2'],
+        static fn (string $n): array => ['preview' => ['path' => $pv105SharedDir]],
+        static fn (string $n): string => $n . 'id',
+        $pv105Root . '/media'
+    );
+    check($pv105SharedWith === 'pvs2', '1.0.5 PreviewPaths sharedWith detects shared explicit path');
+
+    // 无预览目录：deleted=0 reason=no_dir（不报错）。
+    $pv105Make('pvnodir', '', false);
+    $pv105NoDirResp = $pv105Ctrl->handle([
+        'request_id' => 'req-pv105-nodir', 'actor' => 'web:admin', 'action' => 'preview.cleanup',
+        'payload' => ['channel' => 'pvnodir'],
+    ]);
+    check(
+        ($pv105NoDirResp['ok'] ?? false) === true
+            && (int)($pv105NoDirResp['data']['deleted'] ?? -1) === 0
+            && ($pv105NoDirResp['data']['reason'] ?? '') === 'no_dir',
+        '1.0.5 preview.cleanup missing dir returns no_dir'
+    );
+
+    // 1.0.5：preview.cleanup 控制审计 detail 记录结果/跳过原因（成功、0 张、无目录、共享拒绝均可核对）。
+    $pvAuditRow = static function (string $requestId) use ($pv105Store): array {
+        $stmt = $pv105Store->pdo()->prepare('SELECT result, code, detail FROM control_audit WHERE request_id = :r');
+        $stmt->execute([':r' => $requestId]);
+        $row = $stmt->fetch();
+        return is_array($row) ? $row : [];
+    };
+    $pvAuditClean = $pvAuditRow('req-pv105-clean');
+    $pvAuditOff = $pvAuditRow('req-pv105-off');
+    $pvAuditNoDir = $pvAuditRow('req-pv105-nodir');
+    $pvAuditShared = $pvAuditRow('req-pv105-shared');
+    check(
+        ($pvAuditClean['result'] ?? '') === 'ok'
+            && str_contains((string)($pvAuditClean['detail'] ?? ''), 'channel=pvman')
+            && str_contains((string)($pvAuditClean['detail'] ?? ''), 'deleted=1')
+            && str_contains((string)($pvAuditClean['detail'] ?? ''), 'retention=3600')
+            && str_contains((string)($pvAuditClean['detail'] ?? ''), 'reason=cleaned')
+            && str_contains((string)($pvAuditClean['detail'] ?? ''), 'bytes=')
+            && ($pvAuditOff['result'] ?? '') === 'ok'
+            && str_contains((string)($pvAuditOff['detail'] ?? ''), 'deleted=0')
+            && str_contains((string)($pvAuditOff['detail'] ?? ''), 'reason=retention_off')
+            && str_contains((string)($pvAuditNoDir['detail'] ?? ''), 'reason=no_dir')
+            && ($pvAuditShared['result'] ?? '') === 'error'
+            && ($pvAuditShared['code'] ?? '') === 'preview.dir_shared'
+            && str_contains((string)($pvAuditShared['detail'] ?? ''), 'result=error')
+            && str_contains((string)($pvAuditShared['detail'] ?? ''), 'preview.dir_shared'),
+        '1.0.5 preview cleanup control audit records outcome detail'
+    );
+
+    // 停止频道：清理该频道预览图片（保留目录、HLS 产物不动），重复停止幂等；共享目录跳过。
+    $pv105StopHls = $pv105Make('pvstop');
+    file_put_contents($pv105StopHls . '/preview/old.jpg', 'old');
+    @touch($pv105StopHls . '/preview/old.jpg', time() - 10);
+    file_put_contents($pv105StopHls . '/preview/fresh.jpg', 'fresh');
+    file_put_contents($pv105StopHls . '/keep.ts', 'HLS');
+    $pv105StopResp = $pv105Ctrl->handle([
+        'request_id' => 'req-pv105-stop', 'actor' => 'web:admin', 'action' => 'stop',
+        'payload' => ['channel' => 'pvstop'],
+    ]);
+    check(
+        ($pv105StopResp['ok'] ?? false) === true
+            && (int)($pv105StopResp['data']['preview_cleanup']['deleted'] ?? -1) === 2
+            && is_dir($pv105StopHls . '/preview')
+            && !is_file($pv105StopHls . '/preview/old.jpg')
+            && !is_file($pv105StopHls . '/preview/fresh.jpg')
+            && is_file($pv105StopHls . '/keep.ts'),
+        '1.0.5 stop cleans channel preview images and keeps dir/hls'
+    );
+    $pv105StopAgain = $pv105Ctrl->handle([
+        'request_id' => 'req-pv105-stop2', 'actor' => 'web:admin', 'action' => 'stop',
+        'payload' => ['channel' => 'pvstop'],
+    ]);
+    check((int)($pv105StopAgain['data']['preview_cleanup']['deleted'] ?? -1) === 0, '1.0.5 stop preview cleanup idempotent');
+    $pv105Make('pvst1', "#preview.path {$pv105SharedDir}\n");
+    file_put_contents($pv105SharedDir . '/stop.webp', 'IMG');
+    $pv105StopShared = $pv105Ctrl->handle([
+        'request_id' => 'req-pv105-stop-shared', 'actor' => 'web:admin', 'action' => 'stop',
+        'payload' => ['channel' => 'pvst1'],
+    ]);
+    $pv105StopSharedEvents = array_values(array_filter(
+        $pv105Store->listEvents('pvst1', 50),
+        static fn (array $e): bool => (string)($e['kind'] ?? '') === 'storage.preview_sweep'
+    ));
+    check(
+        ($pv105StopShared['ok'] ?? false) === true
+            && ($pv105StopShared['data']['preview_cleanup']['reason'] ?? '') === 'shared'
+            && is_file($pv105SharedDir . '/stop.webp')
+            && count($pv105StopSharedEvents) === 1
+            && str_contains((string)($pv105StopSharedEvents[0]['detail'] ?? ''), 'skipped=1 reason=shared')
+            && str_contains((string)($pv105StopSharedEvents[0]['detail'] ?? ''), 'scope=stop'),
+        '1.0.5 stop skips shared preview dir'
+    );
+
+    // 删除频道：清理唯一归属预览图片并删空目录；共享路径跳过不误删。
+    $pv105DelHls = $pv105Make('pvdel');
+    file_put_contents($pv105DelHls . '/preview/old.jpg', 'old');
+    file_put_contents($pv105DelHls . '/preview/fresh.jpg', 'fresh');
+    file_put_contents($pv105DelHls . '/keep.ts', 'HLS');
+    $pv105DelResp = $pv105Ctrl->handle([
+        'request_id' => 'req-pv105-del', 'actor' => 'web:admin', 'action' => 'config.delete',
+        'payload' => ['channel' => 'pvdel'],
+    ]);
+    check(
+        ($pv105DelResp['ok'] ?? false) === true
+            && (int)($pv105DelResp['data']['preview_cleanup']['deleted'] ?? -1) === 2
+            && ($pv105DelResp['data']['preview_cleanup']['removed_dir'] ?? false) === true
+            && !is_dir($pv105DelHls . '/preview')
+            && is_file($pv105DelHls . '/keep.ts'),
+        '1.0.5 delete cleans preview images and empty dir',
+        json_encode($pv105DelResp['data']['preview_cleanup'] ?? null, JSON_UNESCAPED_UNICODE)
+    );
+    $pv105Make('pvdel1', "#preview.path {$pv105SharedDir}\n");
+    file_put_contents($pv105SharedDir . '/del.png', 'PNG');
+    $pv105DelShared = $pv105Ctrl->handle([
+        'request_id' => 'req-pv105-del-shared', 'actor' => 'web:admin', 'action' => 'config.delete',
+        'payload' => ['channel' => 'pvdel1'],
+    ]);
+    check(
+        ($pv105DelShared['ok'] ?? false) === true
+            && ($pv105DelShared['data']['preview_cleanup']['reason'] ?? '') === 'shared'
+            && is_file($pv105SharedDir . '/del.png'),
+        '1.0.5 delete skips shared preview dir'
+    );
+
+    // 对账（desired_state=off）清理：重复对账幂等；共享目录保留。
+    $pv105RecHls = $pv105Make('pvrecon');
+    file_put_contents($pv105RecHls . '/preview/old.jpg', 'old');
+    file_put_contents($pv105RecHls . '/preview/fresh.jpg', 'fresh');
+    $pv105RecBefore = $pv105Store->getChannel('pvrecon');
+    $pv105RecRun = $pv105Engine->reconcileOnce(0);
+    check(
+        $pv105RecRun !== null
+            && !is_file($pv105RecHls . '/preview/old.jpg')
+            && !is_file($pv105RecHls . '/preview/fresh.jpg')
+            && is_dir($pv105RecHls . '/preview')
+            && is_file($pv105SharedDir . '/old.jpg'),
+        '1.0.5 reconcile stops channel and cleans its preview images only'
+    );
+    $pv105Engine->reconcileOnce(0);
+    check(
+        !is_file($pv105RecHls . '/preview/old.jpg') && is_dir($pv105RecHls . '/preview'),
+        '1.0.5 reconcile preview cleanup idempotent'
+    );
+
+    // 自动 sweep 共享目录保护（1.0.5）：被多个频道引用的预览目录自动清理跳过，唯一归属目录仍正常按保留期删除。
+    $pvAutoProbe = \Streaming\Kernel\PreviewPaths::sharedDirProbe($pv105Root . '/tvlist', $pv105Root . '/media', $pv105Store);
+    $pvAutoCleanup = new \Streaming\Infrastructure\CleanupManager($pv105Store, null, null, $pvAutoProbe);
+    // (a) 任务级共享：两个频道的任务指向同一目录（HLS preview 与显式 preview.path same realpath）；无配置探测也应跳过。
+    $pvAutoHls = $pv105Root . '/media/auto-hls-shared';
+    @mkdir($pvAutoHls . '/preview', 0700, true);
+    file_put_contents($pvAutoHls . '/preview/old.jpg', 'task-shared-old');
+    @touch($pvAutoHls . '/preview/old.jpg', time() - 7200);
+    $pv105Make('pvc1', '');
+    $pv105Make('pvc2', "#preview.path {$pvAutoHls}/preview\n");
+    $pv105Store->upsertTask('pvc1:main', 'pvc1', 'main', 'on', 'h');
+    $pv105Store->updateTask('pvc1:main', [
+        'state' => 'RUNNING', 'output_kind' => 'hls', 'output_target' => $pvAutoHls, 'preview_retention' => 3600,
+    ]);
+    $pv105Store->upsertTask('pvc2:preview', 'pvc2', 'preview', 'on', 'h');
+    $pv105Store->updateTask('pvc2:preview', [
+        'state' => 'RUNNING', 'output_kind' => 'preview', 'output_target' => $pvAutoHls . '/preview', 'preview_retention' => 3600,
+    ]);
+    $pvTaskLevelCleanup = new \Streaming\Infrastructure\CleanupManager($pv105Store);
+    $pvSweptTaskShared = $pvTaskLevelCleanup->sweepPreviews();
+    check(
+        $pvSweptTaskShared['deleted'] === 0 && is_file($pvAutoHls . '/preview/old.jpg'),
+        '1.0.5 auto preview sweep skips dir shared by tasks',
+        json_encode($pvSweptTaskShared)
+    );
+    // (b) 配置级共享：两个频道共用显式 preview.path，仅其中一个有任务；靠配置探测跳过。
+    $pvAutoShared = $pv105Root . '/media/auto-shared';
+    @mkdir($pvAutoShared, 0700, true);
+    file_put_contents($pvAutoShared . '/old.jpg', 'shared-old');
+    @touch($pvAutoShared . '/old.jpg', time() - 7200);
+    $pv105Make('pvb1', "#preview.path {$pvAutoShared}\n");
+    $pv105Make('pvb2', "#preview.path {$pvAutoShared}\n");
+    $pv105Store->upsertTask('pvb1:preview', 'pvb1', 'preview', 'on', 'h');
+    $pv105Store->updateTask('pvb1:preview', [
+        'state' => 'RUNNING', 'output_kind' => 'preview', 'output_target' => $pvAutoShared, 'preview_retention' => 3600,
+    ]);
+    $pvSweptShared = $pvAutoCleanup->sweepPreviews();
+    check(
+        $pvSweptShared['deleted'] === 0 && is_file($pvAutoShared . '/old.jpg'),
+        '1.0.5 auto preview sweep skips shared explicit preview.path',
+        json_encode($pvSweptShared)
+    );
+    // (c) 唯一归属目录：自动 sweep 仍按 retention 删除过期图片并保留未过期图片。
+    $pvAutoUniqueHls = $pv105Root . '/media/auto-unique';
+    @mkdir($pvAutoUniqueHls . '/preview', 0700, true);
+    file_put_contents($pvAutoUniqueHls . '/preview/old.jpg', 'old');
+    @touch($pvAutoUniqueHls . '/preview/old.jpg', time() - 7200);
+    file_put_contents($pvAutoUniqueHls . '/preview/fresh.jpg', 'fresh');
+    $pv105Make('pvu1', '');
+    $pv105Store->upsertTask('pvu1:main', 'pvu1', 'main', 'on', 'h');
+    $pv105Store->updateTask('pvu1:main', [
+        'state' => 'RUNNING', 'output_kind' => 'hls', 'output_target' => $pvAutoUniqueHls, 'preview_retention' => 3600,
+    ]);
+    $pvSweptUnique = $pvAutoCleanup->sweepPreviews();
+    check(
+        $pvSweptUnique['deleted'] === 1
+            && !is_file($pvAutoUniqueHls . '/preview/old.jpg')
+            && is_file($pvAutoUniqueHls . '/preview/fresh.jpg')
+            && is_file($pvAutoShared . '/old.jpg')
+            && is_file($pvAutoHls . '/preview/old.jpg')
+            && ($pvSweptUnique['channels'] ?? []) === ['pvu1'],
+        '1.0.5 auto preview sweep still cleans unique dir by retention',
+        json_encode($pvSweptUnique)
+    );
+
+    // 1.0.5：preview.path 文件系统根拒绝；显式 tmpfs 预览目录 off/0 允许、>30m 拒绝（不依赖 /dev/shm 写权限）。
+    $pvValBase = "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+        . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n"
+        . "#outputs.0.path {$pv105Root}/media/val-hls\n#preview.enabled true\n";
+    $pvPlanErr = static function (string $extra) use ($pv105Engine, $pvValBase): string {
+        try {
+            $pv105Engine->planRaw('pv105val', $pvValBase . $extra, false, null);
+            return '';
+        } catch (\Throwable $e) {
+            return $e->getMessage();
+        }
+    };
+    $pvRootErr = $pvPlanErr("#preview.path /\n");
+    check(
+        $pvRootErr !== '' && str_contains($pvRootErr, 'preview.path'),
+        '1.0.5 preview.path rejects filesystem root',
+        $pvRootErr
+    );
+
+    // 1.0.5：词法规范化后拒绝根绕过（/.、/./、//、C:\.、UNC 根），正常绝对路径与 . 中间段保留。
+    $pvPathCases = [
+        '/' => false,
+        '//' => false,
+        '///' => false,
+        '/.' => false,
+        '/./' => false,
+        '/./.' => false,
+        'C:' => false,
+        'C:/' => false,
+        'C:\\' => false,
+        'C:\\.' => false,
+        'C:\\\\.' => false,
+        '\\\\server\\share' => false,
+        '\\\\server\\share\\' => false,
+        '\\\\server' => false,
+        '/tmp/./preview' => true,
+        '/tmp//preview' => true,
+        '/tmp/preview' => true,
+        'C:\\tmp\\.\\preview' => true,
+        '\\\\server\\share\\sub' => true,
+        'relative/path' => false,
+        '/tmp/../etc' => false,
+        '\\\\server\\share\\..\\x' => false,
+        '/' . '' => false,
+    ];
+    $pvPathWrong = [];
+    foreach ($pvPathCases as $pvPath => $pvExpected) {
+        $pvActual = \Streaming\Kernel\PreviewPaths::validExplicitPath((string)$pvPath);
+        if ($pvActual !== $pvExpected) {
+            $pvPathWrong[] = $pvPath . '=' . ($pvActual ? 'true' : 'false');
+        }
+    }
+    check(
+        $pvPathWrong === []
+            && \Streaming\Kernel\PreviewPaths::normalizeExplicitPath('/tmp/./preview') === '/tmp/preview'
+            && \Streaming\Kernel\PreviewPaths::normalizeExplicitPath('/.') === '/'
+            && \Streaming\Kernel\PreviewPaths::normalizeExplicitPath('C:\\.') === 'C:\\'
+            && \Streaming\Kernel\PreviewPaths::isFilesystemRoot('/')
+            && \Streaming\Kernel\PreviewPaths::isFilesystemRoot('C:\\')
+            && !\Streaming\Kernel\PreviewPaths::isFilesystemRoot('/tmp'),
+        '1.0.5 preview.path root bypass variants rejected and lexical normalization safe',
+        json_encode($pvPathWrong, JSON_UNESCAPED_UNICODE)
+    );
+    $pvBypassErrs = [];
+    foreach (['/.', '/./', '//', 'C:\\.', '\\\\server\\share'] as $pvBypass) {
+        $pvBypassErrs[$pvBypass] = $pvPlanErr("#preview.path {$pvBypass}\n");
+    }
+    $pvBypassAllRejected = true;
+    foreach ($pvBypassErrs as $pvErr) {
+        if ($pvErr === '' || !str_contains($pvErr, 'preview.path')) {
+            $pvBypassAllRejected = false;
+        }
+    }
+    $pvDotSegmentErr = $pvPlanErr("#preview.path {$pv105Root}/media/./dot-preview\n");
+    check(
+        $pvBypassAllRejected && $pvDotSegmentErr === '',
+        '1.0.5 preview.path plan rejects root dot bypass and accepts dot segment inside path',
+        json_encode(['bypass' => $pvBypassErrs, 'dot' => $pvDotSegmentErr], JSON_UNESCAPED_UNICODE)
+    );
+
+    // 1.0.5 防御纵深：realpath 落到文件系统根时解析跳过、清理不删除任何文件。
+    $pvRootLink = $pv105Root . '/root-link';
+    @symlink('/', $pvRootLink);
+    $pvGuardFile = $pv105Root . '/root-guard.jpg';
+    file_put_contents($pvGuardFile, 'GUARD');
+    $pvRootClean = $pv105Cleanup->cleanPreviewDirectory('/', 3600, null, true, false);
+    $pvLinkClean = $pv105Cleanup->cleanPreviewDirectory($pvRootLink, 3600, null, true, false);
+    $pvRootResolve = \Streaming\Kernel\PreviewPaths::resolveImageDir(
+        'pvguard',
+        'pvguardid',
+        ['preview' => ['path' => $pvRootLink]],
+        [],
+        $pv105Root . '/media'
+    );
+    check(
+        ($pvRootClean['deleted'] ?? -1) === 0 && ($pvLinkClean['deleted'] ?? -1) === 0
+            && is_file($pvGuardFile)
+            && \Streaming\Kernel\PreviewPaths::isFilesystemRoot((string)realpath($pvRootLink)) === true
+            && $pvRootResolve === '',
+        '1.0.5 cleanup rejects realpath filesystem root and resolution skips it',
+        json_encode(['root' => $pvRootClean, 'link' => $pvLinkClean, 'resolve' => $pvRootResolve])
+    );
+    if (is_dir('/dev/shm') && \Streaming\Infrastructure\StorageGuard::isTmpfs('/dev/shm') === true) {
+        $pvTmpfsDir = '/dev/shm/tva-pv105-' . bin2hex(random_bytes(4));
+        $pvTmpfsExtra = static fn (string $retention): string => "#preview.path {$pvTmpfsDir}\n#preview.retention {$retention}\n";
+        $pvOffErr = $pvPlanErr($pvTmpfsExtra('off'));
+        $pvZeroErr = $pvPlanErr($pvTmpfsExtra('0'));
+        $pv10Err = $pvPlanErr($pvTmpfsExtra('10m'));
+        $pv30Err = $pvPlanErr($pvTmpfsExtra('30m'));
+        $pv31Err = $pvPlanErr($pvTmpfsExtra('31m'));
+        check(
+            $pvOffErr === '' && $pvZeroErr === '' && $pv10Err === '' && $pv30Err === ''
+                && $pv31Err !== ''
+                && str_contains($pv31Err, 'preview.retention.too_long_for_tmpfs')
+                && str_contains($pv31Err, 'off'),
+            '1.0.5 tmpfs preview retention allows off/0/30m and rejects 31m',
+            json_encode(['off' => $pvOffErr, '0' => $pvZeroErr, '10m' => $pv10Err, '30m' => $pv30Err, '31m' => $pv31Err], JSON_UNESCAPED_UNICODE)
+        );
+    } else {
+        check(true, '1.0.5 tmpfs preview retention tests skipped (no tmpfs /dev/shm)');
+    }
+
+    // 1.0.5：共享判定覆盖 follow 默认预览目录（配置解析与任务行；磁盘/内存、有无任务行）；
+    // 手动清理/生命周期/自动 sweep 三套均使用同一完整判定，共享时不删除。
+    $pvWriteCfg = static function (string $name, string $raw) use ($pv105Root, $pv105Store): void {
+        file_put_contents($pv105Root . '/tvlist/' . $name . '.tvlist', $raw);
+        $pv105Store->upsertChannel($name, 'transcode', md5($raw), false);
+    };
+    $pvChannelId = static function (string $name) use ($pv105Store): string {
+        $row = $pv105Store->getChannel($name);
+        return is_array($row) ? (string)($row['channel_id'] ?? '') : '';
+    };
+    $pvFollowRaw = static function (string $extra = ''): string {
+        return "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n"
+            . "#outputs.0.pathMode follow\n#outputs.0.storage.mode disk\n" . $extra;
+    };
+    $pvCfgData = static function (string $name) use ($pv105Root): array {
+        try {
+            return (new ConfigLoader())->loadFile($pv105Root . '/tvlist/' . $name . '.tvlist')->data;
+        } catch (\Throwable $e) {
+            return [];
+        }
+    };
+    $pvTasksFor = static function (string $name) use ($pv105Store): array {
+        return $pv105Store->listTasks($name);
+    };
+    $pvIdFor = static function (string $name) use ($pvChannelId): string {
+        return $pvChannelId($name);
+    };
+    $pvMediaRoot = $pv105Root . '/media';
+    // (a) follow 磁盘默认目录（无任务行）：B 使用 pathMode=follow，A 的 preview.path 指向 B 默认预览目录。
+    $pvWriteCfg('pvf1', $pvFollowRaw());
+    $pvFollowId = $pvChannelId('pvf1');
+    $pvFollowDiskDir = $pvMediaRoot . '/hls/' . $pvFollowId . '/preview';
+    @mkdir($pvFollowDiskDir, 0700, true);
+    file_put_contents($pvFollowDiskDir . '/old.jpg', 'follow-disk');
+    @touch($pvFollowDiskDir . '/old.jpg', time() - 7200);
+    $pv105Make('pvfa', "#preview.path {$pvFollowDiskDir}\n");
+    $pvFollowSettings = \Streaming\Kernel\PreviewPaths::publishSettingsFor($pv105Cfg);
+    $pvFollowShared = \Streaming\Kernel\PreviewPaths::sharedWith(
+        'pvfa',
+        $pvFollowDiskDir,
+        ['pvf1'],
+        $pvCfgData,
+        $pvIdFor,
+        $pvMediaRoot,
+        $pv105Cfg,
+        $pvFollowSettings,
+        $pvTasksFor
+    );
+    check($pvFollowShared === 'pvf1', '1.0.5 sharedWith detects follow disk default preview dir', $pvFollowShared);
+    $pvFollowClean = $pv105Ctrl->handle([
+        'request_id' => 'req-pv105-follow-manual', 'actor' => 'web:admin', 'action' => 'preview.cleanup',
+        'payload' => ['channel' => 'pvfa'],
+    ]);
+    check(
+        ($pvFollowClean['code'] ?? '') === 'preview.dir_shared' && is_file($pvFollowDiskDir . '/old.jpg'),
+        '1.0.5 manual cleanup rejects shared follow default dir',
+        json_encode($pvFollowClean, JSON_UNESCAPED_UNICODE)
+    );
+    $pvFollowStop = $pv105Ctrl->handle([
+        'request_id' => 'req-pv105-follow-stop', 'actor' => 'web:admin', 'action' => 'stop',
+        'payload' => ['channel' => 'pvfa'],
+    ]);
+    $pvFollowStopEvents = array_values(array_filter(
+        $pv105Store->listEvents('pvfa', 50),
+        static fn (array $e): bool => (string)($e['kind'] ?? '') === 'storage.preview_sweep'
+    ));
+    check(
+        ($pvFollowStop['ok'] ?? false) === true
+            && ($pvFollowStop['data']['preview_cleanup']['reason'] ?? '') === 'shared'
+            && is_file($pvFollowDiskDir . '/old.jpg')
+            && count($pvFollowStopEvents) >= 1
+            && str_contains((string)($pvFollowStopEvents[0]['detail'] ?? ''), 'scope=stop'),
+        '1.0.5 lifecycle cleanup skips shared follow default dir',
+        json_encode($pvFollowStop['data']['preview_cleanup'] ?? null, JSON_UNESCAPED_UNICODE)
+    );
+    // (b) 已解析任务行：B 的 preview 任务 output_target 给出实际目录（与 follow 配置默认不同），A 显式指向该目录。
+    $pvWriteCfg('pvt2', $pvFollowRaw());
+    $pvTaskResolvedDir = $pvMediaRoot . '/task-resolved-preview';
+    @mkdir($pvTaskResolvedDir, 0700, true);
+    file_put_contents($pvTaskResolvedDir . '/old.jpg', 'task-row');
+    @touch($pvTaskResolvedDir . '/old.jpg', time() - 7200);
+    $pv105Store->upsertTask('pvt2:preview', 'pvt2', 'preview', 'on', 'h');
+    $pv105Store->updateTask('pvt2:preview', [
+        'state' => 'RUNNING', 'output_kind' => 'preview', 'output_target' => $pvTaskResolvedDir, 'preview_retention' => 3600,
+    ]);
+    $pv105Make('pvta', "#preview.path {$pvTaskResolvedDir}\n");
+    $pvTaskShared = \Streaming\Kernel\PreviewPaths::sharedWith(
+        'pvta',
+        $pvTaskResolvedDir,
+        ['pvt2'],
+        $pvCfgData,
+        $pvIdFor,
+        $pvMediaRoot,
+        $pv105Cfg,
+        $pvFollowSettings,
+        $pvTasksFor
+    );
+    check($pvTaskShared === 'pvt2', '1.0.5 sharedWith detects other channel resolved task preview dir', $pvTaskShared);
+    $pvTaskClean = $pv105Ctrl->handle([
+        'request_id' => 'req-pv105-task-manual', 'actor' => 'web:admin', 'action' => 'preview.cleanup',
+        'payload' => ['channel' => 'pvta'],
+    ]);
+    check(
+        ($pvTaskClean['code'] ?? '') === 'preview.dir_shared' && is_file($pvTaskResolvedDir . '/old.jpg'),
+        '1.0.5 manual cleanup rejects shared resolved task preview dir',
+        json_encode($pvTaskClean, JSON_UNESCAPED_UNICODE)
+    );
+    // (c) 自动 sweep：B 有任务且目录被 A 的显式 preview.path 引用；配置级探测跳过共享 follow 目录（不删任何图片）。
+    $pv105Store->upsertTask('pvf1:preview', 'pvf1', 'preview', 'on', 'h');
+    $pv105Store->updateTask('pvf1:preview', [
+        'state' => 'RUNNING', 'output_kind' => 'preview', 'output_target' => $pvFollowDiskDir, 'preview_retention' => 3600,
+    ]);
+    $pvFollowProbe = \Streaming\Kernel\PreviewPaths::sharedDirProbe($pv105Root . '/tvlist', $pvMediaRoot, $pv105Store, $pv105Cfg);
+    $pvFollowSweep = (new \Streaming\Infrastructure\CleanupManager($pv105Store, null, null, $pvFollowProbe))->sweepPreviews();
+    check(
+        ($pvFollowSweep['deleted'] ?? -1) === 0
+            && is_file($pvFollowDiskDir . '/old.jpg')
+            && is_file($pvTaskResolvedDir . '/old.jpg'),
+        '1.0.5 auto preview sweep skips shared follow default dir',
+        json_encode($pvFollowSweep)
+    );
+    // (d) follow 内存默认目录（publish root 在 tmpfs）：预览仍落 <media>/preview/<channel_id>，共享判定识别。
+    $pvMemRoot = '/dev/shm/tva-pvmem-' . bin2hex(random_bytes(4));
+    $pvPubReg = new \Streaming\Kernel\PublishRegistry($pv105Root . '/config/publish.json');
+    $pvPubReg->saveSettings(['defaultPath' => '/', 'root' => $pvMemRoot, 'aliases' => []]);
+    $pvWriteCfg('pvm1', $pvFollowRaw());
+    $pvMemId = $pvChannelId('pvm1');
+    $pvMemPreviewDir = $pvMediaRoot . '/preview/' . $pvMemId;
+    @mkdir($pvMemPreviewDir, 0700, true);
+    file_put_contents($pvMemPreviewDir . '/old.jpg', 'follow-memory');
+    @touch($pvMemPreviewDir . '/old.jpg', time() - 7200);
+    $pv105Make('pvma', "#preview.path {$pvMemPreviewDir}\n");
+    $pvMemSettings = \Streaming\Kernel\PreviewPaths::publishSettingsFor($pv105Cfg);
+    $pvMemShared = \Streaming\Kernel\PreviewPaths::sharedWith(
+        'pvma',
+        $pvMemPreviewDir,
+        ['pvm1'],
+        $pvCfgData,
+        $pvIdFor,
+        $pvMediaRoot,
+        $pv105Cfg,
+        $pvMemSettings,
+        $pvTasksFor
+    );
+    check($pvMemShared === 'pvm1', '1.0.5 sharedWith detects follow memory default preview dir', $pvMemShared);
+    $pvMemClean = $pv105Ctrl->handle([
+        'request_id' => 'req-pv105-mem-manual', 'actor' => 'web:admin', 'action' => 'preview.cleanup',
+        'payload' => ['channel' => 'pvma'],
+    ]);
+    check(
+        ($pvMemClean['code'] ?? '') === 'preview.dir_shared' && is_file($pvMemPreviewDir . '/old.jpg'),
+        '1.0.5 manual cleanup rejects shared follow memory preview dir',
+        json_encode($pvMemClean, JSON_UNESCAPED_UNICODE)
+    );
+    @unlink($pv105Root . '/config/publish.json');
+
+    // 配置 UI：高级配置/编辑页含预览图分组字段与回填；JS 接线与清理按钮。
+    $pv105UiRaw = "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+        . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n#outputs.0.path {$tmp}/ui-pv-hls\n"
+        . "#preview.enabled true\n#preview.interval 30s\n#preview.size 640x360\n#preview.format png\n"
+        . "#preview.retention 12h\n#preview.path {$tmp}/ui-pv-dir\n";
+    $pv105UiHtml = \Streaming\Http\View::editChannel('pvui', ['raw' => $pv105UiRaw, 'digest' => 'd'], $viewCtx);
+    check(
+        str_contains($pv105UiHtml, 'id="wiz-preview-card"')
+            && str_contains($pv105UiHtml, 'id="wiz-preview-enabled"')
+            && str_contains($pv105UiHtml, 'id="wiz-preview-interval"')
+            && str_contains($pv105UiHtml, 'id="wiz-preview-size"')
+            && str_contains($pv105UiHtml, 'id="wiz-preview-format"')
+            && str_contains($pv105UiHtml, 'id="wiz-preview-retention"')
+            && str_contains($pv105UiHtml, 'id="wiz-preview-path"')
+            && str_contains($pv105UiHtml, 'value="30s"')
+            && str_contains($pv105UiHtml, 'value="640x360"')
+            && str_contains($pv105UiHtml, '<option value="png" selected>png</option>')
+            && str_contains($pv105UiHtml, 'value="12h"')
+            && str_contains($pv105UiHtml, 'value="' . $tmp . '/ui-pv-dir"')
+            && str_contains($pv105UiHtml, '#preview.enabled true'),
+        '1.0.5 edit wizard renders preview group with values'
+    );
+    $pv105NewHtml = \Streaming\Http\View::newChannel($viewCtx + ['advanced' => true]);
+    check(
+        str_contains($pv105NewHtml, 'id="wiz-preview-card"')
+            && str_contains($pv105NewHtml, 'value="60s"')
+            && str_contains($pv105NewHtml, 'value="320x180"')
+            && str_contains($pv105NewHtml, 'value="6h"')
+            && str_contains($pv105NewHtml, '预览图')
+            && str_contains($pv105NewHtml, 'id="wiz-preview-enabled"'),
+        '1.0.5 new-channel advanced wizard renders preview group'
+    );
+    $pv105AppJs = (string)@file_get_contents($root . '/public/assets/app.js');
+    check(
+        str_contains($pv105AppJs, 'wiz-preview-enabled')
+            && str_contains($pv105AppJs, 'wiz-preview-interval')
+            && str_contains($pv105AppJs, 'wiz-preview-retention')
+            && str_contains($pv105AppJs, '#preview.enabled ')
+            && str_contains($pv105AppJs, 'preview-cleanup')
+            && str_contains($pv105AppJs, '/previews/cleanup')
+            && str_contains($pv105AppJs, 'deleted_files')
+            && str_contains($pv105AppJs, 'data-preview-gallery-wrap')
+            && str_contains($pv105AppJs, '未开启预览图生成')
+            && str_contains($pv105AppJs, '该频道没有 HLS 输出，无法生成预览图')
+            && str_contains($pv105AppJs, '暂无预览图，生成后会显示')
+            && str_contains($pv105AppJs, 'formatPlanWarnings')
+            && str_contains($pv105AppJs, 'saveWarnings')
+            && str_contains($pv105AppJs, '警告：'),
+        '1.0.5 app.js wires preview config and cleanup'
+    );
+    $pv105DetailHtml = \Streaming\Http\View::channelDetail([
+        'name' => 'pvdel', 'tab' => 'overview', 'channel' => ['desired_state' => 'off', 'observed_state' => 'STOPPED', 'type' => 'transcode'],
+        'events' => [], 'runs' => [], 'sources' => [], 'outputs' => [], 'logs' => [], 'previews' => [], 'playlist' => ['available' => false], 'plan' => null, 'plan_error' => '',
+        'tasks' => [], 'health' => [], 'quality' => [], 'sources_extra' => [],
+    ], $viewCtx);
+    $pv105AdvancedHtml = \Streaming\Http\View::channelDetail([
+        'name' => 'pvdel', 'tab' => 'preview', 'channel' => ['desired_state' => 'off', 'observed_state' => 'STOPPED', 'type' => 'transcode'],
+        'events' => [], 'runs' => [], 'sources' => [], 'outputs' => [], 'logs' => [], 'previews' => [], 'playlist' => ['available' => false], 'plan' => null, 'plan_error' => '',
+        'tasks' => [], 'health' => [], 'quality' => [], 'preview_retention_seconds' => 0,
+    ], $viewCtx);
+    check(
+        str_contains($pv105DetailHtml, 'data-action="preview-cleanup"')
+            && str_contains($pv105DetailHtml, 'data-channel="pvdel"')
+            && str_contains($pv105DetailHtml, '保留期 6h')
+            && str_contains($pv105AdvancedHtml, 'data-action="preview-cleanup"')
+            && str_contains($pv105AdvancedHtml, '清理过期预览图')
+            && str_contains($pv105AdvancedHtml, '保留期 off'),
+        '1.0.5 simple and advanced preview cards have cleanup button'
+    );
+
+    // 预览图空态区分：未开启 / 已开启无 HLS / 已开启待生成 / 有图片；简单与高级预览卡都生效。
+    $pvEmptyBase = [
+        'name' => 'pvempty', 'channel' => ['desired_state' => 'off', 'observed_state' => 'STOPPED', 'type' => 'transcode'],
+        'events' => [], 'runs' => [], 'sources' => [], 'outputs' => [], 'logs' => [], 'previews' => [],
+        'playlist' => ['available' => false], 'plan' => null, 'plan_error' => '', 'tasks' => [], 'health' => [], 'quality' => [],
+    ];
+    $pvDisabledSimple = \Streaming\Http\View::channelDetail($pvEmptyBase, $viewCtx);
+    $pvDisabledAdvanced = \Streaming\Http\View::channelDetail($pvEmptyBase + ['tab' => 'preview'], $viewCtx);
+    $pvNoHlsHtml = \Streaming\Http\View::channelDetail($pvEmptyBase + ['tab' => 'preview', 'preview_enabled' => true, 'preview_has_hls' => false], $viewCtx);
+    $pvWaitHtml = \Streaming\Http\View::channelDetail($pvEmptyBase + ['tab' => 'preview', 'preview_enabled' => true, 'preview_has_hls' => true], $viewCtx);
+    $pvWaitSimple = \Streaming\Http\View::channelDetail($pvEmptyBase + ['preview_enabled' => true, 'preview_has_hls' => true], $viewCtx);
+    $pvWithImages = \Streaming\Http\View::channelDetail(array_merge($pvEmptyBase, [
+        'preview_enabled' => true, 'preview_has_hls' => true,
+        'previews' => [['name' => 'a.jpg', 'at' => time(), 'size' => 1234, 'url' => '/admin/api/v1/channels/pvempty/preview-image/a.jpg']],
+    ]), $viewCtx);
+    $pvWithImagesDisabled = \Streaming\Http\View::channelDetail(array_merge($pvEmptyBase, [
+        'preview_enabled' => false, 'preview_has_hls' => true,
+        'previews' => [['name' => 'a.jpg', 'at' => time(), 'size' => 1234, 'url' => '/admin/api/v1/channels/pvempty/preview-image/a.jpg']],
+    ]), $viewCtx);
+    check(
+        str_contains($pvDisabledSimple, '未开启预览图生成')
+            && str_contains($pvDisabledSimple, '高级配置 → 预览图')
+            && str_contains($pvDisabledSimple, '/admin/channels/pvempty/edit#wiz-preview-card')
+            && str_contains($pvDisabledAdvanced, '未开启预览图生成')
+            && str_contains($pvNoHlsHtml, '该频道没有 HLS 输出，无法生成预览图')
+            && !str_contains($pvNoHlsHtml, '未开启预览图生成')
+            && str_contains($pvWaitHtml, '暂无预览图，生成后会显示')
+            && str_contains($pvWaitSimple, '暂无预览图，生成后会显示')
+            && !str_contains($pvWaitHtml, '未开启预览图生成')
+            && str_contains($pvWithImages, 'data-preview-gallery')
+            && str_contains($pvWithImages, 'data-preview-file="a.jpg"')
+            && !str_contains($pvWithImages, '未开启预览图生成')
+            && str_contains($pvWithImagesDisabled, 'data-preview-gallery')
+            && str_contains($pvWithImagesDisabled, 'data-preview-file="a.jpg"')
+            && str_contains($pvWithImagesDisabled, '预览图生成未开启（历史图片仍可查看）')
+            && !str_contains($pvWithImagesDisabled, '未开启预览图生成'),
+        '1.0.5 preview gallery empty states distinguish disabled/no-hls/waiting'
+    );
+
+    // 配置保存往返：写入 preview.* 后重新读取一致，非法值被拒绝。
+    $pv105SaveRaw = "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+        . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-360\n#outputs.0.path {$pv105Root}/media/pvui-hls\n"
+        . "#preview.enabled true\n#preview.interval 45s\n#preview.size 480x270\n#preview.format webp\n#preview.retention 2h\n";
+    $pv105Save = $pv105Ctrl->handle([
+        'request_id' => 'req-pv105-save', 'actor' => 'web:admin', 'action' => 'config.save',
+        'payload' => ['channel' => 'pvuisave', 'raw' => $pv105SaveRaw, 'if_digest' => ''],
+    ]);
+    $pv105SavedRaw = (string)@file_get_contents($pv105Root . '/tvlist/pvuisave.tvlist');
+    $pv105SavedData = (new ConfigLoader())->loadString($pv105SavedRaw, 'pvuisave')->data;
+    check(
+        ($pv105Save['ok'] ?? false) === true
+            && ($pv105SavedData['preview']['enabled'] ?? null) === true
+            && ($pv105SavedData['preview']['interval'] ?? '') === '45s'
+            && ($pv105SavedData['preview']['size'] ?? '') === '480x270'
+            && ($pv105SavedData['preview']['format'] ?? '') === 'webp'
+            && ($pv105SavedData['preview']['retention'] ?? '') === '2h',
+        '1.0.5 preview config save round-trip',
+        json_encode($pv105Save['errors'] ?? $pv105Save['message'] ?? null, JSON_UNESCAPED_UNICODE)
+    );
+    $pv105BadSave = $pv105Ctrl->handle([
+        'request_id' => 'req-pv105-save-bad', 'actor' => 'web:admin', 'action' => 'config.save',
+        'payload' => ['channel' => 'pvubad', 'raw' => str_replace('#preview.size 480x270', '#preview.size 480', $pv105SaveRaw), 'if_digest' => ''],
+    ]);
+    check(
+        ($pv105BadSave['ok'] ?? true) === false
+            && in_array((string)($pv105BadSave['code'] ?? ''), ['config.invalid', 'config.save.invalid'], true),
+        '1.0.5 invalid preview.size rejected',
+        (string)($pv105BadSave['code'] ?? '') . ' ' . (string)($pv105BadSave['message'] ?? '')
+    );
+
     $badKey = $setServer->handle([
         'request_id' => 'req-set-2', 'actor' => 'test', 'action' => 'settings.save',
         'payload' => ['runtime' => ['control.listen' => 'x']],
@@ -6883,6 +7726,163 @@ TV;
 
         preg_match('/name="csrf-token" content="([^"]+)"/', $sysPage['body'], $metaCsrfMatch);
         $apiCsrf = (string)($metaCsrfMatch[1] ?? '');
+
+        // 2026-12-31（1.0.5）：预览图手动清理接口（仅管理员会话 + CSRF；API Key/legacy 403）。
+        $pvCleanHls = $httpRoot . '/var/media/pvclean-hls';
+        @mkdir($pvCleanHls . '/preview', 0700, true);
+        file_put_contents($pvCleanHls . '/preview/old.jpg', 'OLD');
+        @touch($pvCleanHls . '/preview/old.jpg', time() - 7200);
+        file_put_contents($pvCleanHls . '/preview/fresh.jpg', 'FRESH');
+        file_put_contents($pvCleanHls . '/preview/notes.txt', 'KEEP');
+        file_put_contents(
+            $httpRoot . '/config/tvlist/pvclean.tvlist',
+            "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+            . "#outputs.0.path {$pvCleanHls}\n#preview.retention 1h\n"
+        );
+        // 先落库频道行，避免首次 requireChannel 触发对账时把测试频道的预览图当作“已停止频道”清掉。
+        $pvHttpState = StateStore::open($httpRoot . '/var/state/transcoder.sqlite');
+        $pvHttpState->upsertChannel('pvclean', 'transcode', 'pv-demo', false);
+        $pvCleanAnon = httpRequest('POST', $httpBase . '/admin/api/v1/channels/pvclean/previews/cleanup', ['Content-Type' => 'application/json'], '{}');
+        check($pvCleanAnon['status'] === 401, '1.0.5 preview cleanup anonymous 401', 'status=' . $pvCleanAnon['status']);
+        $pvCleanLegacy = httpRequest('POST', $httpBase . '/admin/api/v1/channels/pvclean/previews/cleanup', ['Content-Type' => 'application/json', 'Authorization' => 'Bearer test-token'], '{}');
+        check($pvCleanLegacy['status'] === 403, '1.0.5 preview cleanup legacy token 403', 'status=' . $pvCleanLegacy['status']);
+        $pvCleanNoCsrf = httpRequest('POST', $httpBase . '/admin/api/v1/channels/pvclean/previews/cleanup', ['Content-Type' => 'application/json'], '{}', $jar);
+        check(
+            $pvCleanNoCsrf['status'] === 403 && str_contains($pvCleanNoCsrf['body'], 'csrf_invalid'),
+            '1.0.5 preview cleanup requires csrf',
+            'status=' . $pvCleanNoCsrf['status'] . ' body=' . substr($pvCleanNoCsrf['body'], 0, 120)
+        );
+        $pvCleanPage = httpRequest('GET', $httpBase . '/admin/channels/pvclean', [], null, $jar);
+        check(
+            $pvCleanPage['status'] === 200
+                && str_contains($pvCleanPage['body'], 'data-action="preview-cleanup"')
+                && str_contains($pvCleanPage['body'], '清理过期预览图'),
+            '1.0.5 channel detail preview card has cleanup button'
+        );
+        $pvCleanOk = httpRequest(
+            'POST',
+            $httpBase . '/admin/api/v1/channels/pvclean/previews/cleanup',
+            ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf],
+            '{}',
+            $jar
+        );
+        $pvCleanOkJson = json_decode($pvCleanOk['body'], true);
+        check(
+            $pvCleanOk['status'] === 200
+                && ($pvCleanOkJson['ok'] ?? false) === true
+                && ($pvCleanOkJson['data']['deleted'] ?? -1) === 1
+                && ($pvCleanOkJson['data']['reason'] ?? '') === 'cleaned'
+                && ($pvCleanOkJson['data']['retention'] ?? 0) === 3600
+                && ($pvCleanOkJson['data']['deleted_files'] ?? []) === ['old.jpg']
+                && !is_file($pvCleanHls . '/preview/old.jpg')
+                && is_file($pvCleanHls . '/preview/fresh.jpg')
+                && is_file($pvCleanHls . '/preview/notes.txt'),
+            '1.0.5 preview cleanup deletes expired image only',
+            'status=' . $pvCleanOk['status'] . ' body=' . substr($pvCleanOk['body'], 0, 200)
+        );
+        $pvCleanAlias = httpRequest(
+            'POST',
+            $httpBase . '/api/v1/channels/pvclean/previews/cleanup',
+            ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf],
+            '{}',
+            $jar
+        );
+        $pvCleanAliasJson = json_decode($pvCleanAlias['body'], true);
+        check(
+            $pvCleanAlias['status'] === 200 && ($pvCleanAliasJson['data']['deleted'] ?? -1) === 0,
+            '1.0.5 preview cleanup legacy alias works with session'
+        );
+        $pvCleanOffHls = $httpRoot . '/var/media/pvclean-off';
+        @mkdir($pvCleanOffHls . '/preview', 0700, true);
+        file_put_contents($pvCleanOffHls . '/preview/old.jpg', 'OLD');
+        @touch($pvCleanOffHls . '/preview/old.jpg', time() - 7200);
+        file_put_contents(
+            $httpRoot . '/config/tvlist/pvcleanoff.tvlist',
+            "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+            . "#outputs.0.path {$pvCleanOffHls}\n#preview.retention off\n"
+        );
+        $pvHttpState->upsertChannel('pvcleanoff', 'transcode', 'pv-demo-off', false);
+        $pvCleanOff = httpRequest(
+            'POST',
+            $httpBase . '/admin/api/v1/channels/pvcleanoff/previews/cleanup',
+            ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf],
+            '{}',
+            $jar
+        );
+        $pvCleanOffJson = json_decode($pvCleanOff['body'], true);
+        check(
+            $pvCleanOff['status'] === 200
+                && ($pvCleanOffJson['data']['deleted'] ?? -1) === 0
+                && ($pvCleanOffJson['data']['reason'] ?? '') === 'retention_off'
+                && is_file($pvCleanOffHls . '/preview/old.jpg'),
+            '1.0.5 preview cleanup retention off keeps images'
+        );
+        $pvSharedDir = $httpRoot . '/var/media/pvshared';
+        @mkdir($pvSharedDir, 0700, true);
+        file_put_contents($pvSharedDir . '/shared.jpg', 'SHARED');
+        @touch($pvSharedDir . '/shared.jpg', time() - 7200);
+        foreach (['pvshared1', 'pvshared2'] as $pvSharedChan) {
+            file_put_contents(
+                $httpRoot . '/config/tvlist/' . $pvSharedChan . '.tvlist',
+                "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+                . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+                . "#outputs.0.path {$httpRoot}/var/media/{$pvSharedChan}-hls\n#preview.path {$pvSharedDir}\n"
+            );
+        }
+        $pvHttpState->upsertChannel('pvshared1', 'transcode', 'pv-demo-sh1', false);
+        $pvHttpState->upsertChannel('pvshared2', 'transcode', 'pv-demo-sh2', false);
+        $pvCleanShared = httpRequest(
+            'POST',
+            $httpBase . '/admin/api/v1/channels/pvshared1/previews/cleanup',
+            ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf],
+            '{}',
+            $jar
+        );
+        check(
+            $pvCleanShared['status'] === 409
+                && str_contains($pvCleanShared['body'], 'preview.dir_shared')
+                && is_file($pvSharedDir . '/shared.jpg'),
+            '1.0.5 preview cleanup rejects shared dir',
+            'status=' . $pvCleanShared['status'] . ' body=' . substr($pvCleanShared['body'], 0, 160)
+        );
+
+        // 1.0.5：预览图空态（未开启 / 已开启待生成）与详情 payload 状态字段。
+        $pvDisabledPage = httpRequest('GET', $httpBase . '/admin/channels/pvempty', [], null, $jar);
+        check(
+            $pvDisabledPage['status'] === 200
+                && str_contains($pvDisabledPage['body'], '未开启预览图生成')
+                && str_contains($pvDisabledPage['body'], '/admin/channels/pvempty/edit#wiz-preview-card')
+                && str_contains($pvDisabledPage['body'], '高级配置 → 预览图'),
+            '1.0.5 preview gallery disabled empty state with config entry'
+        );
+        file_put_contents(
+            $httpRoot . '/config/tvlist/pvhbool.tvlist',
+            "#type transcode\n#enabled false\n#inputs.0.kind test\n#inputs.0.test.pattern color\n"
+            . "#outputs.0.name hls\n#outputs.0.type hls\n#outputs.0.profile h264-720\n"
+            . "#outputs.0.path {$httpRoot}/var/media/pvhbool-hls\n#preview.enabled true\n"
+        );
+        $pvHboolPage = httpRequest('GET', $httpBase . '/admin/channels/pvhbool', [], null, $jar);
+        check(
+            $pvHboolPage['status'] === 200
+                && str_contains($pvHboolPage['body'], '暂无预览图，生成后会显示')
+                && str_contains($pvHboolPage['body'], 'data-preview-enabled="1"')
+                && str_contains($pvHboolPage['body'], 'data-preview-has-hls="1"')
+                && !str_contains($pvHboolPage['body'], '未开启预览图生成'),
+            '1.0.5 preview gallery enabled empty state waiting for images',
+            'status=' . $pvHboolPage['status']
+        );
+        $pvHboolApi = httpRequest('GET', $httpBase . '/admin/api/v1/channels/pvhbool', [], null, $jar);
+        $pvHboolJson = json_decode($pvHboolApi['body'], true);
+        check(
+            $pvHboolApi['status'] === 200
+                && ($pvHboolJson['data']['preview_enabled'] ?? null) === true
+                && ($pvHboolJson['data']['preview_has_hls'] ?? null) === true
+                && ($pvHboolJson['data']['preview_retention_seconds'] ?? 0) === 21600,
+            '1.0.5 channel detail payload carries preview state'
+        );
+
         $capRefresh = httpRequest(
             'POST',
             $httpBase . '/api/v1/system/capabilities/refresh',
@@ -7977,6 +8977,25 @@ TV;
             $hBl10KeyPreview['status'] === 403 && str_contains($hBl10KeyPreview['body'], 'forbidden')
                 && $hBl10LegacyPreview['status'] === 403,
             'bl10 http api key/legacy token denied on preview stream'
+        );
+        // 1.0.5：预览图清理接口同样仅管理员会话（API Key/legacy token 403）。
+        $hBl10KeyCleanup = httpRequest(
+            'POST',
+            $httpBase . '/admin/api/v1/channels/demo/previews/cleanup',
+            ['Content-Type' => 'application/json', 'X-CSRF-Token' => $apiCsrf] + $hBl10KeyHeaders,
+            '{}'
+        );
+        $hBl10LegacyCleanup = httpRequest(
+            'POST',
+            $httpBase . '/admin/api/v1/channels/demo/previews/cleanup',
+            ['Content-Type' => 'application/json'] + $apiHeaders,
+            '{}'
+        );
+        check(
+            $hBl10KeyCleanup['status'] === 403
+                && $hBl10LegacyCleanup['status'] === 403
+                && str_contains($hBl10LegacyCleanup['body'], 'forbidden'),
+            '1.0.5 preview cleanup denies api key and legacy token'
         );
         $hBl10KeyHealth = httpRequest('GET', $httpBase . '/admin/api/v1/health', $hBl10KeyHeaders);
         check(in_array($hBl10KeyHealth['status'], [200, 503], true), 'bl10 http health remains public');

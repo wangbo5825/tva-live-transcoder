@@ -119,6 +119,16 @@
     });
   }
 
+  function formatPlanWarnings(warnings) {
+    return (Array.isArray(warnings) ? warnings : []).map((w) => {
+      if (typeof w === "string") return w;
+      const msg = String((w && w.message) || "");
+      const field = String((w && w.field) || "");
+      const code = String((w && w.code) || "");
+      return (field ? field + ": " : "") + msg + (code ? "（" + code + "）" : "");
+    }).filter((s) => s !== "");
+  }
+
   async function putConfig(form, raw, digest, force, box, button) {
     const { response, data } = await api(channelUrl(form.dataset.channel) + "/config", {
       method: "PUT",
@@ -126,8 +136,10 @@
     });
     if (response.ok && data && data.ok) {
       const newDigest = String(data.data.digest || "");
-      toast("配置已保存，正在生效", "ok");
-      feedback(box, "ok", "已保存，正在等待新配置生效…");
+      const saveWarnings = formatPlanWarnings(data.data && data.data.warnings);
+      toast("配置已保存，正在生效", saveWarnings.length ? "warn" : "ok");
+      feedback(box, saveWarnings.length ? "warn" : "ok",
+        "已保存，正在等待新配置生效…" + (saveWarnings.length ? "（" + saveWarnings.length + " 条警告：" + saveWarnings.join("；") + "）" : ""));
       const channelName = form.dataset.channel || "";
       let tries = 0;
       const poll = setInterval(async () => {
@@ -308,7 +320,8 @@
       });
       if (response.ok && data && data.ok) {
         const plan = data.data.plan || {};
-        const warnings = (plan.warnings || []).length;
+        const warningList = formatPlanWarnings(plan.warnings);
+        const warnings = warningList.length;
         const processes = (plan.processes || []).length;
         const diff = data.data.diff || [];
         const diffHtml = diff.length
@@ -321,7 +334,13 @@
                 + ' <span class="mono">' + escapeHtml(d.field) + '</span>: ' + before + ' → ' + after + '</div>';
             }).join("")
           + '</div>'
-          : '<div class="hint">无字段变更</div>';
+          + (warningList.length
+            ? '<div class="inline-note warn">警告：' + warningList.map((w) => escapeHtml(w)).join("；") + '</div>'
+            : '')
+          : '<div class="hint">无字段变更</div>'
+          + (warningList.length
+            ? '<div class="inline-note warn">警告：' + warningList.map((w) => escapeHtml(w)).join("；") + '</div>'
+            : '');
         const kindText = ({ service: "服务", batch: "批处理", mixed: "混合" })[String(plan.kind || "")] || String(plan.kind || "");
         feedback(
           box,
@@ -820,6 +839,7 @@
     let profiles = [];
     let mediaRoot = "";
     let storage = { type: "disk", root: "", maxBytes: "", maxAge: "0" };
+    let preview = { enabled: "false", interval: "60s", size: "320x180", format: "jpg", retention: "6h", path: "" };
     let tmpfsInfo = { mounts: [], default: null, serviceRoot: "", hint: "", memorySweepSeconds: 15, memoryHotInterval: 1 };
     let defaultOutputStorage = { mode: "disk", mount: "", threshold: "3" };
     let publishInfo = { settings: { defaultPath: "/", aliases: [] }, defaultPath: "/", followRootType: "disk", followRoot: "" };
@@ -831,6 +851,7 @@
       profiles = Array.isArray(init.profiles) ? init.profiles : [];
       mediaRoot = String(init.media || "").replace(/\/+$/, "");
       storage = Object.assign({ type: "disk", root: "", maxBytes: "", maxAge: "0" }, init.storage || {});
+      preview = Object.assign({ enabled: "false", interval: "60s", size: "320x180", format: "jpg", retention: "6h", path: "" }, init.preview || {});
       tmpfsInfo = Object.assign(tmpfsInfo, init.tmpfs || {});
       defaultOutputStorage = Object.assign(defaultOutputStorage, init.defaultOutputStorage || {});
       publishInfo = Object.assign(publishInfo, init.publish || {});
@@ -1043,6 +1064,26 @@
       if (storage.root) lines.push("#storage.root " + storage.root);
       if (storage.maxBytes !== undefined && storage.maxBytes !== null && String(storage.maxBytes).trim() !== "") lines.push("#storage.maxBytes " + String(storage.maxBytes).trim());
       if (storage.maxAge && String(storage.maxAge).trim() !== "" && String(storage.maxAge).trim() !== "0") lines.push("#storage.maxAge " + String(storage.maxAge).trim());
+      // 2026-12-31（1.0.5）：预览图生成配置（默认关闭；只在启用或显式非默认值时写入，避免改动已有频道默认）。
+      const previewOn = String(preview.enabled || "false") === "true";
+      const previewInterval = String(preview.interval || "").trim();
+      const previewSize = String(preview.size || "").trim();
+      const previewFormat = String(preview.format || "jpg").trim();
+      const previewRetention = String(preview.retention || "").trim();
+      const previewPath = String(preview.path || "").trim();
+      const previewNonDefault = (previewInterval !== "" && previewInterval !== "60s")
+        || (previewSize !== "" && previewSize !== "320x180")
+        || (previewFormat !== "" && previewFormat !== "jpg")
+        || (previewRetention !== "" && previewRetention !== "6h")
+        || previewPath !== "";
+      if (previewOn || previewNonDefault) {
+        lines.push("#preview.enabled " + (previewOn ? "true" : "false"));
+        if (previewInterval !== "") lines.push("#preview.interval " + previewInterval);
+        if (previewSize !== "") lines.push("#preview.size " + previewSize);
+        if (previewFormat !== "") lines.push("#preview.format " + previewFormat);
+        if (previewRetention !== "") lines.push("#preview.retention " + previewRetention);
+        if (previewPath !== "") lines.push("#preview.path " + previewPath);
+      }
       if (raw) raw.value = lines.join("\n") + "\n";
     };
 
@@ -1165,6 +1206,38 @@
       el.addEventListener("change", () => { readStorageFields(); buildRaw(); });
     });
     syncStorageFields();
+
+    // 2026-12-31（1.0.5）：预览图生成配置字段（频道高级配置向导）。
+    const previewEnabledEl = document.getElementById("wiz-preview-enabled");
+    const previewIntervalEl = document.getElementById("wiz-preview-interval");
+    const previewSizeEl = document.getElementById("wiz-preview-size");
+    const previewFormatEl = document.getElementById("wiz-preview-format");
+    const previewRetentionEl = document.getElementById("wiz-preview-retention");
+    const previewPathEl = document.getElementById("wiz-preview-path");
+    const syncPreviewFields = () => {
+      if (previewEnabledEl) previewEnabledEl.value = String(preview.enabled) === "true" ? "true" : "false";
+      if (previewIntervalEl) previewIntervalEl.value = preview.interval || "60s";
+      if (previewSizeEl) previewSizeEl.value = preview.size || "320x180";
+      if (previewFormatEl) previewFormatEl.value = ["jpg", "png", "webp"].includes(String(preview.format)) ? String(preview.format) : "jpg";
+      if (previewRetentionEl) previewRetentionEl.value = preview.retention || "6h";
+      if (previewPathEl) previewPathEl.value = preview.path || "";
+    };
+    const readPreviewFields = () => {
+      preview = {
+        enabled: previewEnabledEl ? previewEnabledEl.value : "false",
+        interval: previewIntervalEl ? previewIntervalEl.value.trim() : "60s",
+        size: previewSizeEl ? previewSizeEl.value.trim() : "320x180",
+        format: previewFormatEl ? previewFormatEl.value : "jpg",
+        retention: previewRetentionEl ? previewRetentionEl.value.trim() : "6h",
+        path: previewPathEl ? previewPathEl.value.trim() : "",
+      };
+    };
+    [previewEnabledEl, previewIntervalEl, previewSizeEl, previewFormatEl, previewRetentionEl, previewPathEl].forEach((el) => {
+      if (!el) return;
+      el.addEventListener("input", () => { readPreviewFields(); buildRaw(); });
+      el.addEventListener("change", () => { readPreviewFields(); buildRaw(); });
+    });
+    syncPreviewFields();
 
     // W65：新建频道时默认输出路径跟随频道名（<媒体根目录>/hls/<频道名>）；用户手改过 target 后不再覆盖。
     let autoTargetName = "new-channel";
@@ -3036,6 +3109,69 @@
       } else {
         runLogFetch(runLogOffset, "more");
       }
+    }
+  });
+
+  // 2026-12-31（1.0.5）：预览图手动清理（按 preview.retention 删除过期预览图；管理员会话 + CSRF）。
+  // 只移除接口返回的已删除缩略图，不重载页面、不打断 HLS 播放器。
+  function previewCleanupFmtBytes(value) {
+    let n = Number(value || 0);
+    if (n < 1024) return n + " B";
+    if (n < 1048576) return (n / 1024).toFixed(1) + " KiB";
+    if (n < 1073741824) return (n / 1048576).toFixed(1) + " MiB";
+    return (n / 1073741824).toFixed(1) + " GiB";
+  }
+  document.addEventListener("click", async (event) => {
+    const btn = event.target.closest('[data-action="preview-cleanup"]');
+    if (!btn || btn.disabled) return;
+    const channel = String(btn.dataset.channel || "");
+    if (!channel) return;
+    if (!window.confirm("按频道预览图保留期清理已过期的预览图？正在生成的预览图不会被删除。")) return;
+    btn.disabled = true;
+    try {
+      const { response, data } = await api("/api/v1/channels/" + encodeURIComponent(channel) + "/previews/cleanup", { method: "POST", body: "{}" });
+      if (!(response.ok && data && data.ok)) {
+        toast((data && data.message) || "清理预览图失败", "error");
+        return;
+      }
+      const result = data.data || {};
+      if (result.reason === "retention_off") {
+        toast(result.message || "预览图保留期为 off/0，未清理任何图片", "warn");
+        return;
+      }
+      if (result.reason === "no_dir") {
+        toast(result.message || "当前频道没有预览图目录", "warn");
+        return;
+      }
+      const deleted = Array.isArray(result.deleted_files) ? result.deleted_files.map(String) : [];
+      toast("已清理 " + Number(result.deleted || 0) + " 张过期预览图（" + previewCleanupFmtBytes(result.bytes) + "）", "ok");
+      deleted.forEach((name) => {
+        document.querySelectorAll("[data-preview-file]").forEach((el) => {
+          if (String(el.getAttribute("data-preview-file") || "") === name) el.remove();
+        });
+      });
+      // 清理后若相册已空，按频道状态重绘空态（未开启 / 无 HLS / 暂无图片），与服务端首屏口径一致。
+      document.querySelectorAll("[data-preview-gallery-wrap]").forEach((wrap) => {
+        if (wrap.querySelector("[data-preview-file]")) return;
+        const enabled = wrap.getAttribute("data-preview-enabled") === "1";
+        const hasHls = wrap.getAttribute("data-preview-has-hls") === "1";
+        const editUrl = wrap.getAttribute("data-preview-edit-url") || "";
+        let emptyHtml = "";
+        if (!enabled) {
+          emptyHtml = '<div class="empty preview-empty" data-preview-empty><div>未开启预览图生成</div>'
+            + (editUrl ? '<div class="hint"><a href="' + editUrl + '">高级配置 → 预览图</a></div>' : "")
+            + "</div>";
+        } else if (!hasHls) {
+          emptyHtml = '<div class="empty preview-empty" data-preview-empty>该频道没有 HLS 输出，无法生成预览图</div>';
+        } else {
+          emptyHtml = '<div class="empty preview-empty" data-preview-empty>暂无预览图，生成后会显示</div>';
+        }
+        wrap.innerHTML = emptyHtml;
+      });
+    } catch (e) {
+      toast("请求失败：" + e.message, "error");
+    } finally {
+      btn.disabled = false;
     }
   });
 

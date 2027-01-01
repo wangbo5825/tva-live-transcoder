@@ -26,11 +26,13 @@ final class CleanupManager
     /**
      * @param ?\Closure $usageProbe fn(string $dir): ?array{total:int,free?:int,used?:int,ratio?:float,mount?:string}（测试注入）
      * @param ?\Closure $fsTypeProbe fn(string $dir): ?string（测试注入）
+     * @param ?\Closure $sharedDirProbe fn(string $dir, string $channel): string（配置级共享目录探测；返回共用频道名，空=唯一归属）
      */
     public function __construct(
         private readonly StateStore $store,
         private readonly ?\Closure $usageProbe = null,
         private readonly ?\Closure $fsTypeProbe = null,
+        private readonly ?\Closure $sharedDirProbe = null,
     ) {}
 
     private function probeUsage(string $dir): ?array
@@ -90,6 +92,8 @@ final class CleanupManager
      *   非图片文件、子目录、符号链接不动；不递归到 preview 之外；
      * - 雪碧图产物（文件名以 sprite 开头）：每个扩展名永远保留最新一份（UI/API 引用的当前产物，可能正被刷新写入），
      *   只有同一扩展名存在多份时才按 retention 清掉较旧的份；
+     * - 共享目录保护（1.0.5）：目录被多个频道引用（任务归属多个频道，或配置级解析后目录 realpath/归一相同）
+     *   视为共享目录，自动清理跳过，不删除任何图片（与手动 409、生命周期跳过同一判定口径）；
      * - 实际删除才写 storage.preview_sweep 事件（频道 + deleted/bytes/retention）。
      *
      * @return array{checked:int,deleted:int,bytes:int,channels:list<string>}
@@ -103,7 +107,9 @@ final class CleanupManager
         $channels = [];
 
         // 汇总预览目录：dir => ['retention' => 秒, 'channel' => 频道, 'task' => 任务 id]
+        // 同时记录每个目录被哪些频道引用（多频道即共享目录，自动清理跳过）。
         $dirs = [];
+        $dirChannels = [];
         foreach ($this->store->listTasks() as $task) {
             $kind = strtolower((string)($task['output_kind'] ?? ''));
             $target = rtrim((string)($task['output_target'] ?? ''), '/\\');
@@ -127,78 +133,39 @@ final class CleanupManager
                 continue; // T4-82：内存 sweep 内只清理落 tmpfs 的预览/雪碧图
             }
             $retention = max(0, (int)($task['preview_retention'] ?? 0));
+            $taskChannel = (string)($task['channel'] ?? '');
             if (!isset($dirs[$dir])) {
                 $dirs[$dir] = [
                     'retention' => $retention,
-                    'channel' => (string)($task['channel'] ?? ''),
+                    'channel' => $taskChannel,
                     'task' => (string)($task['id'] ?? ''),
                 ];
             } elseif ($retention > $dirs[$dir]['retention']) {
                 $dirs[$dir]['retention'] = $retention;
             }
+            if ($taskChannel !== '') {
+                $dirChannels[$dir][$taskChannel] = true;
+            }
         }
 
         foreach ($dirs as $dir => $meta) {
             $checked++;
+            // 共享目录：任务归属多个频道即跳过；否则再用配置级探测（含未运行/无任务频道引用同一 preview.path 等）。
+            $isShared = count($dirChannels[$dir] ?? []) > 1;
+            if (!$isShared && $this->sharedDirProbe !== null) {
+                $metaChannel = (string)$meta['channel'];
+                $isShared = (string)($this->sharedDirProbe)($dir, $metaChannel) !== '';
+            }
+            if ($isShared) {
+                continue; // 共享预览目录：自动清理不删除任何图片
+            }
             $retention = (int)$meta['retention'];
             if ($retention <= 0) {
                 continue; // preview.retention=off/0：不清理该频道
             }
-            $cutoff = $now - $retention;
-            $images = [];
-            $sprites = [];
-            foreach (glob(rtrim($dir, '/\\') . '/*') ?: [] as $file) {
-                if (!is_file($file) || is_link($file)) {
-                    continue;
-                }
-                $base = basename($file);
-                if (preg_match('/^sprite[^\/\\\\]*$/i', $base) === 1) {
-                    $sprites[] = $file;
-                    continue;
-                }
-                $ext = strtolower((string)pathinfo($base, PATHINFO_EXTENSION));
-                if (in_array($ext, self::PREVIEW_IMAGE_EXTENSIONS, true)) {
-                    $images[] = $file;
-                }
-            }
-
-            $removed = 0;
-            $removedBytes = 0;
-            // 雪碧图：每个扩展名保留最新一份（不删），仅清理同扩展名的较旧份（且超过 retention）。
-            $newestSprite = [];
-            foreach ($sprites as $file) {
-                $ext = strtolower((string)pathinfo($file, PATHINFO_EXTENSION));
-                $mtime = @filemtime($file) ?: 0;
-                if (!isset($newestSprite[$ext]) || $mtime > $newestSprite[$ext]['mtime']) {
-                    $newestSprite[$ext] = ['file' => $file, 'mtime' => $mtime];
-                }
-            }
-            foreach ($sprites as $file) {
-                $ext = strtolower((string)pathinfo($file, PATHINFO_EXTENSION));
-                if (($newestSprite[$ext]['file'] ?? '') === $file) {
-                    continue;
-                }
-                $mtime = @filemtime($file) ?: 0;
-                if ($mtime > $cutoff) {
-                    continue;
-                }
-                $size = @filesize($file) ?: 0;
-                if (@unlink($file)) {
-                    $removed++;
-                    $removedBytes += $size;
-                }
-            }
-            foreach ($images as $file) {
-                $mtime = @filemtime($file) ?: 0;
-                if ($mtime === false || $mtime > $cutoff) {
-                    continue;
-                }
-                $size = @filesize($file) ?: 0;
-                if (@unlink($file)) {
-                    $removed++;
-                    $removedBytes += $size;
-                }
-            }
+            $cleaned = $this->cleanPreviewDirectory($dir, $retention, $now, false, true);
+            $removed = $cleaned['deleted'];
+            $removedBytes = $cleaned['bytes'];
             if ($removed === 0) {
                 continue;
             }
@@ -220,6 +187,109 @@ final class CleanupManager
         }
 
         return ['checked' => $checked, 'deleted' => $deleted, 'bytes' => $bytes, 'channels' => $channels];
+    }
+
+    /**
+     * 1.0.5：清理单个预览目录（手动清理、停止/删除生命周期清理与自动 sweep 共用同一规则）。
+     *
+     * - 只处理目录顶层普通文件：图片白名单 jpg/jpeg/png/webp/bmp/gif；非图片、子目录、符号链接不动；
+     * - $ignoreRetention=false：仅删除 mtime 早于 now-retention 的图片；$ignoreRetention=true：忽略保留期清理全部图片；
+     * - 雪碧图（文件名以 sprite 开头）：$keepNewestSprite=true 时每个扩展名永远保留最新一份（停止/自动清理），
+     *   较旧份按保留期/忽略保留期删除；$keepNewestSprite=false（删除频道）时全部清理；
+     * - 返回实际删除的文件名列表（basename）供接口/前端更新相册。
+     *
+     * @return array{deleted:int,bytes:int,files:list<string>}
+     */
+    public function cleanPreviewDirectory(
+        string $dir,
+        int $retention,
+        ?int $now = null,
+        bool $ignoreRetention = false,
+        bool $keepNewestSprite = true,
+    ): array {
+        $now ??= time();
+        $dir = rtrim($dir, '/\\');
+        if ($dir === '' || !is_dir($dir)) {
+            return ['deleted' => 0, 'bytes' => 0, 'files' => []];
+        }
+        if (!$ignoreRetention && $retention <= 0) {
+            return ['deleted' => 0, 'bytes' => 0, 'files' => []];
+        }
+        $cutoff = $now - max(0, $retention);
+        // 目录本身可能是符号链接（显式 preview.path 指向挂载点）：边界按真实目录判断，只清其顶层文件。
+        $root = realpath($dir);
+        if ($root === false) {
+            return ['deleted' => 0, 'bytes' => 0, 'files' => []];
+        }
+        // 1.0.5 防御纵深：realpath 落到文件系统根（/、盘符根、UNC 共享根）时拒绝清理，不删任何文件。
+        if (\Streaming\Kernel\PreviewPaths::isFilesystemRoot($root)) {
+            return ['deleted' => 0, 'bytes' => 0, 'files' => []];
+        }
+        $images = [];
+        $sprites = [];
+        foreach (glob($root . '/*') ?: [] as $file) {
+            if (!is_file($file) || is_link($file)) {
+                continue;
+            }
+            $base = basename($file);
+            if (preg_match('/^sprite[^\/\\\\]*$/i', $base) === 1) {
+                $sprites[] = $file;
+                continue;
+            }
+            $ext = strtolower((string)pathinfo($base, PATHINFO_EXTENSION));
+            if (in_array($ext, self::PREVIEW_IMAGE_EXTENSIONS, true)) {
+                $images[] = $file;
+            }
+        }
+
+        $deleted = 0;
+        $bytes = 0;
+        $files = [];
+        $remove = static function (string $file) use (&$deleted, &$bytes, &$files): void {
+            $size = @filesize($file) ?: 0;
+            if (@unlink($file)) {
+                $deleted++;
+                $bytes += $size;
+                $files[] = basename($file);
+            }
+        };
+
+        // 雪碧图：每个扩展名保留最新一份（旧规则：只删同扩展名的较旧份）。
+        $newestSprite = [];
+        if ($keepNewestSprite) {
+            foreach ($sprites as $file) {
+                $ext = strtolower((string)pathinfo($file, PATHINFO_EXTENSION));
+                $mtime = @filemtime($file) ?: 0;
+                if (!isset($newestSprite[$ext]) || $mtime > $newestSprite[$ext]['mtime']) {
+                    $newestSprite[$ext] = ['file' => $file, 'mtime' => $mtime];
+                }
+            }
+        }
+        foreach ($sprites as $file) {
+            if ($keepNewestSprite) {
+                $ext = strtolower((string)pathinfo($file, PATHINFO_EXTENSION));
+                if (($newestSprite[$ext]['file'] ?? '') === $file) {
+                    continue;
+                }
+            }
+            if (!$ignoreRetention) {
+                $mtime = @filemtime($file) ?: 0;
+                if ($mtime > $cutoff) {
+                    continue;
+                }
+            }
+            $remove($file);
+        }
+        foreach ($images as $file) {
+            if (!$ignoreRetention) {
+                $mtime = @filemtime($file);
+                if ($mtime === false || $mtime > $cutoff) {
+                    continue;
+                }
+            }
+            $remove($file);
+        }
+        return ['deleted' => $deleted, 'bytes' => $bytes, 'files' => $files];
     }
 
     /**

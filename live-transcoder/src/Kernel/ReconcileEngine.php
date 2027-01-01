@@ -222,6 +222,98 @@ final class ReconcileEngine
         return \Streaming\Infrastructure\TmpfsManager::channelMemoryOutputs($this->appStorageConfig(), $config->data, $channelId);
     }
 
+    /**
+     * 1.0.5：频道停止/停用（desired_state=off）时清理该频道唯一归属的预览图片（保留目录、只清顶层图片）。
+     * 共享目录（显式 preview.path 或输出目录被其它频道共用）跳过；重复对账幂等；失败由调用方吞掉不阻断对账。
+     *
+     * @return array{deleted:int,bytes:int,skipped:bool,reason:string}
+     */
+    private function cleanupPreviewImagesForOffChannel(ChannelConfig $config, string $channelId): array
+    {
+        $data = $config->data;
+        $mediaRoot = (string)($this->context->paths['media'] ?? '');
+        $appConfig = ['paths' => (array)$this->context->paths, 'storage' => (array)($this->context->storage ?? [])];
+        $publishSettings = PreviewPaths::publishSettingsFor($appConfig);
+        $dir = PreviewPaths::resolveImageDir(
+            $config->name,
+            $channelId,
+            $data,
+            $this->store->listTasks($config->name),
+            $mediaRoot,
+            $appConfig,
+            $publishSettings
+        );
+        if ($dir === '') {
+            return ['deleted' => 0, 'bytes' => 0, 'skipped' => true, 'reason' => 'no_dir'];
+        }
+        if (!PreviewPaths::hasPreviewImages($dir)) {
+            return ['deleted' => 0, 'bytes' => 0, 'skipped' => true, 'reason' => 'no_images'];
+        }
+        $others = [];
+        foreach (ChannelName::tvlistFiles($this->tvlistDir) as $file) {
+            $other = basename($file, '.tvlist');
+            if ($other !== '' && $other !== $config->name) {
+                $others[] = $other;
+            }
+        }
+        $shared = PreviewPaths::sharedWith(
+            $config->name,
+            $dir,
+            $others,
+            function (string $other): array {
+                try {
+                    return $this->loader->loadFile(
+                        rtrim($this->tvlistDir, '/\\') . DIRECTORY_SEPARATOR . $other . '.tvlist'
+                    )->data;
+                } catch (\Throwable $e) {
+                    return [];
+                }
+            },
+            function (string $other): string {
+                $row = $this->store->getChannel($other);
+                $id = is_array($row) ? (string)($row['channel_id'] ?? '') : '';
+                return $id !== '' ? $id : ChannelIdResolver::suggest($this->store, $this->tvlistDir, $other);
+            },
+            $mediaRoot,
+            $appConfig,
+            $publishSettings,
+            fn (string $other): array => $this->store->listTasks($other)
+        );
+        if ($shared !== '') {
+            return ['deleted' => 0, 'bytes' => 0, 'skipped' => true, 'reason' => 'shared', 'shared_with' => $shared];
+        }
+        $clean = (new \Streaming\Infrastructure\CleanupManager($this->store))
+            ->cleanPreviewDirectory($dir, 0, null, true, true);
+        if ($clean['deleted'] > 0) {
+            $tasks = $this->store->listTasks($config->name);
+            $taskId = null;
+            foreach ($tasks as $task) {
+                if (strtolower((string)($task['output_kind'] ?? '')) === 'preview') {
+                    $taskId = (string)($task['id'] ?? '') ?: null;
+                    break;
+                }
+            }
+            if ($taskId === null) {
+                foreach ($tasks as $task) {
+                    if ((string)($task['role'] ?? '') === 'main') {
+                        $taskId = (string)($task['id'] ?? '') ?: null;
+                        break;
+                    }
+                }
+            }
+            $this->store->addEvent(
+                $taskId,
+                $config->name,
+                'storage.preview_sweep',
+                null,
+                null,
+                'preview_sweep',
+                sprintf('deleted=%d bytes=%d retention=all reason=stop', $clean['deleted'], $clean['bytes'])
+            );
+        }
+        return ['deleted' => $clean['deleted'], 'bytes' => $clean['bytes'], 'skipped' => false, 'reason' => 'cleaned'];
+    }
+
     private function channelHasActiveTask(string $channel): bool
     {
         foreach ($this->store->listTasks($channel) as $task) {
@@ -347,6 +439,12 @@ final class ReconcileEngine
                     // T4-82：禁用/停止时清空内存输出目录内容（目录保留；重启不触发）。
                     foreach ($this->memoryOutputsFor($config, $channelId) as $memOut) {
                         \Streaming\Infrastructure\TmpfsManager::clearChannelDir($this->appStorageConfig(), $memOut['mount'], $channelId, (string)($memOut['root'] ?? ''));
+                    }
+                    // 2026-12-31（1.0.5）：停止/停用频道时清理该频道预览图片（保留目录；共享目录跳过；幂等）。
+                    try {
+                        $this->cleanupPreviewImagesForOffChannel($config, $channelId);
+                    } catch (\Throwable $e) {
+                        // 预览图片清理失败不阻断对账。
                     }
                     $summary['stopped'] += $result['stopped'];
                     $summary['channels'][] = ['name' => $name, 'desired' => 'off', 'observed' => 'STOPPED', 'error' => null];
