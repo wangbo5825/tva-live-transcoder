@@ -6,9 +6,11 @@ release notes — not in the README.
 
 ## [1.0.5] — 2027-01-01
 
-> 状态：**实现完成（代码+单测）；QA 复测通过（1461 passed / 11 failed 已知环境/时序项；1.0.5 断言 56/56 PASS）；最终包已构建校验与暂存；待提交/tag/部署验收**。本版本补齐预览图配置入口与清理能力；不改变 HLS 主链路与 1.0.4 已发布行为。
+> 状态：**已发布（commit `a3807310d1a2c515a76529f016f2484ef2a8bb6e`，tag `v1.0.5`（tag 对象 `4874a14312dc9fdc6c863de2e960f78ed552b1d8`），已推送 main 与 tag）并已部署测试系统（VERSION=1.0.5，部署验收 PASS，退出码 0；daemon PID `3471708`）**。本版本补齐预览图配置入口与清理能力；不改变 HLS 主链路与 1.0.4 已发布行为。
 
 **最终包**：`/home/tvata/workspace/streaming/dist/1.0.5/live-transcoder-1.0.5-linux-x86_64.tar.gz`，**595,012 字节**，**153 条目 / 131 文件 / 22 目录**，sha256 `f3c39444da34f447fbcf9ef8e1a1624c70f64bf7ccf2ed88ed8f370519e92288`；`VERSION=1.0.5`；`MANIFEST`：`version: 1.0.5`、`edition: standard`、`port: 18100`、`https_port: 18443`、`health_path: /api/v1/health`、`files: 129`（实际 131 文件，差 2 为计数后写入的 `MANIFEST`/`INSTALL.md`）；`src/Kernel/PreviewPaths.php` 24,073 字节，sha256 `4bfba32122102a9c7996541bf5b60a5893abf02361de08ce0ab62da0fdbb5466`；权限 112 文件 0644、19 脚本 0755、22 目录 0755（无 0600/0711）；无 `tests/`/`var/`/`plugins/`/`.git/`/密钥/日志/sqlite/pem/`publish.json`/AGENTS；已上传目标机 `/home/stream/tva2026/releases/1.0.5/` 且 `sha256sum -c` 通过；1.0.4 对照目录保留未动；包内含 HEAD shared 的 `install/recorder-apply-proxies.php`（0755；主工作区该文件 0600 仅在临时副本改 0644 后打包，内容未变）。
+
+**部署（2027-01-01，测试系统 1.0.4 → 1.0.5）**：已部署并验收通过（`RESULT PASS`，退出码 0；`VERSION=1.0.5`，新 daemon PID `3471708`（root），`TVA_INTERNAL_SAN=src.leotv.tvata.com`，旧 `TVA_*` 布局变量为 0；未覆盖 `config/var/plugins`，未调用 `apply_mapping`、未重载 Caddy）。部署前基线：`VERSION=1.0.4`、daemon `3734979`；备份 `/home/stream/tva2026/releases/1.0.5/backup-20270101-080621`；证据 `DEPLOY_RESULT-1.0.5.txt`、`deploy-run-20270101-080621-PASS.log`、`final-check-20270101-080741.log`、`pre-deploy-baseline-20270101-080543.log`、`verify-run-20270101-080609.log`（均在 `releases/1.0.5/`）。验收要点：`src/Kernel/PreviewPaths.php` 24,073 字节、sha256 `4bfba32122102a9c7996541bf5b60a5893abf02361de08ce0ab62da0fdbb5466` 到位；HTTP 18100/HTTPS 18443 `/admin` 303、`/admin/signin` 200、health 200、`/nonexistent` 与 `/admin/plugins` 404、assets 与 hls.js（296,474 字节）200、OpenAPI `info.version=1.0.5`；清理路由 `POST /admin/api/v1/channels/afc1/previews/cleanup` 未登录 401、无效凭据 401、legacy token 403（`X-API-Token` 也 403）、GET legacy 405，旧 `/api/v1` 别名一致；预览流/预览图未登录仍 401、legacy 403；afc1 HTTP/HTTPS 200，Aodhd 回环 200、接口来源 `50.7.158.194` 403；片段哈希、Caddy PID/指纹、`publish.json`、`config/app.php`、afc/Aodhd tvlist、静态视图链接未变；`api_keys` 表 0 行；主机曲线正常；证书权限/SAN 与 firewalld 规则未变。
 
 ### Added / 新增
 
@@ -31,8 +33,9 @@ release notes — not in the README.
 
 ### Known limitations / 未验证
 
+- 无管理员会话与测试凭据：登录后的预览图配置字段保存/回显、清理按钮确认/提示/图库刷新、真实预览图生成、停止/删除频道时的真实文件清理、真实 follow/tmpfs 场景均未实测；上述能力仅通过已安装代码/模板/资源标记、清理路由鉴权、迁移与 QA 测试套件验证。
+- 未做真实浏览器走查（Chrome/Firefox 的 hls.js、Safari 原生 HLS、移动端）；`preview.path` 真实符号链接与共享目录清理端到端流程未实测；未做性能基准测试；外部公网来源以本机 `--interface 50.7.158.194` 模拟。
 - Windows 盘符/UNC 路径仅做词法规则验证，未在 Windows 文件系统实测（Windows 不作为本轮验收环境）。
-- 真实 daemon 的 follow 预览生成/清理、真实 tmpfs 写入（本机 `/dev/shm` 不可写）、真实浏览器交互与完整部署验收未验证；未做性能基准测试。
 - `preview.path` 非根绝对目录属管理员信任模型：系统不强制限制在 media 根内，误配风险由管理员承担（仍拒绝文件系统根与 `..`，清理只处理顶层图片并做符号链接/共享保护）。
 - 共享目录探测需扫描 tvlist/任务/发布设置，未做性能压测。
 

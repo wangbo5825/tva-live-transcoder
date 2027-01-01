@@ -867,7 +867,7 @@ summary: outputs=5, encodeUnits=3, merged=2
 
 ### 2.7.10 预览图输出
 
-> **1.0.5（2027-01-01 用户确认；实现完成（代码+单测）；QA 复测通过（1461 passed / 11 failed 已知环境/时序项；1.0.5 断言 56/56 PASS）；最终包 595,012 字节，sha256 f3c39444…，已构建校验并暂存；待提交/tag/部署验收）**：预览图配置在高级配置「预览图」分组中可见/可保存；手动清理、停止/停用/删除清理与共享目录保护见 §6.2.5；保留独立 `preview.retention`，与 HLS 共用清理周期与过期判断。原 QA 2 个 FAIL（tmpfs off/0、follow 共享）与 root 绕过 WARN 已闭合；根绕过回归见 §6.2.5 / `tests/run.php:4537-4618`。
+> **1.0.5（2027-01-01 用户确认；实现完成（代码+单测）；QA 复测通过（1461 passed / 11 failed 已知环境/时序项；1.0.5 断言 56/56 PASS）；最终包 595,012 字节，sha256 f3c39444…；已发布（commit `a3807310…`，tag `v1.0.5`）并已部署测试系统（VERSION=1.0.5，部署验收 PASS，退出码 0；daemon PID `3471708`；备份 `releases/1.0.5/backup-20270101-080621`））**：预览图配置在高级配置「预览图」分组中可见/可保存；手动清理、停止/停用/删除清理与共享目录保护见 §6.2.5；保留独立 `preview.retention`，与 HLS 共用清理周期与过期判断。原 QA 2 个 FAIL（tmpfs off/0、follow 共享）与 root 绕过 WARN 已闭合；根绕过回归见 §6.2.5 / `tests/run.php:4537-4618`。
 
 > **2026-12-31 用户要求（预览修复；已实现（代码+单测）；QA 复测通过（1405 passed / 11 failed 环境/时序项；预览断言 24 条 PASS）；已发布（commit `cf462d8c`、tag `v1.0.4`）并已部署测试系统（1.0.4，验收 PASS）；登录后真实浏览器播放待验收）**：预览成为基本功能，简单模式频道详情提供「预览」卡片，高级「预览」tab 使用真实播放器；预览图/预览流经管理面只读代理读取，目录解析与安全边界见 §6.2.4（03 §5.4.4、04 §3.19）。
 
@@ -892,7 +892,7 @@ summary: outputs=5, encodeUnits=3, merged=2
 - **与输出模型统一（2026-12-07 调整）**：图片序列在编码参数里定义（图片编码参数：尺寸/格式/质量/间隔），在输出中作为 `kind=image2` 输出添加；`preview.*` 保留为便捷开关，等价于自动创建该图片输出，二者映射到同一产物与清理规则。
 - 输出步骤可见“图片序列/预览图”类型；目标默认 `<服务路径>/preview`，也可指向 tmpfs（见 2.9）。
 
-- **1.0.5 配置入口与清理（实现完成；QA 复测通过；最终包已校验暂存；待提交/tag/部署验收）**：高级配置「预览图」分组可编辑；保留独立 `preview.retention`，与 HLS 共用清理周期/过期判断；手动清理、停止/停用/删除清理及共享目录保护见 §6.2.5。
+- **1.0.5 配置入口与清理（实现完成；QA 复测通过；已发布（commit `a3807310…`，tag `v1.0.5`）并已部署测试系统（VERSION=1.0.5，部署验收 PASS，退出码 0；daemon PID `3471708`））**：高级配置「预览图」分组可编辑；保留独立 `preview.retention`，与 HLS 共用清理周期/过期判断；手动清理、停止/停用/删除清理及共享目录保护见 §6.2.5。
 
 ### 2.7.11 流健康与质量指标
 
@@ -1428,7 +1428,7 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 | `log.rotate` | 1h 或按大小 | 日志轮转与过期清理 |
 | `cleanup.cold` | 1h | 过期切片、预览图、临时文件 |
 | `cleanup.segments` | 300s（`segment_sweep_seconds`，0/off 关闭；**启动先跑一次**） | **0.6.2 已发布：过期切片周期兜底**（`a2cbeef`）：只扫 `hls`/`dash` 输出；被 playlist/manifest 引用的**永不删**；未引用且 mtime 超窗才删；`init.mp4` 永不删；已停止频道的过期清单一并清；运行中不删清单；事件 `storage.sweep`。保留窗口 = `max(60, (list_size + delete_threshold) × segment_duration)` 秒 |
-| 预览/雪碧图保留期清理 | 同 `cleanup.segments`（各自异常隔离） | **0.6.2 已发布**（`b08145b`）：`preview.retention`（默认 6h，off/0 关闭）生效；只删过期图片（按 mtime），非图片/子目录/软链不动；雪碧图**每个扩展名永远保留最新一份**；事件 `storage.preview_sweep`；`segment_sweep_seconds=0` 只关切片兜底、预览仍按 300s；`todo.preview_retention` 已移除；**1.0.5（实现完成；QA 复测通过；最终包已校验暂存；待提交/tag/部署验收）**：保留期独立并与 HLS 共用清理周期/过期判断；共享目录跳过（判定覆盖显式/默认/follow 默认等，含未运行/无任务频道），手动/生命周期清理见 §6.2.5 |
+| 预览/雪碧图保留期清理 | 同 `cleanup.segments`（各自异常隔离） | **0.6.2 已发布**（`b08145b`）：`preview.retention`（默认 6h，off/0 关闭）生效；只删过期图片（按 mtime），非图片/子目录/软链不动；雪碧图**每个扩展名永远保留最新一份**；事件 `storage.preview_sweep`；`segment_sweep_seconds=0` 只关切片兜底、预览仍按 300s；`todo.preview_retention` 已移除；**1.0.5（实现完成；QA 复测通过；已发布（commit `a3807310…`，tag `v1.0.5`）并已部署测试系统（VERSION=1.0.5，部署验收 PASS，退出码 0；daemon PID `3471708`））**：保留期独立并与 HLS 共用清理周期/过期判断；共享目录跳过（判定覆盖显式/默认/follow 默认等，含未运行/无任务频道），手动/生命周期清理见 §6.2.5 |
 | `preview.export` | 按输出配置 | 生成预览图 |
 | `quality.check` | 按频道配置 | 深度质量检查 |
 | `restart.scheduled` | 1s 检查 | 到期触发计划重启 |
@@ -1618,8 +1618,8 @@ BATCH: PENDING → STARTING → RUNNING → EXITED_OK / FAILED
 | `quality.interval` / `sampleDuration` | `300s` / `10s` | 频率与单次采样时长 |
 | `quality.checks[]` | `streams,timestamps,continuity,decode`（0.6.3）→ 新增可选 `segment_size`、`log`（T4-96 规划） | 检查项；`segment_size`=切片大小变化（相对基线 warn 20%/bad 40% 可配）；`log`=日志丢包/损坏（建议开启完整输出，否则提示检测可能不完整） |
 | `quality.action` / `quality.restartCooldown` | `alert` / `30m`（T4-96 规划） | `alert`=仅告警（默认）；`restart`=连续 2 次 warn 或 bad 且距上次质量重启≥冷却 → 滚动重启（事件 `restart.quality`，不计失败、不改配置）；仅显式选择时生效 |
-| `preview.enabled` / `interval` | `false` / `60s` | 预览图生成；**1.0.5（实现完成；QA 复测通过；最终包已校验暂存；待提交/tag/部署验收）**：高级配置「预览图」分组可编辑，启用需至少一个 HLS 输出；简单/快速配置不显示 |
-| `preview.retention` / `size` / `format` | `6h` / `320x180` / `jpg` | 保留与格式；**0.6.2 已发布：`preview.retention` 真正清理过期图片**（off/0 关闭，雪碧图每扩展名保留最新一份）；**B 批已发布（0.7.0，`2fef0f9`）**：显式落 tmpfs 时 retention 必须 ≤30m 或 off/0（off/0 合法，仅 >30m 越限 422 `preview.retention.too_long_for_tmpfs`）；tmpfs 预览随 15s sweep、磁盘 300s；`tasks.preview_dir` 定位；**1.0.5（实现完成；QA 复测通过；最终包已校验暂存；待提交/tag/部署验收）**：保留期独立（不合并 HLS 窗口），与 HLS 共用清理周期；手动清理、生命周期清理与共享目录保护见 §6.2.5 |
+| `preview.enabled` / `interval` | `false` / `60s` | 预览图生成；**1.0.5（实现完成；QA 复测通过；已发布（commit `a3807310…`，tag `v1.0.5`）并已部署测试系统（VERSION=1.0.5，部署验收 PASS，退出码 0；daemon PID `3471708`））**：高级配置「预览图」分组可编辑，启用需至少一个 HLS 输出；简单/快速配置不显示 |
+| `preview.retention` / `size` / `format` | `6h` / `320x180` / `jpg` | 保留与格式；**0.6.2 已发布：`preview.retention` 真正清理过期图片**（off/0 关闭，雪碧图每扩展名保留最新一份）；**B 批已发布（0.7.0，`2fef0f9`）**：显式落 tmpfs 时 retention 必须 ≤30m 或 off/0（off/0 合法，仅 >30m 越限 422 `preview.retention.too_long_for_tmpfs`）；tmpfs 预览随 15s sweep、磁盘 300s；`tasks.preview_dir` 定位；**1.0.5（实现完成；QA 复测通过；已发布（commit `a3807310…`，tag `v1.0.5`）并已部署测试系统（VERSION=1.0.5，部署验收 PASS，退出码 0；daemon PID `3471708`））**：保留期独立（不合并 HLS 窗口），与 HLS 共用清理周期；手动清理、生命周期清理与共享目录保护见 §6.2.5 |
 | `preview.path` | 空（自动） | 可选绝对路径，不得为文件系统根（`/`、盘符根、UNC 根）、不含 `..`；留空按现有规则解析：内存盘输出 `<paths.media>/preview/<channel_id>`，否则 HLS 输出目录 `preview/`（旧只读回落）；显式内存盘目录 retention ≤30m 或 off/0 均合法；共用解析目录不清理；管理员信任路径，不强制限制在 media 根内；1.0.5 分组可编辑 |
 | `storage.type` / `maxBytes` / `maxAge` | `disk` / `0` / `0` | **0.6.2 已发布**：tmpfs 必须设置配额（`maxBytes>0`，否则 422）；`maxAge` off/0 关闭。**B 批已发布（0.7.0，`2fef0f9`）**：新配置用输出级 `outputs[].storage`（默认 `memory` 推荐）；频道级 `storage.type=tmpfs` 兼容映射 memory，沿用 0.6.2 目录与校验、不强制探测/80%；`storage.maxBytes` 内存输出必填且 ≤ 可用×80% |
 | `storage.root` | 派生 `<media>/<channelId>` | **0.6.2 已发布** 新增，可显式指定；**B 批已发布（0.7.0，`2fef0f9`）**：`memory` 默认 `<mount>/<serviceRoot>/<channelId>`；新磁盘输出默认 `<media>/hls/<channelId>`（旧空 path 保持 `<media>/<channelId>` 不迁移） |
@@ -2024,7 +2024,7 @@ transcoderd run [--interval=1000]
 | DELETE | `/api/v1/system/api-keys/{id}` | **2026-12-30 BL-10（已实现（代码+单测）；QA 复测通过（1384 passed / 7 failed 已知环境项）；待部署验证）**：删除 Key 记录（仅管理员会话 + CSRF；管理页 1.0.3 默认仅对已吊销/已过期记录暴露，需二次确认） |
 | GET/HEAD | `/api/v1/channels/{name}/preview/{file}` | **2026-12-31 用户要求（已实现（代码+单测）；QA 复测通过（1405 passed / 11 failed 环境/时序项；预览断言 24 条 PASS）；已发布（commit `cf462d8c`、tag `v1.0.4`）并已部署测试系统（1.0.4，验收 PASS）；登录后真实浏览器播放待验收）**：管理面只读预览流代理（playlist/master/variant/切片/init；管理员会话+管理 ACL；未登录 401、兼容令牌/API Key 403；见 §6.2.4） |
 | GET/HEAD | `/api/v1/channels/{name}/preview-image/{file}` | **2026-12-31 用户要求（已实现（代码+单测）；QA 复测通过（1405 passed / 11 failed 环境/时序项；预览断言 24 条 PASS）；已发布（commit `cf462d8c`、tag `v1.0.4`）并已部署测试系统（1.0.4，验收 PASS）；登录后真实浏览器播放待验收）**：管理面只读预览图代理（jpg/jpeg/png/webp；管理员会话+管理 ACL；未登录 401、兼容令牌/API Key 403；见 §6.2.4） |
-| POST | `/api/v1/channels/{name}/previews/cleanup` | **2027-01-01 用户确认（1.0.5，实现完成；QA 复测通过；最终包已校验暂存；待提交/tag/部署验收）**：按 `preview.retention` 清理该频道过期预览图；仅管理员会话 + CSRF，未登录 401、有效 API Key/legacy token 403、管理 ACL 生效；`off/0` 返回 `deleted=0`、`reason=retention_off` 并提示（不删除）；无目录返回 `deleted=0`、`reason=no_dir`；共享目录返回 409 `preview.dir_shared`；成功返回 `deleted`/`bytes`/`retention`/`reason` 等结果（旧 `/api/v1` 兼容；见 §6.2.5） |
+| POST | `/api/v1/channels/{name}/previews/cleanup` | **2027-01-01 用户确认（1.0.5，实现完成；QA 复测通过；已发布（commit `a3807310…`，tag `v1.0.5`）并已部署测试系统（VERSION=1.0.5，部署验收 PASS，退出码 0；daemon PID `3471708`））**：按 `preview.retention` 清理该频道过期预览图；仅管理员会话 + CSRF，未登录 401、有效 API Key/legacy token 403、管理 ACL 生效；`off/0` 返回 `deleted=0`、`reason=retention_off` 并提示（不删除）；无目录返回 `deleted=0`、`reason=no_dir`；共享目录返回 409 `preview.dir_shared`；成功返回 `deleted`/`bytes`/`retention`/`reason` 等结果（旧 `/api/v1` 兼容；见 §6.2.5） |
 | GET | `/api/v1/channels/{name}/service-summary` | **已发布（0.7.0），`a245f77`（T4-90）**：详情基本视图汇总（状态、切片情况、缓存大小、更新情况） |
 | GET | `/api/v1/channels/{name}/update-history?limit=&since=&kind=` | **已发布（0.7.0），`a245f77`（T4-90）**：更新历史记录分页/筛选（保留 24h/500 条） |
 
@@ -2105,7 +2105,7 @@ transcoderd run [--interval=1000]
 - **部署验收（2026-12-31，测试系统 1.0.4，RESULT PASS，退出码 0）**：`VERSION=1.0.4`，daemon PID `3734979`，启动注入 `TVA_INTERNAL_SAN=src.leotv.tvata.com`，备份 `releases/1.0.4/backup-20261231-133443`；HTTP 18100/HTTPS 18443 管理面（`/admin` 303、`/admin/signin` 200、`/api/v1/health` 与 `/admin/api/v1/health` 200、`/nonexistent` 与 `/admin/plugins` 404）及 8080/8081 通过；`hls.light.min.js`（296,474 字节）与 `hls.LICENSE`（1,338 字节）HTTP/HTTPS 200、Content-Type `text/javascript`、哈希一致；预览流/预览图未登录 401、legacy token（含 `X-API-Token`）403；`afc1` 200、`Aodhd` 回环 200/接口来源 403；片段/Caddy PID/`publish.json`/`config/app.php`/afc/Aodhd tvlist/静态视图未变，未调用 `apply_mapping`、未重载 Caddy；OpenAPI `info.version=1.0.4`、`api_keys` 0 行、主机曲线正常；无管理员会话，登录后简单/高级预览播放、会话下预览流/预览图实际显示与真实浏览器待验收。证据 `DEPLOY_RESULT-1.0.4.txt` 等在 `releases/1.0.4/`。
 
 
-#### 6.2.5 预览图生成配置与清理（2027-01-01 用户确认；1.0.5 实现完成；QA 复测通过；最终包已校验并暂存；待提交/tag/部署验收）
+#### 6.2.5 预览图生成配置与清理（2027-01-01 用户确认；1.0.5 实现完成；QA 复测通过；已发布（commit `a3807310…`，tag `v1.0.5`）并已部署测试系统（VERSION=1.0.5，部署验收 PASS，退出码 0；daemon PID `3471708`））
 
 - **配置入口与分组**：高级配置（新建高级向导、频道编辑向导）在输出步骤新增「预览图」分组；字段与默认值：`preview.enabled=false`、`preview.interval=60s`、`preview.size=320x180`、`preview.format=jpg|png|webp`（默认 jpg）、`preview.retention=6h`（`off`/`0` 关闭）、`preview.path`（可选绝对路径，不得为文件系统根（`/`、盘符根、UNC 根）、不含 `..`；留空按现有规则；管理员信任本地路径，不强制限制在 media 根内）。简单/快速配置不显示；已有配置编辑回显，不改变已有频道默认值。
 - **校验**：启用需至少一个 HLS 输出；无 HLS 时后端预检警告 `preview.no_hls`（保存/校验展示警告详情，不阻断保存），不生成预览；`preview.path` 必须为绝对路径、不得为文件系统根（`/`、盘符根、UNC 根）且不含 `..`（词法规范化重复分隔符与 `.` 后校验；管理员信任的本地路径，不强制限制在 media 根内；`resolveImageDir`/`cleanPreviewDirectory` 对 realpath 根兜底）；显式内存盘目录时 `preview.retention ≤ 30m` 或 `off`/0 均合法，仅 >30m 越限 422 `preview.retention.too_long_for_tmpfs`；保存后按现有配置生效/重启规则，无独立“立即生成”接口。
